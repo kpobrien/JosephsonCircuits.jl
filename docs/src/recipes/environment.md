@@ -81,9 +81,10 @@ plot(wsweep ./ (2pi*1e9), [gain(matched) gain(throughcable)],
 The matched JPA peaks at 13.3 dB at the pump frequency; through the cable,
 at the same pump current, it peaks at 3.2 dB. At the pump frequency the
 JPA sees the source through the cable as about `58 + 9i` Ω instead of
-50 Ω, a weaker coupling and a shifted resonance, and the pump, which also
-reaches it from a source of lower available power, leaves it far from its
-gain point:
+50 Ω. That couples the resonator more strongly, a conductance through
+`cc` about a fifth larger, and lowers its resonance by about 3 MHz; the
+pump, which also reaches it from a source of lower available power,
+leaves it far from its gain point:
 
 ```@example environment
 Zenv(w) = Z0*(Rs + im*Z0*tan(w*len/vp))/(Z0 + im*Rs*tan(w*len/vp))

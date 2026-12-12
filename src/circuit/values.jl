@@ -13,8 +13,9 @@ Resistor(FrequencyDependent(w -> R0*(1 + im*w/wc)))
 ```
 
 A sweep evaluates each distinct function, as `===` tells them apart, once
-at each mode frequency however many components share it, so `f` depends
-on the frequency alone.
+at each mode frequency however many components and ports share it, and
+once more at the modes of its first frequency, where it assembles the
+matrix its factorization analyzes; so `f` depends on the frequency alone.
 
 The value describes the element at positive frequencies. A mode of
 negative frequency, such as an idler, takes the complex conjugate of the

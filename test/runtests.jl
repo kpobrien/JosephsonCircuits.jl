@@ -35,8 +35,9 @@ const SEED = haskey(ENV, "JULIA_TEST_SEED") ?
 # every `.jl` under `test/` which the job list does not name and which is
 # not a fixture the jobs include themselves
 function uncoveredtests(listed)
-    fixtures = ("runtests.jl", "testcircuits.jl", "docstringcheck.jl",
-        "solvers/recoveryfixture.jl")
+    fixtures = ("runtests.jl", "testcircuits.jl", "referenceroutines.jl",
+        "docstringcheck.jl", "solvers/recoveryfixture.jl",
+        "solvers/backwarderrorbounds.jl")
     found = String[]
     for (root, _, names) in walkdir(TESTDIR)
         rel = relpath(root, TESTDIR)
@@ -66,12 +67,14 @@ function testjobs()
             # the sign of an exact zero to the platform, which the
             # imaginary parts of a solve's printed result show (`0.0-0.0im`
             # on one, `0.0+0.0im` on another), so an imaginary zero is
-            # compared whatever its sign.
+            # compared whatever its sign. Julia versions pad the empty
+            # entries (`⋅`) of a printed sparse matrix differently, so the
+            # spaces around one are compared as one each side.
             with_logger(ConsoleLogger(stderr, Logging.Warn)) do
                 makedocs(remotes = nothing,
                     root = joinpath(dirname(pathof(JosephsonCircuits)), "..", "docs"),
                     modules = [JosephsonCircuits], doctest = :only,
-                    doctestfilters = [r"[+-](?= ?0\\.0im)"],
+                    doctestfilters = [r"[+-](?= ?0\\.0im)", r" *⋅ *" => " ⋅ "],
                     sitename = "JosephsonCircuits",
                     format = Documenter.HTML(edit_link = nothing, disable_git = true))
             end
@@ -83,33 +86,37 @@ function testjobs()
     # top level. The files are heaviest first so that the worker which
     # draws the last job is not left with a large one; the order is
     # measured, and worth remeasuring when a file grows.
-    files = ("hbsolve.jl", "transient/solve.jl",
-            "harmonics/directcurrent.jl", "transient/noise.jl",
-            "networks/quantumoptics.jl", "transientpumped.jl",
-            "linearized/scatteringblocks.jl", "transient/system.jl", "transient/roundoff.jl",
-            "crosscheck.jl", "solvers/modecoupling.jl", "solvers/problem.jl",
-            "networks/parameters.jl", "circuit/mna.jl",
-            "circuit/vectorfit.jl", "solvers/floquetdeflation.jl",
-            "circuit/parse.jl", "nonlinearinductor.jl",
-            "linearized/devicesweep.jl", "harmonics/layout.jl",
-            "linearized/designsensitivities.jl", "solvers/cache.jl",
-            "networks/connections.jl", "solvers/gmres.jl",
-            "harmonics/assembly.jl", "circuit/components.jl",
-            "solvers/staged.jl", "transient/quantum.jl",
-            "harmonics/complexjacobian.jl", "harmonics/system.jl",
-            "networks/networks.jl", "solvers/newtonkrylov.jl",
-            "wrspicecrosscheck.jl", "harmonics/nonlinearterm.jl",
-            "circuit/values.jl", "spice/transient.jl",
-            "harmonics/frequencies.jl", "transient/iq.jl",
-            "spice/export.jl", "circuit/legacy.jl", "linearized/outputs.jl",
-            "linearized/hblinsolve.jl", "linearized/poles.jl", "linearized/polecomponents.jl", "linearized/polestamps.jl",
-            "circuit/bind.jl", "circuit/oracles.jl", "circuit/graph.jl",
-            "harmonics/sparse.jl",
-            "solvers/factorizations.jl", "JosephsonCircuits.jl",
-            "spice/raw.jl", "spice/wrapper.jl", "solvers/newton.jl",
-            "docstringchecktests.jl", "spice/utils.jl", "networks/unwrap.jl",
-            "circuit/matrices.jl", "solvers/solverinfo.jl", "testutils.jl",
-            "solvers/linesearch.jl", "captures.jl")
+    files = ("transient/solve.jl", "hbsolve.jl", "circuit/vectorfit.jl",
+            "solvers/structuredfactorization.jl", "solvers/modecoupling.jl",
+            "transient/system.jl", "linearized/designsensitivities.jl",
+            "linearized/scatteringblocks.jl", "solvers/structuredassembly.jl",
+            "transient/noise.jl", "solvers/newtonkrylov.jl",
+            "networks/quantumoptics.jl", "linearized/polecomponents.jl",
+            "solvers/cache.jl", "solvers/structuredmatching.jl",
+            "solvers/problem.jl", "harmonics/directcurrent.jl",
+            "networks/connections.jl", "linearized/devicesweep.jl",
+            "linearized/poles.jl", "circuit/mna.jl",
+            "solvers/structuredsymbolic.jl", "crosscheck.jl",
+            "solvers/structuredsizing.jl", "circuit/components.jl",
+            "networks/parameters.jl", "solvers/staged.jl", "solvers/continuation.jl",
+            "wrspicecrosscheck.jl", "circuit/parse.jl", "circuit/legacy.jl",
+            "networks/networks.jl", "linearized/hblinsolve.jl",
+            "nonlinearinductor.jl", "solvers/verifiedresidual.jl",
+            "harmonics/system.jl", "transientpumped.jl", "circuit/values.jl",
+            "linearized/outputs.jl", "solvers/newton.jl",
+            "transient/quantum.jl", "harmonics/nonlinearterm.jl",
+            "solvers/factorizations.jl", "harmonics/layout.jl",
+            "harmonics/frequencies.jl", "harmonics/assembly.jl",
+            "transient/iq.jl", "circuit/bind.jl", "spice/transient.jl",
+            "solvers/gmres.jl", "circuit/oracles.jl", "transient/roundoff.jl",
+            "captures.jl", "docstringchecktests.jl",
+            "harmonics/complexjacobian.jl", "JosephsonCircuits.jl",
+            "circuit/matrices.jl", "spice/wrapper.jl",
+            "linearized/polestamps.jl", "circuit/graph.jl",
+            "solvers/linesearch.jl", "spice/raw.jl", "spice/export.jl",
+            "harmonics/sparse.jl", "spice/utils.jl", "networks/unwrap.jl",
+            "solvers/solverinfo.jl", "solvers/residualscale.jl",
+            "testutils.jl")
     for f in files
         push!(jobs, file(f))
     end
@@ -193,17 +200,13 @@ else
     # The job's testset says which type it is, since a testset takes the
     # type of the one enclosing it when it is not told: it would be silent
     # too, and would swallow the job's failures rather than report them.
-    # The name is bound here because `@testset` takes the type as a plain
-    # name and not as `Test.DefaultTestSet` on the long term support
-    # release.
-    @everywhere const JobTestSet = Test.DefaultTestSet
     @everywhere function runtestjob(name::String, code::String, seed::UInt64)
         # a testset takes the task's seed as it stands, so seeding before
         # the job's outermost one seeds every testset under it
         Random.seed!(seed)
         job = Ref{Any}(nothing)
         @testset SilentTestSet "worker" begin
-            job[] = @testset JobTestSet "$name" begin
+            job[] = @testset Test.DefaultTestSet "$name" begin
                 include_string(Main, code)
             end
         end

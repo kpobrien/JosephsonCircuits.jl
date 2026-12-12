@@ -1,4 +1,4 @@
-using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
+using Test, JosephsonCircuits, LinearAlgebra, SparseArrays, Random
 
 @testset "Pole component coverage" begin
     JC = JosephsonCircuits
@@ -70,6 +70,35 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
         for kw in ((quadrature = 2,), (moments = 0,), (probes = 0,), (refinements = 0,), (ranktol = 0,))
             @test_throws ArgumentError ContourIntegral(0, 2; kw...)
         end
+        # fourteen identical RC nodes have the pole -1 fourteen times: the
+        # default twelve probes see it twelve times and say the count is
+        # unresolved, and fourteen probes find all of the dense spectrum's
+        rc = Circuit(vcat([[(Symbol(:r, i), i, 0, Resistor(1.0)), (Symbol(:c, i), i, 0, Capacitor(1.0))]
+            for i in 1:14]...))
+        few = hbstability(rc; method = ContourIntegral(-1.0, 0.3))
+        @test !few.converged && only(few.searches).unresolved
+        all14 = hbstability(rc; method = ContourIntegral(-1.0, 0.3; probes = 14))
+        @test all14.converged && length(all14.poles) == length(hbstability(rc; method = DenseSpectrum()).poles) == 14
+        # a pole at -1.0e15 s^-1 whose residue is small beside the zero
+        # pole's on the circle about it, the solves there analytic but for
+        # it: the moments resolve it under the default cut, which is then
+        # masked, and a smaller cut finds the dense spectrum's pole (the
+        # junctions of the campaign's circuit, unpumped, as their
+        # inductances)
+        lowres = Circuit([(:r, 2, 0, Resistor(436.7542213284839)), (:c1, 3, 1, Capacitor(5.2253771661609775e-11)),
+            (:c2, 4, 3, Capacitor(2.0173011905087465e-12)), (:c3, 1, 0, Capacitor(2.1444373484526814e-9)),
+            (:c4, 1, 0, Capacitor(3.5664557452721054e-14)), (:c5, 3, 0, Capacitor(7.712734647301478e-10)),
+            (:c6, 4, 0, Capacitor(5.599994849930588e-17)), (:c7, 5, 0, Capacitor(1.1285230092207434e-14)),
+            (:l1, 1, 0, Inductor(1.2574995672759303e-6)), (:l2, 3, 1, Inductor(1.9648430738686412e-8)),
+            (:l3, 2, 0, Inductor(1.1521101924742055e-10)), (:l4, 5, 2, Inductor(4.371133088180417e-13)),
+            (:l5, 3, 0, Inductor(3.491923075229806e-11)), (:k, :l1, :l2, MutualInductor(-1.0)),
+            (:b, 1, RationalScattering(fill(-5.949333534289911e6, 1, 1), fill(413.0714973629254, 1, 1),
+                fill(2312.911514358021, 1, 1), fill(0.13785025400993872, 1, 1); zref = 50.0))])
+        fastest = minimum(real, hbstability(lowres; method = DenseSpectrum()).poles)
+        cut = hbstability(lowres; method = ContourIntegral(fastest, 0.1*abs(fastest)))
+        @test !cut.converged && only(cut.searches).masked
+        found = hbstability(lowres; method = ContourIntegral(fastest, 0.1*abs(fastest); ranktol = 1e-13))
+        @test found.converged && length(found.poles) == 1 && isapprox(only(found.poles), fastest; rtol = 1e-12)
     end
 
     @testset "exact delayed line and its infinite pole ladder" begin
@@ -91,6 +120,37 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
             @test isempty(q.poles)
             @test q.converged
         end
+        # A matched resistor, a line and a parallel LC: the line shows the
+        # LC its impedance, so the poles are those of the damped
+        # resonator, s^2 + s + 1 = 0. The delay grows by exp(8.5) on the
+        # left of the circle, and the moments hold the pole to the
+        # roundoff of the solves there, short of a tolerance near the
+        # operator's own, which the refinement on the operator meets.
+        delayedline(tau) = Circuit([(:r, 1, 0, Resistor(1.0)), (:line, 1, 2, TransmissionLine(1.0, tau; vp = 1.0)),
+            (:c, 2, 0, Capacitor(1.0)), (:l, 2, 0, Inductor(1.0))])
+        far = hbstability(delayedline(5.0); method = ContourIntegral(-0.5 + 0.9im, 1.2; tol = 1e-13), frequencyscale = 1.0)
+        @test far.converged && far.rejected == 0
+        @test far.poles ≈ [-0.5 + im*sqrt(3)/2] rtol=1e-12
+        @test !only(far.searches).masked
+        # With a longer delay the solves grow further to the left of the
+        # same circle, and the rank is cut against their mean norm. A
+        # second resonator, weakly coupled, has a pole near i with a
+        # moment under that cut at a delay of 7.3: the circle about i
+        # finds it, inside the wide circle, whose search, which cannot
+        # count it, is masked and not converged
+        coupled(tau) = Circuit([(:r, 1, 0, Resistor(1.0)), (:line, 1, 2, TransmissionLine(1.0, tau; vp = 1.0)),
+            (:c, 2, 0, Capacitor(1.0)), (:l, 2, 0, Inductor(1.0)), (:cc, 2, 3, Capacitor(0.01)),
+            (:c3, 3, 0, Capacitor(100.0)), (:l3, 3, 0, Inductor(0.01))])
+        near = hbstability(coupled(7.3); method = ContourIntegral(1.0im, 0.2), frequencyscale = 1.0)
+        @test near.converged && length(near.poles) == 1 && !only(near.searches).masked
+        @test abs(only(near.poles) - (-0.5 + 0.9im)) < 1.2
+        wide = hbstability(coupled(7.3); method = ContourIntegral(-0.5 + 0.9im, 1.2), frequencyscale = 1.0)
+        @test !wide.converged && only(wide.searches).masked
+        # and at a delay of 12 the resonator's own pole, the closed form's,
+        # is under the cut: the search does not report an empty circle
+        hidden = hbstability(delayedline(12.0); method = ContourIntegral(-0.5 + 0.9im, 1.2), frequencyscale = 1.0)
+        @test !hidden.converged && only(hidden.searches).masked
+        @test_throws ArgumentError ContourIntegral(0, 2; maskmargin = 0.5)
     end
 
     @testset "explicit Laplace R, C, L and scattering models" begin
@@ -170,6 +230,22 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
         @test length(unique(x.index for x in JC.matchpoles(p,q; indices = [i,i]))) == 2
         @test only(JC.matchpoles(p,q; indices = [i], maxdistance = 0.0)).index == 0
         @test JC.poleassignment([-0.9 -0.8; -0.85 -0.1]) == [2,1]
+        # a pole and its conjugate overlap a reference alike, and the
+        # nearer one is matched whichever comes first
+        rlc = hbstability(Circuit([(:r, 1, 0, Resistor(10.0)), (:c, 1, 0, Capacitor(1.0)),
+            (:l, 1, 0, Inductor(1.0))]); method = DenseSpectrum())
+        for k in 1:2, order in ([1, 2], [2, 1])
+            @test only(JC.matchpoles(rlc, rlc; indices = [k], candidateindices = order)).index == k
+        end
+        # and beside a fast RC pole the distance excludes, whichever order
+        # the candidates come in
+        fast = hbstability(Circuit([(:r, 1, 0, Resistor(10.0)), (:c, 1, 0, Capacitor(1.0)), (:l, 1, 0, Inductor(1.0)),
+            (:r2, 2, 0, Resistor(1.0)), (:c2, 2, 0, Capacitor(1e-5))]); method = DenseSpectrum())
+        slow = findall(z -> abs(imag(z)) > 0.1, fast.poles)
+        for k in slow, order in (sort(eachindex(fast.poles); by = j -> imag(fast.poles[j])),
+                sort(eachindex(fast.poles); by = j -> -imag(fast.poles[j])))
+            @test only(JC.matchpoles(fast, fast; indices = [k], candidateindices = order, maxdistance = 3.0)).index == k
+        end
         @test_throws ArgumentError JC.matchpoles(p,q; minoverlap = 2)
         @test_throws ArgumentError hbstability(c; pumpfrequency = 0.7)
         # a block pumped within harmonic balance's tolerance of a harmonic
@@ -231,7 +307,11 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
         # test, whose profiles differ by two to five times the bound, each
         # multiplier lying about its own size from the nearest; it bounds
         # no profile's error in general
-        scaled = hbstability(circuit(nothing; b = 1e24); pumpfrequency = 1.0, method = Monodromy(nev = :all, steps = 128))
+        # the block's fastest pole, a multiplier of 2e-14, lies at the map's
+        # rounding floor, its bound near the default `multipliertol` in either
+        # scaling: the modes compared are those resolved well inside it
+        firm(b) = hbstability(circuit(nothing; b); pumpfrequency = 1.0, method = Monodromy(nev = :all, steps = 128, multipliertol = 0.01))
+        scaled, on = firm(1e24), firm(1.0)
         @test scaled.poles ≈ on.poles rtol = 1e-6
         @test scaled.internalonly == on.internalonly && !any(on.internalonly)
         @test all(eachindex(on.poles)) do j
@@ -336,7 +416,7 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
         beside = Circuit([(:p, 1, 0, Port(1; Z0 = 20.0)), (:j, 1, 0, JosephsonJunction(1.0)), (:c, 1, 0, Capacitor(1.0)),
             (:b, 1, hidden)])
         besidepump = hbnlsolve((0.8,), (12,), [(mode = (1,), port = 1, current = 0.04*JC.phi0)], beside;
-            method = Newton(), atol = 1e-12, keyedarrays = false)
+            method = Newton(), rtol = 1e-12, keyedarrays = false)
         h = hbstability(beside; nonlinear = besidepump, Nmodulationharmonics = (4,), method = Monodromy(nev = :all))
         k = findfirst(h.internalonly)
         @test count(h.internalonly) == 1 && isapprox(h.poles[k], -0.07; atol = 1e-9) && iszero(h.nodevoltage[:, :, k])
@@ -360,10 +440,11 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
         # ports: two poles, and no third of a multiplier of one, and modes
         # whose voltages meet the constraint. With an inductor at the first
         # node as well, the loop of the two inductors and the block holds a
-        # flux, a neutral mode of the circuit, which the map keeps: the
-        # dense spectrum's three poles.
+        # flux, a neutral mode of the circuit, which the map keeps and
+        # places at zero frequency by its node fluxes: the dense spectrum's
+        # three poles.
         periodmap(c) = hbstability(c; pumpfrequency = 0.9, Nmodulationharmonics = (2,),
-            method = Monodromy(steps = 64, nev = :all))
+            method = Monodromy(; steps = 64, nev = :all))
         for (S, r) in (([0.0 1.0; 1.0 0.0], sqrt(3/2)), ([0.6 0.8; 0.8 -0.6], sqrt(3/2)/2))
             ideal(more...) = Circuit([(:c1, 1, 0, Capacitor(1.0)), (:c2, 2, 0, Capacitor(0.8)),
                 (:l2, 2, 0, Inductor(1.2)), (:p1, 1, 0, Port(1; Z0 = 2.0)),
@@ -375,8 +456,8 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
             V = m.nodevoltage
             @test maximum(abs, V[:, 2, :] .- r .* V[:, 1, :]) < 1e-12*maximum(abs, V)
             loop = ideal((:l1, 1, 0, Inductor(0.7)))
-            @test same(periodmap(loop).poles, hbstability(loop; method = DenseSpectrum(),
-                Nmodulationharmonics = (0,)).poles; tol = 1e-6)
+            dense = hbstability(loop; method = DenseSpectrum(), Nmodulationharmonics = (0,))
+            @test same(periodmap(loop).poles, dense.poles; tol = 1e-6)
         end
     end
 
@@ -471,12 +552,15 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
         beside = Circuit([(:p, 1, 0, Port(1; Z0 = 20.0)), (:j, 1, 0, JosephsonJunction(1.0)), (:c, 1, 0, Capacitor(1.0)),
             (:b, 1, block)])
         pump = hbnlsolve((omega,), (12,), [(mode = (1,), port = 1, current = 0.04*JC.phi0)], beside;
-            method = Newton(), atol = 1e-12, keyedarrays = false)
+            method = Newton(), rtol = 1e-12, keyedarrays = false)
         m = hbstability(beside; nonlinear = pump, Nmodulationharmonics = (4,), method = Monodromy(nev = :all, steps = 128))
         dense = hbstability(beside; nonlinear = pump, Nmodulationharmonics = (8,), method = DenseSpectrum())
         strip(z) = complex(real(z), mod(imag(z) + omega/2, omega) - omega/2)
         apart(z) = minimum(abs.(strip.(dense.poles) .- strip(z)))
-        @test m.converged && length(m.poles) == 7
+        # the junction's pair and the block's two slowest poles; the block's
+        # faster ones, multipliers of 1e-13 and below, have error bounds of
+        # their own size and are not resolved
+        @test m.converged && length(m.poles) == 4
         @test apart(m.poles[1]) < 1e-7 && maximum(apart, m.poles) < 1e-4
     end
 
@@ -492,7 +576,7 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
         behind = Circuit([(:p, 1, 0, Port(1; Z0 = 20.0)), (:line, 1, 2, TransmissionLine(10.0, 1.0; vp = 1.0)),
             (:j, 2, 0, JosephsonJunction(1.0)), (:c, 2, 0, Capacitor(1.0))])
         pump = hbnlsolve((omega,), (12,), [(mode = (1,), port = 1, current = 0.04*JC.phi0)], behind;
-            method = Newton(), atol = 1e-12, keyedarrays = false)
+            method = Newton(), rtol = 1e-12, keyedarrays = false)
         coarse, fine = (hbstability(behind; nonlinear = pump, Nmodulationharmonics = (4,), method = Monodromy(; nev = 2, steps))
             for steps in (64, 128))
         s = fine.poles[1]
@@ -589,5 +673,58 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays
         @test !any(unit.internalonly) && !any(scaled.internalonly)
         @test abs.(scaled.nodevoltage) ≈ abs.(unit.nodevoltage)
         @test norm(unit.nodevoltage) > 0
+    end
+
+    @testset "a realization's scale under the dense spectrum and the shifts" begin
+        # a series tank whose first state only A couples to the ports, its
+        # states scaled by q in its realization, which leaves its scattering
+        # as it is: the poles, conjugate pairs and the neutral one internal
+        # to the block, are those at q = 1
+        R0, Lt, Ct = 2.0, 0.8, 0.6
+        a, w0 = 1/(2R0*Ct), 1/sqrt(Lt*Ct)
+        tank(q) = Circuit([(:c1, 1, 0, Capacitor(1.0)), (:c2, 2, 0, Capacitor(0.8)), (:l1, 1, 0, Inductor(0.7)),
+            (:l2, 2, 0, Inductor(1.2)), (:p1, 1, 0, Port(1; Z0 = 2.0)), (:p2, 2, 0, Port(2; Z0 = 3.0)),
+            (:b, 1, 2, ScatteringParameters(JC.RationalScatteringProvider([0.0 1.0; -w0^2 -a],
+                q .* [0.0 0.0; 1.0 -1.0], [0.0 a; 0.0 -a] ./ q, [0.0 1.0; 1.0 0.0]); nports = 2, zref = [R0, R0]))])
+        unit = hbstability(tank(1.0); method = DenseSpectrum())
+        nearest(p, z) = minimum(abs.(p .- z))
+        @test length(unit.poles) == 5 && count(unit.internalonly) == 1
+        for q in (1e10, 1e-10)
+            dense = hbstability(tank(q); method = DenseSpectrum())
+            @test length(dense.poles) == 5 && maximum(z -> nearest(unit.poles, z), dense.poles) < 1e-12
+            @test maximum(z -> nearest(dense.poles, conj(z)), dense.poles) < 1e-12
+            @test dense.internalonly == unit.internalonly
+        end
+        shifted = hbstability(tank(1e10); method = ShiftInvert(unit.poles; nev = 1))
+        @test shifted.converged && length(shifted.poles) == 5 &&
+            maximum(z -> nearest(unit.poles, z), shifted.poles) < 1e-12
+    end
+
+    @testset "a realization's states scaled apart in its provider" begin
+        # a chain of four damped resonators, each driving the next, between
+        # two ports, its states scaled by 1e12 and 1e-12 in turn or by
+        # factors within 1e+-8: the provider's scattering, its poles and the
+        # default frequency scale, the largest of them, are the unscaled
+        # realization's
+        A = zeros(8, 8)
+        for (i, w) in enumerate((1.1, 1.4, 1.9, 2.3))
+            k = 2i - 1
+            A[k, k+1], A[k+1, k], A[k+1, k+1] = 1.0, -w^2, -0.1
+            i < 4 && (A[k+3, k] = 0.2)
+        end
+        B = zeros(8, 2); B[2, 1], B[2, 2] = 0.3, -0.3
+        C = zeros(2, 8); C[1, 8], C[2, 8] = 0.2, -0.2
+        D = [0.0 0.5; 0.5 0.0]
+        ws = [0.5, 1.2, 2.0]
+        response(p) = JC.evaluateprovider!(zeros(ComplexF64, 2, 2, 3), p, ws)
+        unit = JC.RationalScatteringProvider(A, B, C, D)
+        rng = MersenneTwister(5)
+        for s in ([isodd(i) ? 1e12 : 1e-12 for i in 1:8], 10.0 .^ (8 .* (2 .* rand(rng, 8) .- 1)))
+            scaled = JC.RationalScatteringProvider(Diagonal(s)*A*Diagonal(1 ./ s), Diagonal(s)*B,
+                C*Diagonal(1 ./ s), D)
+            @test maximum(abs, response(scaled) .- response(unit)) < 1e-12
+            @test JC.polefrequency(scaled) ≈ JC.polefrequency(unit) rtol = 1e-12
+            @test JC.polefrequency(unit) ≈ 2.3 rtol = 0.01
+        end
     end
 end

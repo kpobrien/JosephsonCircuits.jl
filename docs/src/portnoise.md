@@ -64,6 +64,21 @@ Every source `s` puts `(nbar_s + 1/2)*abs2(t_s)` into `v`, a port mode
 through `S` and an internal channel through `Snoise`: that is the noise
 budget of an output.
 
+A port written `termination = nothing` has no environment, so nothing
+enters there: it is no source of `Vout`, `QE` and `nbar`, and no input of
+the commutation relations `CM` (`portterminated` marks it). When a
+resistor of the circuit terminates such a port, the resistor is an
+internal channel at its own temperature, and the outputs at the other
+ports equal those of the matched port at that temperature.
+
+At a signal frequency exactly at the degenerate point, half the pump for
+three wave mixing or the pump for four wave mixing, the signal and its
+idler are one frequency, held as two modes of opposite sign. The noise
+treats them as two independent inputs, each in its own state: the
+outputs are the limit of the phase-preserving amplifier as the signal
+approaches the degenerate point, not those of a phase-sensitive amplifier
+whose two inputs are one field.
+
 ## The occupation reaching the device
 
 An input line brings the room-temperature load to the device through
@@ -195,5 +210,5 @@ The transient's port baths take the same termination temperatures, so
 [`transientnoise`](@ref) measures warm ports as harmonic balance does: its
 `covariance` is the output covariance `Vout` in the measured modes and its
 `addedcovariance` the noise the circuit adds, `Cnoise`, and
-[`transientquantumefficiency`](@ref) returns the same QE of a
+[`transientquantumefficiency`](@ref) returns the same QE and QEideal of a
 phase-insensitive mode. See [quantum noise in time](transientnoise.md).

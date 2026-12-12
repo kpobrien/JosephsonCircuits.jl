@@ -92,9 +92,22 @@ end
     c = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)),
         (:c2, 2, 3, Capacitor(1e-12)), (:l2, 2, 3, Inductor(1e-9))])
     psc = compile(c)
-    @test [psc.nodenames[i] for i in only(JosephsonCircuits.isolatedsubnetworks(psc))] ==
-        ["2", "3"]
+    sn = JosephsonCircuits.subnetworks(psc, Any[psc.componentvalues...])
+    @test [psc.nodenames[i] for i in only(sn.connected.groups)] == ["2", "3"]
     @test_throws ArgumentError hblinsolve(2pi*[4e9, 5e9], c)
     @test_throws ArgumentError hbnlsolve((2pi*5e9,), (4,),
         [(mode = (1,), port = 1, current = 1e-8)], c)
+
+    # an element its value leaves open, a zero capacitance or an infinite
+    # resistance, stamps nothing: a node, and a subnetwork, which only
+    # such elements join to the rest are refused by name as well
+    base = [(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)),
+        (:c0, 1, 2, Capacitor(0.0))]
+    for behind in ([(:r0, 2, 0, Resistor(Inf))],
+            [(:c2, 2, 3, Capacitor(1e-12)), (:l2, 2, 3, Inductor(1e-9))])
+        opened = Circuit(vcat(base, behind))
+        @test_throws "open elements" hblinsolve(2pi*[4e9, 5e9], opened)
+        @test_throws "open elements" hbnlsolve((2pi*5e9,), (4,),
+            [(mode = (1,), port = 1, current = 1e-8)], opened)
+    end
 end

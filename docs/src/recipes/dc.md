@@ -1,6 +1,6 @@
 # Direct current
 
-Distinguish static flux from average voltage using a resistor carrying DC. The executable example checks Ohm's law without adding an artificial inductive path to ground.
+Distinguish static flux from average voltage using a resistor carrying DC. The executable example checks Ohm's law without adding an artificial inductive path to ground. The examples require only `JosephsonCircuits`.
 
 The harmonic balance state is periodic node flux, and a voltage is its time
 derivative, so a mode of frequency `w` has `V = i*w*phi0*phi`. At zero
@@ -98,10 +98,12 @@ which no resistor, inductor or junction connects to anything else, has no
 bounded solution and is reported as such before the solve starts.
 
 A scattering block carries direct current according to its zero frequency
-limit: by default the limit of its own data (`ScatteringLimit()`), which a
-constant or tabulated block reaching zero frequency supplies, and
-otherwise the model stated with its `dcmodel` keyword, `OpenDC()`,
-`ShortDC()`, `ThroughDC()` or `ScatteringDC(S0)`. A block whose limit is
+limit: by default its own data evaluated at zero frequency
+(`ScatteringLimit()`), which a constant, callable or rational block, or a
+table reaching zero, supplies, and otherwise the model stated with its
+`dcmodel` keyword, `OpenDC()`, `ShortDC()`, `ThroughDC()` or
+`ScatteringDC(S0)`; a block whose data has no zero frequency value and
+no `dcmodel` is refused only when the circuit injects direct current. A block whose limit is
 a short or a through constrains the direct voltages of its ports instead
 of conducting between them, which the solver handles by an explicit
 direct current block rather than by the elimination above.
@@ -158,7 +160,7 @@ HB's separate average-voltage coordinate:
 
 ```@example biasedstate
 hb = hbnlsolve((2pi*1e9,), (1,), [(mode = (0,), port = 1, current = Idc)],
-    compiled; dc = true, atol = 1e-12)
+    compiled; dc = true, rtol = 1e-12)
 @assert hb.solverinfo.converged
 @assert isapprox(hb.dcnodevoltage, voltage; rtol = 1e-9)
 hb.dcnodevoltage

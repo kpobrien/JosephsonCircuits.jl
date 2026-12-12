@@ -135,19 +135,23 @@ approxrtol(T, atol) = sqrt(eps(real(float(oneunit(T))))) * iszero(atol)
 Return `true` if the matrix `M` is positive semi-definite and `false`
 otherwise.
 
+`M` must be Hermitian to the tolerance of `isapprox`, and is judged row by
+row: `M + rtol*Diagonal(abs.(diag(M)))` must have a Cholesky factor, with
+`rtol` the square root of the machine epsilon of the element type, so that
+a negative direction is judged at the size of its own entries and not
+hidden by a large one elsewhere (see [`psdcholesky!`](@ref)). A row of
+zeros is semi-definite.
 """
 function is_positive_semi_definite(M)
-    # a pivoted Cholesky with error checking off, so that a rank deficient
-    # matrix does not throw; positive semidefiniteness is then judged by
-    # whether the factorization of the rank it reports reproduces the
-    # matrix, in its pivoted order, to numerical error
-    if !isapprox(M, M')
-        return false
+    n = size(M, 1)
+    size(M, 2) == n && isapprox(M, M') || return false
+    T = complex(float(eltype(M)))
+    L = Vector{T}(undef, n*n)
+    d = [abs(M[c, c]) for c in 1:n]
+    for c in 1:n, p in c:n
+        L[(c-1)*n + p] = (M[p, c] + conj(M[c, p]))/2
     end
-    C = cholesky(Hermitian(M), RowMaximum(); check=false)
-    issuccess(C) && return true
-    L = C.L[:, 1:C.rank]
-    return isapprox(M[C.p, C.p], L * L')
+    return psdcholesky!(L, 0, n, c -> d[c], approxrtol(eltype(M), 0))
 end
 
 """
@@ -447,7 +451,12 @@ Return `true` if the Gaussian map `V -> X*V*X' + Y` of the transformation
 `X` and the noise `Y` is completely positive and trace preserving for the
 symplectic form `Omega`, that is if
 `K = Y + im*(hbar/2)*(Omega - X*Omega*X')` is Hermitian and positive
-semi-definite, and `false` otherwise.
+semi-definite, and `false` otherwise. `X` and `Y` are quadrature matrices,
+real as the quadratures and their symmetrized covariances are: a map with
+a nonzero imaginary part in either is not one, and is not CPTP (a ladder
+map is judged by [`is_cptp_ladder_pair`](@ref), whose quadrature images
+are real). The condition is formed in floating point, so integer matrices
+are judged by their values.
 
 The quadrature functions share one convention, with the scale `hbar`. The
 quadratures of a mode with the ladder operators `[a, adag] = 1` are
@@ -460,12 +469,28 @@ whose vacuum is `I`, and the condition of his Eq. 5.37. `hbar` must be
 finite and positive.
 
 `K` is a difference of terms which cancel, exactly so for a noiseless map
-(`Y = 0` with `X` symplectic), so it is judged against their scale
-`s = norm(Y) + (hbar/2)*norm(Omega)*(1 + opnorm(X)^2)` rather than against
-itself: `K` is Hermitian when `norm(K - K') <= tol` and positive
-semi-definite when the smallest eigenvalue of its Hermitian part is at least
-`-tol`, with `tol = max(atol, rtol*s)`. The default `rtol` is the square root
-of the machine epsilon of the element type, and zero when `atol` is given.
+(`Y = 0` with `X` symplectic), so it is judged against their scale rather
+than against itself, and in each of its eigenvectors `v` against the
+scale of the terms in that direction,
+`s(v) = norm(Y*v) + (hbar/2)*(norm(Omega*v) + norm(X*Omega*X'*v))`, so
+that a large noise in one direction does not hide a violation in another.
+`K` is judged in each group of the modes its terms couple, the connected
+components of the nonzeros of `Y`, `Omega` and
+`abs.(X)*abs.(Omega)*abs.(X)'`, outside which `K` is exactly zero. With
+the rows `b` of a group, `r`, the number of rows `length(b)` times the
+machine epsilon of the element type times
+`norm(Y[b,b]) + (hbar/2)*(norm(Omega[b,b]) + norm(Omega)*norm(X[b,:])^2)`,
+bounds the rounding of the group's computed eigenvalues, so that the
+rounding of a large noise does not hide a violation in an independent
+mode either. An orthogonal symplectic change of the quadrature basis
+leaves `s(v)` unchanged; one which mixes independent modes joins their
+groups, which then share their rounding. With
+`t(v) = max(atol, rtol*s(v)) + r`, `K` is positive semi-definite when every
+eigenvalue of its Hermitian part is at least `-t(v)` of its eigenvector
+`v`, and Hermitian when every eigenvalue of `im` times its anti-Hermitian
+part is at most `t(v)` in magnitude. The default `rtol` is the square
+root of the machine epsilon of the element type, and zero when `atol` is
+given.
 
 # References
 A. Serafini, "Quantum Continuous Variables: A Primer of Theoretical
@@ -473,24 +498,122 @@ Methods," CRC Press (2017).
 """
 function is_cptp(Omega, X, Y; hbar::Real = 1, atol::Real = 0,
         rtol::Real = approxrtol(promote_type(eltype(X), eltype(Y)), atol))
-    K, tol = cptpcondition(Omega, X, Y, hbar, atol, rtol)
-    if norm(K - K') > tol
-        return false
-    end
-    return isempty(K) || eigmin(Hermitian((K + K') / 2)) >= -tol
+    # a quadrature map is real, and its condition is that of a real map
+    isreal(X) && isreal(Y) || return false
+    c = cptpcondition(Omega, X, Y, hbar)
+    return isnothing(first(cptpviolation(c, hbar, atol, rtol)))
 end
 
-# the matrix `K` of the condition of `is_cptp` and the tolerance `tol` it
-# is judged to, which the dilation of the map shares
-function cptpcondition(Omega, X, Y, hbar, atol, rtol)
+# the matrix `K` of the condition of `is_cptp`, its Hermitian part `H`, and
+# the matrices of the terms it is a difference of, which the dilation of
+# the map shares; the terms are formed in the floating point type of the
+# inputs, so that a product of integer matrices does not wrap
+function cptpcondition(Omega, X, Y, hbar)
     checkhbar(hbar)
     if size(X) != size(Omega) || size(Y) != size(Omega) || size(Omega, 1) != size(Omega, 2)
         throw(DimensionMismatch(lazy"`Omega`, `X` and `Y` must be square matrices of one size; got $(size(Omega)), $(size(X)) and $(size(Y))."))
     end
-    Omegam = Matrix(Omega)
-    K = Y + im * (hbar / 2) * (Omegam - X * Omegam * X')
-    tol = max(atol, rtol * (norm(Y) + (hbar / 2) * norm(Omegam) * (1 + opnorm(X)^2)))
-    return K, tol
+    T = float(promote_type(eltype(Omega), eltype(X), eltype(Y)))
+    Omegam = Matrix{T}(Omega)
+    Xf, Yf = convert(AbstractMatrix{T}, X), convert(AbstractMatrix{T}, Y)
+    XOX = Xf * Omegam * Xf'
+    K = Yf + im * (hbar / 2) * (Omegam - XOX)
+    return (K = K, H = Hermitian((K + K') / 2), X = Xf, Y = Yf, Omega = Omegam,
+        XOX = XOX)
+end
+
+# the groups of the rows of the condition `c` of `is_cptp` which its terms
+# couple: the connected components of the pattern of nonzeros of `Y`,
+# `Omega` and `|X|*|Omega|*|X|'`, outside which the computed `K` is
+# exactly zero, as the true one is
+function cptpgroups(c)
+    n = size(c.K, 1)
+    A = abs.(c.X)
+    P = (c.Y .!= 0) .| (c.Omega .!= 0) .| (A * abs.(c.Omega) * A' .!= 0)
+    group = zeros(Int, n)
+    groups = Vector{Int}[]
+    for s in 1:n
+        iszero(group[s]) || continue
+        push!(groups, [s])
+        group[s] = length(groups)
+        k = 1
+        while k <= length(groups[end])
+            i = groups[end][k]
+            for j in 1:n
+                if iszero(group[j]) && (P[i, j] || P[j, i])
+                    group[j] = length(groups)
+                    push!(groups[end], j)
+                end
+            end
+            k += 1
+        end
+        sort!(groups[end])
+    end
+    return groups
+end
+
+# the tolerance `t(v)` of `is_cptp` of the direction `v` of a group of
+# rows, whose terms are `Y`, `Omega` and `XOX` and the rounding `r`
+cptptolerance(v, Y, Omega, XOX, hbar, atol, rtol, r) = max(atol, rtol *
+    (norm(Y * v) + (hbar / 2) * (norm(Omega * v) + norm(XOX * v)))) + r
+
+# why the condition `c` of `is_cptp` fails: `nothing` where `K` is Hermitian
+# and positive semi-definite to the tolerances of its eigenvectors, and
+# otherwise `(part, value, tolerance)`: the part of `K` which fails,
+# `:antihermitian` or `:hermitian`, and the eigenvalue and the tolerance of
+# the direction which fails. `K` is judged in each group of the rows its
+# terms couple (see `cptpgroups`), against the rounding of that group. With
+# `decompose`, the eigenvalues and eigenvectors of `H` are returned with
+# the verdict, from the decompositions of the groups, which the dilation
+# takes.
+function cptpviolation(c, hbar, atol, rtol; decompose::Bool = false)
+    K, H = c.K, c.H
+    n = size(K, 1)
+    vals = zeros(real(eltype(H)), decompose ? n : 0)
+    vecs = zeros(eltype(H), decompose ? n : 0, decompose ? n : 0)
+    violation = nothing
+    e = eps(real(float(eltype(K))))
+    for b in cptpgroups(c)
+        Yb, Ob, XOXb = c.Y[b, b], c.Omega[b, b], c.XOX[b, b]
+        # the rounding of the computed eigenvalues: of forming `K` from its
+        # terms and of the eigensolver, each within the number of rows
+        # times the machine epsilon times the norm of the terms
+        r = length(b) * e * (norm(Yb) + (hbar / 2) * (norm(Ob) +
+            norm(c.Omega) * norm(view(c.X, b, :))^2))
+        Kb = K[b, b]
+        # the anti-Hermitian part of `K`, as the Hermitian `im*(K - K')/2`
+        if isnothing(violation) && opnorm(Kb - Kb', 1) / 2 > r
+            a, W = eigen(Hermitian(im * (Kb - Kb') / 2))
+            for k in eachindex(a)
+                t = cptptolerance(view(W, :, k), Yb, Ob, XOXb, hbar, atol, rtol, r)
+                if !(abs(a[k]) <= t)
+                    violation = (part = :antihermitian, value = a[k], tolerance = t)
+                    break
+                end
+            end
+        end
+        Hb = Hermitian(H[b, b])
+        if decompose
+            F = eigen(Hb)
+            vals[b] = F.values
+            vecs[b, b] = F.vectors
+        else
+            isnothing(violation) || break
+            # most maps have no eigenvalue below the rounding
+            eigmin(Hb) >= -r && continue
+            F = eigen(Hb)
+        end
+        isnothing(violation) || continue
+        for k in eachindex(F.values)
+            F.values[k] >= -r && continue
+            t = cptptolerance(view(F.vectors, :, k), Yb, Ob, XOXb, hbar, atol, rtol, r)
+            if !(F.values[k] >= -t)
+                violation = (part = :hermitian, value = F.values[k], tolerance = t)
+                break
+            end
+        end
+    end
+    return violation, vals, vecs
 end
 
 """
@@ -525,17 +648,19 @@ end
 `[a, adag] = 1`, and `Y` is a symmetrized covariance `⟨{Δξ, Δξ†}⟩/2` of
 `ξ = [a_1, adag_1, ...]`, whose vacuum is `I/2`;
 [`ladder_to_quadrature_pair`](@ref) takes it to the quadrature covariance
-at `hbar = 1`.
+at `hbar = 1`, and `X` to the quadrature transformation, whose condition
+is judged. A map and a covariance of the operators and their conjugates
+have real quadrature images; inputs whose images are not real to the
+tolerances of the condition (see [`isrealimage`](@ref)) are not of that
+form, and the map is not CPTP.
 """
 function is_cptp_ladder_pair(X, Y; atol::Real = 0,
         rtol::Real = approxrtol(promote_type(eltype(X), eltype(Y)), atol))
-    n = size(X, 1) ÷ 2
-    # the ladder image of the quadrature symplectic form is -im*Σ, with Σ
-    # the indefinite Hermitian form; +im*Σ, used here, gives the complex
-    # conjugate of the condition in the quadrature basis, which has the same
-    # eigenvalues, so the verdict is the same
-    Omega = im * indefinite_hermitian_form_pair(n)
-    return is_cptp(Omega, X, Y; hbar = 1, atol = atol, rtol = rtol)
+    Xq = ladder_to_quadrature_pair(X)
+    Yq = ladder_to_quadrature_pair(Y)
+    Omega = symplectic_form_pair(size(Xq, 1) ÷ 2)
+    isrealimage(Xq, Yq, Omega, atol, rtol) || return false
+    return is_cptp(Omega, real(Xq), real(Yq); hbar = 1, atol = atol, rtol = rtol)
 end
 
 """
@@ -545,10 +670,40 @@ end
 """
 function is_cptp_ladder_block(X, Y; atol::Real = 0,
         rtol::Real = approxrtol(promote_type(eltype(X), eltype(Y)), atol))
-    n = size(X, 1) ÷ 2
-    # as in is_cptp_ladder_pair
-    Omega = im * indefinite_hermitian_form_block(n)
-    return is_cptp(Omega, X, Y; hbar = 1, atol = atol, rtol = rtol)
+    Xq = ladder_to_quadrature_block(X)
+    Yq = ladder_to_quadrature_block(Y)
+    Omega = symplectic_form_block(size(Xq, 1) ÷ 2)
+    isrealimage(Xq, Yq, Omega, atol, rtol) || return false
+    return is_cptp(Omega, real(Xq), real(Yq); hbar = 1, atol = atol, rtol = rtol)
+end
+
+"""
+    isrealimage(Xq, Yq, Omega, atol, rtol) -> Bool
+
+Whether the quadrature images `Xq` and `Yq` of a ladder map and its noise
+are real to the tolerances of the condition of [`is_cptp`](@ref) for the
+symplectic form `Omega` at `hbar = 1`, as for a map and a covariance of
+the operators and their conjugates, whose entries for the conjugates are
+the conjugates of those for the operators. Each is judged against its own
+scale, so that a large noise does not excuse a map without that structure:
+the norm of the imaginary part of `Xq` at most `max(atol, rtol*norm(Xq))`,
+and that of `Yq` at most `max(atol, rtol*(norm(Yq) + norm(Omega)/2))`,
+the scale of the noise and of the vacuum it adds to, against which a noise
+of rounding size beside a noiseless map is real whatever its own
+structure.
+"""
+function isrealimage(Xq, Yq, Omega, atol, rtol)
+    return norm(imag(Xq)) <= max(atol, rtol * norm(Xq)) &&
+        norm(imag(Yq)) <= max(atol, rtol * (norm(Yq) + norm(Omega) / 2))
+end
+
+# the real quadrature images of the ladder map `X` and noise `Y`, refused
+# when they are not real to the tolerances (see `isrealimage`)
+function realimages(Xq, Yq, Omega, atol, rtol)
+    if !isrealimage(Xq, Yq, Omega, atol, rtol)
+        throw(ArgumentError("The quadrature images of `X` and `Y` are not real to the tolerances, so they are not a map and a covariance of ladder operators and their conjugates: the entries for the conjugates must be the conjugates of those for the operators."))
+    end
+    return real(Xq), real(Yq)
 end
 
 """
@@ -1554,7 +1709,8 @@ defaultrtol(S, atol) =
 
 # the checks of the kernels: a vector form holds two operators per
 # amplitude and whole ports of modes, and a matrix form is twice the size
-# of its scattering matrix
+# of its scattering matrix, each of whose axes holds whole ports of modes
+# or, shorter than `w`, the modes of its first entries
 function checkvectorform(S_form, S_scattering, w, form)
     checkmodes(w)
     if length(S_form) != 2 * length(S_scattering)
@@ -1570,6 +1726,9 @@ function checkmatrixform(S_form, S_scattering, w)
     if size(S_form) != 2 .* size(S_scattering)
         throw(DimensionMismatch(lazy"The size $(size(S_form)) of the ladder or quadrature form must be twice the size $(size(S_scattering)) of the scattering matrix."))
     end
+    if any(n -> n > length(w) && mod(n, length(w)) != 0, size(S_scattering))
+        throw(DimensionMismatch(lazy"The size $(size(S_scattering)) of the scattering matrix must be, along each axis longer than the $(length(w)) mode frequencies, an integer multiple of their number: whole ports of modes."))
+    end
     return nothing
 end
 
@@ -1581,10 +1740,11 @@ function checkmodes(w)
 end
 
 # refuse a departure `err` of an entry of a form from the structure of the
-# form beyond the tolerances; an exact zero is not compared, so that
-# symbolic input converts
+# form beyond the tolerances, and one which is not a number, as a form
+# holding a NaN gives; an exact zero is not compared, so that symbolic
+# input converts
 function checkformerror(err, atol, rtol, normS, form)
-    if !iszero(err) && abs(err) > max(atol, rtol * normS)
+    if !iszero(err) && !(abs(err) <= max(atol, rtol * normS))
         error(lazy"Error in $(form) to scattering parameter conversion larger than `atol` and `rtol`.")
     end
     return nothing
@@ -1798,7 +1958,9 @@ mode of scattering index `i` having the frequency
 `w[mod(i-1, length(w))+1]`. Each entry and its conjugate take two of the
 four entries of the two by two block of its row and column, according to
 the operators of the two modes, and the other two are zero.
-`S_scattering` may be rectangular.
+`S_scattering` may be rectangular; an axis longer than `w` holds whole
+ports, a multiple of `length(w)` modes, and a shorter one the modes of
+the first entries of `w`.
 
 See also [`ladder_to_scattering_pair`](@ref),
 [`scattering_to_ladder_block`](@ref) and
@@ -1904,9 +2066,9 @@ operator order is `S_bogoliubov`, between modes of signed frequencies `w`;
 the inverse of [`scattering_to_ladder_pair`](@ref). Each entry is the
 average of the two entries of the form holding it and its conjugate; if
 their difference, or an entry of the form which should be zero, exceeds
-`max(atol, rtol*norm(S_bogoliubov))`, it is an error. The default `rtol`
-is the smaller dimension of `S_bogoliubov` times the machine epsilon of
-its element type, and zero when `atol` is given. Input which is not of
+`max(atol, rtol*norm(S_bogoliubov))` or is not a number, it is an error.
+The default `rtol` is the smaller dimension of `S_bogoliubov` times the
+machine epsilon of its element type, and zero when `atol` is given. Input which is not of
 floating point type, such as symbolic input, is converted with both
 tolerances zero.
 """
@@ -1948,8 +2110,8 @@ operator order is `S_symplectic`, between modes of signed frequencies `w`;
 the inverse of [`scattering_to_quadrature_pair`](@ref). The real and the
 imaginary part of each entry are the averages of the two entries of its
 block holding each; if the differences exceed
-`max(atol, rtol*norm(S_symplectic))`, it is an error. See
-[`ladder_to_scattering_pair`](@ref) for the default tolerances.
+`max(atol, rtol*norm(S_symplectic))` or are not numbers, it is an error.
+See [`ladder_to_scattering_pair`](@ref) for the default tolerances.
 """
 function quadrature_to_scattering_pair(S_symplectic::AbstractMatrix{T}, w; atol::Real=0,
     rtol::Real=defaultrtol(S_symplectic, atol)) where T<:Union{AbstractFloat,Complex{<:AbstractFloat}}
@@ -2830,8 +2992,8 @@ J. Phys., vol. 102, no. 10, pp. 497–507, Oct. 2024, doi: 10.1139/cjp-2024-0070
 function autonne_takagi(M::AbstractMatrix; atol::Real = 0,
         rtol::Real = approxrtol(eltype(M), atol))
 
-    # `svd` has no method for a complex `Symmetric` matrix in Julia 1.10
-    # and 1.11, so the plain matrix is factorized
+    # `svd` has no method for a complex `Symmetric` matrix in Julia 1.11,
+    # so the plain matrix is factorized
     F = svd(symmetricpart(Matrix(M), atol, rtol))
     # an empty matrix has nothing to rotate
     isempty(F.S) && return (Λ = F.S, W = F.U)
@@ -3178,25 +3340,22 @@ covariances of [`is_cptp`](@ref).
 `K = Y + im*(hbar/2)*(Omega - X*Omega*transpose(X))` the matrix of
 [`is_cptp`](@ref), which is Hermitian and positive semi-definite for a
 CPTP map, and so `Y`, its real part. `K` is judged as `is_cptp` judges
-it, to the same tolerance `tol = max(atol, rtol*s)` of the scale
-`s = norm(Y) + (hbar/2)*norm(Omega)*(1 + opnorm(X)^2)`: an eigenvalue down
-to `-tol` is rounding and taken as zero, and a map `is_cptp` refuses
-throws an `ArgumentError`.
+it, to the tolerances `t(v)` of its eigenvectors, from the one
+eigendecomposition of each group of modes which gives `B`: a map
+`is_cptp` refuses throws an `ArgumentError`, and in one it accepts a
+negative eigenvalue of `K` is rounding and taken as zero.
 """
 function B_from_X_Y_quadrature(Omega::AbstractMatrix, X::AbstractMatrix{<:Real},
     Y::AbstractMatrix{<:Real}; hbar::Real = 1, atol::Real = 0,
     rtol::Real = approxrtol(promote_type(eltype(X), eltype(Y)), atol))
-    K, tol = cptpcondition(Omega, X, Y, hbar, atol, rtol)
-    if norm(K - K') > tol
-        throw(ArgumentError(lazy"The map is not completely positive and trace preserving: `Y` is not symmetric to the tolerance $(tol)."))
-    end
-
-    vals, vecs = eigen(Hermitian((K + K') / 2))
-
-    # an eigenvalue below zero by more than the tolerance is a map which is
-    # not CPTP; one within it is rounding
-    if !isempty(vals) && vals[1] < -tol
-        throw(ArgumentError(lazy"The map is not completely positive and trace preserving: `Y + im*(hbar/2)*(Omega - X*Omega*X')` has the eigenvalue $(vals[1]), below zero by more than the tolerance $(tol)."))
+    c = cptpcondition(Omega, X, Y, hbar)
+    # a direction in which `K` is negative by more than its tolerance is a
+    # map which is not CPTP; the rest of a negative eigenvalue is rounding
+    v, vals, vecs = cptpviolation(c, hbar, atol, rtol; decompose = true)
+    if !isnothing(v) && v.part === :antihermitian
+        throw(ArgumentError(lazy"The map is not completely positive and trace preserving: `Y` is not symmetric to the tolerances of its directions; `im` times the anti-Hermitian part of `Y + im*(hbar/2)*(Omega - X*Omega*X')` has the eigenvalue $(v.value), beyond the tolerance $(v.tolerance) of its direction."))
+    elseif !isnothing(v)
+        throw(ArgumentError(lazy"The map is not completely positive and trace preserving: `Y + im*(hbar/2)*(Omega - X*Omega*X')` has the eigenvalue $(v.value), below the tolerance -$(v.tolerance) of its direction."))
     end
     clamp!(vals, 0, Inf)
 
@@ -3302,7 +3461,8 @@ of the ladder transformation `X` and noise `Y` of `n` modes with an
 environment in the vacuum. `Y` is a symmetrized covariance with the vacuum
 `I/2` ([`is_cptp_ladder_pair`](@ref)), so the block `B` of the Bogoliubov
 matrix from the environment to the system adds `Y = B*B'/2`. A map which
-is not CPTP to the tolerances `atol` and `rtol` of `is_cptp_ladder_pair`
+is not CPTP to the tolerances `atol` and `rtol` of `is_cptp_ladder_pair`,
+or whose `X` and `Y` have quadrature images which are not real to them,
 throws an `ArgumentError`.
 
 """
@@ -3313,8 +3473,9 @@ function X_Y_to_bogoliubov_pair(X::AbstractMatrix, Y::AbstractMatrix; atol::Real
     # map X and the congruence which converts the covariance Y; R involves
     # no hbar, so the symmetrized covariance, vacuum I/2, becomes the
     # quadrature covariance at hbar = 1
-    X_quadrature = real(ladder_to_quadrature_pair(X))
-    Y_quadrature = real(ladder_to_quadrature_pair(Y))
+    X_quadrature, Y_quadrature = realimages(ladder_to_quadrature_pair(X),
+        ladder_to_quadrature_pair(Y), symplectic_form_pair(size(X, 1) ÷ 2),
+        atol, rtol)
 
     # compute B from X and Y
     B = B_from_X_Y_quadrature_pair(X_quadrature, Y_quadrature; hbar = 1, atol, rtol)
@@ -3337,8 +3498,9 @@ function X_Y_to_bogoliubov_block(X::AbstractMatrix, Y::AbstractMatrix; atol::Rea
 
     # as in X_Y_to_bogoliubov_pair, the conversion takes the covariance Y
     # to the quadrature covariance at hbar = 1
-    X_quadrature = real(ladder_to_quadrature_block(X))
-    Y_quadrature = real(ladder_to_quadrature_block(Y))
+    X_quadrature, Y_quadrature = realimages(ladder_to_quadrature_block(X),
+        ladder_to_quadrature_block(Y), symplectic_form_block(size(X, 1) ÷ 2),
+        atol, rtol)
 
     # compute B from X and Y
     B = B_from_X_Y_quadrature_block(X_quadrature, Y_quadrature; hbar = 1, atol, rtol)
@@ -3603,8 +3765,11 @@ complex function: the delay `tau` is the least squares slope of the
 unwrapped phase of the samples, and the real and imaginary parts of the
 undelayed samples `S*cis(w0*tau)` are interpolated quadratically, then
 multiplied by `cis(-w*tau)`. A delay line is then followed exactly however
-often its phase winds between the samples, and a transmission zero, where
-the magnitude has a kink and the phase a step, is crossed smoothly.
+often its phase winds across the band, provided its phase advances by
+less than pi between adjacent samples: unwrapping cannot tell a larger
+advance from its alias, whose delay is then the one fitted. A transmission
+zero, where the magnitude has a kink and the phase a step, is crossed
+smoothly.
 
 A negative frequency takes the complex conjugate of the value at its
 magnitude. A frequency within rounding of an end of `w0`, such as an idler

@@ -233,6 +233,14 @@ end
             JC.setdrive!(prob, 1)
         end
     end
+    # a single precision problem has the double precision one's drive
+    # derivative, to its precision
+    c = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)),
+        (:j, 1, 0, JosephsonJunction(1e-9))])
+    problem(T) = JC.hbnonlinearproblem((2pi*4.8e9,), (2,), [(mode = (1,), port = 1, current = 0.1e-6)], c;
+        method = NewtonKrylov(precision = T))
+    p64, p32 = problem(Float64), problem(Float32)
+    @test hbnlp_relerr(JC.hbdFdp!(zeros(length(p32)), p32), JC.hbdFdp!(zeros(length(p64)), p64)) < 1e-6
 end
 
 @testset "JacobianOperator" begin
@@ -252,6 +260,14 @@ end
     y = ones(n)
     mul!(y, J, v, 2.0, 3.0)
     @test hbnlp_relerr(y, 2 .* (Jr*v) .+ 3 .* ones(n)) < 1e-12
+    # a zero beta does not read the destination, and the transposed
+    # products take the same form
+    @test hbnlp_relerr(mul!(fill(NaN, n), J, v, 2.0, 0.0), 2 .* (Jr*v)) < 1e-12
+    for Jt in (J', transpose(J))
+        @test hbnlp_relerr(mul!(fill(NaN, n), Jt, w, 2.0, 0.0), 2 .* (transpose(Jr)*w)) < 1e-10
+        y = ones(n)
+        @test hbnlp_relerr(mul!(y, Jt, w, 2.0, 3.0), 2 .* (transpose(Jr)*w) .+ 3) < 1e-10
+    end
     # the operator keeps its point when the caller moves `u` in place and
     # something else then moves the problem
     u .*= 2
@@ -268,15 +284,41 @@ end
     pf = JC.hbnonlinearproblem(args...; assemblejacobian = false)
     pa = JC.hbnonlinearproblem(args...; assemblejacobian = true)
     @test isnothing(pf.jacobian)
+    # nor the tables of the mode pairs, which only an assembly reads
+    maps = (pf.parts.Amatrixindicesaliased, pf.parts.Amatrixconjindices)
+    @test all(a -> a isa JC.FourierPairMap && isnothing(a.dense), maps)
+    @test isnothing(pf.sys.realjacobianplan)
+    direct = JC.hbnonlinearproblem(args...; method = Newton(), assemblejacobian = false)
+    @test isnothing(direct.sys.realjacobianplan)
     @test !isnothing(pa.jacobian)
     # the products are the same either way
     n = length(pf); u = 0.05 .* randn(n); v = randn(n)
     @test hbnlp_relerr(JC.hbjvp!(zeros(n), pf, u, v),
                  JC.hbjvp!(zeros(n), pa, u, v)) < 1e-14
+    @test all(a -> isnothing(a.dense), maps)
     # the transposed product needs no assembled Jacobian either
     w = randn(n)
     @test hbnlp_relerr(JC.hbvjp!(zeros(n), pf, u, w),
                  JC.hbvjp!(zeros(n), pa, u, w)) < 1e-14
+end
+
+@testset "a matrix-free problem takes memory in proportion to its modes" begin
+    # A problem which is never assembled holds nothing per pair of modes,
+    # and neither does its mode diagonal preconditioner: twice the modes
+    # take about twice the bytes, where a table of the pairs takes four
+    # times. Measured inside functions, as below.
+    circuit, defs = testjpacircuitnumeric()
+    problem(n) = JC.hbnonlinearproblem((2*pi*4.75001e9,), (n,),
+        [(mode=(1,),port=1,current=0.02e-6)], circuit, defs;
+        assemblejacobian = false)
+    problembytes(n) = (problem(n); @allocated problem(n))
+    @test problembytes(2048) < 2.5*problembytes(1024)
+    function diagonalbytes(n)
+        p = problem(n); u = zeros(length(p))
+        JC.preconditioner(p, u)
+        return @allocated JC.preconditioner(p, u)
+    end
+    @test diagonalbytes(2048) < 2.5*diagonalbytes(1024)
 end
 
 @testset "the products do not allocate" begin
@@ -296,16 +338,12 @@ end
     # launch spans more than one workgroup of 64 items, a few kilobytes per
     # launch which is not the plan's doing. The unpadded grids keep every
     # launch inside one workgroup, so what is measured is the plan itself.
-    # Julia 1.10 allocates a few hundred bytes per product that 1.11 and
-    # later do not; the products are judged on the current release, so the
-    # checks are skipped on the long-term support release.
-    allocskip = VERSION < v"1.11"
     for (nm, prob) in hbnlp_testproblems(; padded = false)
         @testset "$nm" begin
             n = length(prob)
             u = 0.05 .* randn(n); v = randn(n); w = randn(n)
-            @test jvpallocs(prob, u, v) == 0 skip = allocskip
-            @test vjpallocs(prob, u, w) == 0 skip = allocskip
+            @test jvpallocs(prob, u, v) == 0
+            @test vjpallocs(prob, u, w) == 0
         end
     end
 end
@@ -370,16 +408,15 @@ end
     wp = (2*pi*4.75001e9,); src = [(mode=(1,),port=1,current=0.00565e-6)]
     @test JC.NewtonKrylov() isa JC.AbstractHBNonlinearSolver
     @test JC.Newton() isa JC.AbstractHBNonlinearSolver
-    @test JC.QuasiNewton(anderson = 3).anderson == 3
     # the definitions are optional for a circuit whose values are numbers
     @test JC.hbnonlinearproblem(wp, (8,), src, circuit).u0 ==
         JC.hbnonlinearproblem(wp, (8,), src, circuit, defs).u0
 
     ref = JC.hbnlsolve(wp, (8,), src, circuit, defs;
-                       keyedarrays=false, atol=1e-14)
+                       keyedarrays=false, rtol=1e-14)
     @test ref.solverinfo.converged
     s = JC.hbnlsolve(wp, (8,), src, circuit, defs;
-                     keyedarrays=false, atol=1e-14, method=JC.Newton())
+                     keyedarrays=false, rtol=1e-14, method=JC.Newton())
     @test s.solverinfo.converged
     @test isapprox(s.nodeflux, ref.nodeflux; rtol=1e-8)
 
@@ -417,7 +454,7 @@ end
         return (u, norm(F) <= prob.atol)
     end
     s = JC.hbnlsolve(wp, (8,), src, circuit, defs; keyedarrays = false,
-        method = looped, atol = 1e-12)
+        method = looped, rtol = 1e-12)
     @test s.solverinfo.converged
     @test isapprox(s.nodeflux, ref.nodeflux; rtol = 1e-8)
     # a solver claiming a root it has not reached is held to the tolerance,
@@ -431,7 +468,7 @@ end
         return (u, true)
     end
     t = @test_logs (:warn,) JC.hbnlsolve(wp, (8,), src, circuit, defs;
-        keyedarrays = false, method = twosteps, atol = 1e-12)
+        keyedarrays = false, method = twosteps, rtol = 1e-12)
     @test !t.solverinfo.converged
     @test t.solverinfo.stages[end].reason === :external
     @test t.solverinfo.finalresidual < t.solverinfo.initialresidual
@@ -452,8 +489,54 @@ end
     h = @test_logs (:warn,) JC.hbnlsolve(wp, (8,), src, circuit, defs;
         keyedarrays = false, method = halfway)
     @test !h.solverinfo.converged
+    # a solver which stops where the residual meets the tolerance is held
+    # to the verdict of every solve: a junction biased past its critical
+    # current has no operating point, and the point a plain Newton
+    # iteration brings below the tolerance, the residual a quarter a step
+    # and the correction a half, is refused; below it the root is accepted
+    Lj = 1000e-12
+    biased(Ib) = Circuit([:p1 => Port(1; Z0 = 50.0), :l => Inductor(1e-9),
+        :jj => JosephsonJunction(Lj), :c2 => Capacitor(1000e-15),
+        :ib => CurrentSource(Ib)],
+        [((:p1, 1), (:l, 1)), ((:l, 2), (:jj, 1), (:c2, 1), (:ib, 2)),
+         ((:jj, 2), (:c2, 2), (:p1, 2), (:ib, 1), Ground)])
+    plain = JC.ExternalSolver() do prob, u0
+        u = copy(u0); F = similar(u); J = copy(prob.jacobian)
+        JC.hbresidual!(F, prob, u)
+        for _ in 1:60
+            norm(F) <= prob.atol && return (u, true)
+            JC.hbjacobian!(J, prob, u)
+            u .-= J \ F
+            JC.hbresidual!(F, prob, u)
+        end
+        return (u, false)
+    end
+    held(d) = JC.hbnlsolve((2*pi*4e9,), (2,), [(mode = (1,), port = 1,
+        current = 1e-12)], biased((1 + d)*LjtoIc(Lj)); dc = true, odd = true,
+        even = true, keyedarrays = false, method = plain,
+        warnnotconverged = false).solverinfo
+    past = held(1e-10)
+    @test !past.converged && past.stages[end].reason === :external
+    @test held(-1e-3).converged
 end
 
+end
+
+@testset "three tones, two of them commensurate" begin
+    # the refusal of two retained modes at one frequency holds for any
+    # number of tones: of three, the first and the third are commensurate
+    # and the second is not, so (3,0,0) and (0,0,1) are one frequency; the
+    # incommensurate three tone problem above is accepted, and so is this
+    # one once the harmonics retained hold no such pair
+    circuit, defs = testjpacircuitnumeric()
+    w = 2*pi*4.75e9
+    sources = [(mode=(1,0,0),port=1,current=1e-8), (mode=(0,1,0),port=1,current=5e-9),
+        (mode=(0,0,1),port=1,current=3e-9)]
+    three(Nharmonics) = JC.hbnonlinearproblem((w, sqrt(2)*w, 3*w), Nharmonics,
+        sources, circuit, defs; Nevaluationharmonics = map(i -> 2i, Nharmonics))
+    message = try three((3,1,1)) catch e; sprint(showerror, e) end
+    @test occursin("(3, 0, -1)", message)
+    @test three((1,1,1)) isa JC.HBNonlinearProblem
 end
 
 # The augmented problem: with an explicit direct current block the system
@@ -560,5 +643,27 @@ end
         # static gauge and not a different state
         turns = (a.nodeflux .- b.nodeflux) ./ (2*pi)
         @test all(x -> isapprox(x, round(real(x)); atol = 1e-8), turns)
+    end
+end
+
+@testset "an external solver's state is held to the tolerance in the problem's precision" begin
+    # a DC inductor and the same candidate phase returned as Float32,
+    # Float16 and Float64: its residual, the current balance phi/L - b, is
+    # measured in double precision whatever the container, and misses
+    # `atol` in each
+    L = 3.0
+    lin = Circuit([(:p, 1, 0, Port(1; Z0 = 1.0)), (:l, 1, 0, Inductor(L))])
+    b = Float64(Float32(1/L))
+    drive = [(mode = (0,), port = 1, current = b*JosephsonCircuits.phi0)]
+    solve(U) = hbnlsolve((1.0,), (0,), drive, lin; dc = true,
+        method = JosephsonCircuits.ExternalSolver((p, u0) -> (U[one(U)], true)),
+        keyedarrays = false, rtol = 1e-12, warnnotconverged = false).solverinfo
+    reference = solve(Float64)
+    @test !reference.converged
+    @test isapprox(reference.finalresidual, abs(1/L - b); rtol = 1e-6)
+    for U in (Float32, Float16)
+        s = solve(U)
+        @test s.converged == reference.converged
+        @test s.finalresidual == reference.finalresidual
     end
 end

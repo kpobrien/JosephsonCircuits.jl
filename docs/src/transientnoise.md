@@ -119,15 +119,29 @@ Modes on the same port can overlap. `plan.gram` records their overlap;
 `plan.vacuum` and `plan.commutator` include the resulting cross-mode terms.
 Use those matrices as the reference, rather than assuming `I/2` and
 independent canonical pairs. [`transientquantumvjp!`](@ref) is the
-transpose of the measurement. [`transientiq`](@ref) instead measures
+transpose of the measurement. `transientquantum(plan, solution.outgoing)`,
+or [`transientquantum!`](@ref) in place, reads the photon-normalized
+quadratures of a classical trace in the plan's modes; a coherent mode
+holds `(X^2 + P^2)/2` photons. [`transientiq`](@ref) instead measures
 classical peak phasors.
 
 ## Baths and the initial fluctuations
 
 The classical record must start at an equilibrium compatible with a
-constant passive prehistory. The check includes node flux and rate, line
-waves, and rational-block states. For a pumped nonlinear circuit, a smooth
-ramp from an equilibrium is one way to meet this requirement.
+constant passive prehistory. The check requires that the drift balances
+the drive at the start, that no inductive flux or junction phase moves,
+that the drive one step before the start is the same, that rational-block
+states are at rest, and that each line port's arriving wave is constant
+over every stored sample its reads during the record reach (its delay
+and the interpolation stencil), one port at a time, so waves on lines of
+different delays cannot cancel in the check. Each condition holds to
+`1e-6` of the terms it compares and to the tolerance the trajectory was
+solved with, a phase within `atol` and a rate within `atol/dt`, so the
+state a solve left at rest under a bias, `transientstate(solution)`, is an
+accepted start for the next. That the drive was constant
+before the record cannot be proved from these samples and remains the
+caller's contract. For a pumped nonlinear circuit, a smooth ramp from an
+equilibrium is one way to meet this requirement.
 
 Zero classical initial voltage does not mean zero initial quantum noise.
 For each bath frequency, the calculation initializes the stationary
@@ -136,9 +150,8 @@ stored in reactive elements and its correlation with subsequent forcing.
 Lines carry the fluctuations that entered before the record; rational
 blocks carry their stationary internal fluctuations.
 
-Trapezoidal and backward Euler use the stationary response of their own
-discrete rules. Gauss–Legendre uses the continuous stationary response,
-whose discretization mismatch is fourth order at resolved frequencies.
+The start uses the continuous stationary response, whose mismatch with
+the rule's own falls with the rule's order at resolved frequencies.
 The initial-noise treatment must therefore be included in time-step and
 cutoff convergence checks. See [theory](transienttheory.md#Quantum-noise).
 
@@ -153,7 +166,8 @@ Ports, internal resistors and scattering blocks take the temperatures
 and noise models of the
 [temperature table](conventions.md#Noise-normalization-and-temperature),
 as in harmonic balance; the temperature passed to `transientnoisebaths`
-is that of a resistor which states none.
+is that of every internal resistor and `Passive()` block which states
+none.
 
 For a resistor `R` at a positive angular frequency `w`, a quadrature weight
 `dw`, both in rad/s, gives cosine and sine Norton-current amplitudes
@@ -163,7 +177,10 @@ I_{\mathrm{peak}}=2\sqrt{\frac{\hbar\omega\,d\omega}{2\pi R}}.
 ```
 
 Their independent quadratures have variance `nbar + 1/2`, with
-`nbar = thermaloccupation(w, T)`.
+`nbar = thermaloccupation(w, T)`. A negative resistor is an inverted
+bath: its amplitude takes `|R|`, its noise is the same, and its
+commutator has the opposite sign, as for the negative-resistance
+amplifier of harmonic balance.
 The current's variance over the band is then
 `(2*hbar*w/R)*coth(hbar*w/(2kT))*dw/(2pi)`, approaching Johnson's
 `4kT/R*dw/(2pi)` at high temperature.
@@ -213,10 +230,9 @@ These calls illustrate grid selection; agreement must be checked for the
 particular trajectory. Smooth measurement envelopes usually suppress
 remote spectral leakage more effectively than rectangular windows.
 
-When `inputs` is supplied for stationary gain, the bath must cover its
-Fourier coefficients on the matching bins with weights `2pi/T`. Do not use
-arbitrary integration weights and interpret that gain as the same input
-normalization.
+When `inputs` is supplied for stationary gain, the bath must lie on the
+record's Fourier bins with weights `2pi/T` and cover every input mode;
+any other grid is refused.
 
 ## Pulsed gain or stationary gain
 
@@ -231,17 +247,69 @@ for comparison with settled HB gain. They approach one another when the
 windows are long compared with the circuit's memory; for short windows,
 their difference is expected.
 
+## Stability
+
+The noise is the response of the circuit linearized about the record and
+assumes that linearization stable. The linearization at the start is
+checked for each part of the circuit that nothing couples to the rest.
+A part is accepted where its energy cannot grow: its capacitance and
+conductance positive semidefinite, its scattering blocks passive, the
+inductance matrix of its coupled inductors positive definite, or
+semidefinite with exactly the null vectors of its perfect couplings, and
+its stiffness, that of its inductors, coupled inductors and junctions
+together, positive semidefinite on the fluxes those couplings allow.
+Each matrix is tested at the scale of its own entries and to the
+rounding of the matrix formed, so a large element elsewhere does not
+mask a negative one; the stiffness with coupled inductors is judged by
+the inertia of the matrix that holds their currents, so a nearly perfect
+coupling does not mask one either.
+
+Otherwise a part without lines is checked by its modes, the finite roots
+of `det(s^2 C + s G + K + R(s)) = 0`. How many roots are finite is read
+from the structure of the matrices, and a part whose roots cannot be told
+from the infinite ones is refused. A mode at exactly zero by the
+structure, the flux of a node no inductor holds or the flux offset of a
+subnetwork no inductor connects to ground, is accepted. Another mode is
+refused as growing only where its value refined in extended precision
+grows beyond the reach of the rounding of the circuit's entries, and
+that refined growth is the one the refusal states. A mode near the axis,
+within that reach, as a lossless mode is, is accepted only where a
+circuit whose entries are moved by at most their rounding has every such
+mode decaying, which the screen shows in extended precision; modes whose
+growth it cannot decide either way are refused as not resolved. A block
+passive only within the tolerance of its passivity assessment is judged
+by the modes, not by its passivity.
+
+A part with lines is accepted only where it is passive, the lines being
+lossless; its conductance is that of its elements, without the lines'
+own admittance on their terminals. A part with lines that is not shown
+passive is refused, not computed, and its blocks are judged at the
+assessment's own tolerance. A part joined to a pumped block is judged at
+the start by its junctions alone: its stability is not certified, while
+every other part of the circuit is checked as above. For any circuit
+with an active element, check the linearization with
+[`hbstability`](@ref), passing `pumpfrequency` when the circuit has a
+pumped block. A tabulated block without a Laplace realization must first
+be fitted with [`RationalScattering`](@ref) for the pole analysis.
+
 ## Diagnostics and convergence
 
-The diagnostics compare propagated and expected commutators and test the
-uncertainty relation
+The diagnostics compare propagated and expected commutators, each entry at
+the scale of its own modes, so that redundant well-resolved modes do not
+hide another's error, and test the uncertainty relation
 
 ```math
 V+\frac{i}{2}\Omega_{\mathrm{expected}}\succeq0.
 ```
 
 A failed check is reported, not repaired by rescaling the result. Passing
-is necessary but does not establish convergence. Refine independently:
+is necessary but does not establish convergence.
+
+The rule, [`LobattoIIIA`](@ref), does not damp a lossless mode, so it
+removes no vacuum fluctuation a resonator holds; its error is the phase
+error of [the stepping rule](transient.md#Stepping-rule), which moves a
+resonance by about `ω (ω Δt)^4/720`. Choose the step so that the shift
+stays well inside the narrowest linewidth in the record, and refine it as below. Refine independently:
 
 1. Time step, with the classical trajectory and derivatives recomputed.
 2. Bath cutoff, including relevant circuit resonances and conversion bands.
@@ -259,14 +327,17 @@ illustrates the role of settling time.
 [`transientquantumefficiency`](@ref) accepts a phase-insensitive one-mode
 channel: a scaled rotation for phase-preserving gain, or a scaled
 reflection for phase conjugation, together with isotropic covariance
-`v*I`. It reports photon gain `G` and `QE=G/(2v)`, with the package's
-ideal-gain reference. The covariance holds every bath in its state, the
-input's own port included, so the QE is that of the measurement, as
-`hbsolve` reports it.
+`v*I`. It returns the photon gain `G`, `QE = G/(2v)` and `QEideal`, the
+quantities `hbsolve` reports under the same names. The covariance holds
+every bath in its state, the input's own port included, so the QE is that
+of the measurement. `QEideal` is that of an ideal phase-preserving
+amplifier of the same gain with its inputs in the vacuum, one at or below
+unity gain and `G/(2G - 1)` above it; `QE/QEideal` is the distance from
+the quantum limit.
 
 Phase-sensitive gain and anisotropic covariance need the full matrices;
-the scalar reduction rejects them. See [`transientquantumefficiency`](@ref)
-for its tolerances and the convention below unity gain.
+the scalar reduction rejects them. See
+[`transientquantumefficiency`](@ref) for its tolerances.
 
 ## Scattering blocks and correlated baths
 
@@ -283,7 +354,10 @@ consistent with the HB model. A fitted block's covariance is completed
 against its fitted transfer functions. See [pumped-block contracts](scattering.md#Correlated-noise-and-fit-tolerances).
 
 Correlated pumped-block frequencies cannot be tiled independently, so the
-required frequency accumulator must fit the memory budget. For ordinary
+required frequency accumulator must fit the memory budget, the
+`memorybudget` keyword of `transientnoise` (by default a quarter of the
+host's total memory or of a device's free memory; the adjoint's tiles of
+independent baths take a quarter of the free memory). For ordinary
 independent baths, condition and frequency tiling trade extra adjoint
 passes for memory. See [noise cost](performance.md#Noise-calculation-cost)
 and [implementation notes](implementation.md#Pumped-block-noise).

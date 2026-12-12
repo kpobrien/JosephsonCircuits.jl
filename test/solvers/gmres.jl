@@ -7,6 +7,10 @@ using JosephsonCircuits, LinearAlgebra, SparseArrays, Random, Test, Logging
 matrixproduct(A) = (w, v) -> mul!(w, A, v)
 factorsolve(F) = (z, v) -> ldiv!(z, F, v)
 
+# the inverse of a diagonal scaled by a factor of the vector it is applied
+# to: a preconditioner which is not linear
+scaledjacobi(d) = (z, v) -> (z .= (1 + tanh(v[1]/norm(v))/2) .* v ./ d; z)
+
 # the inverse of a diagonal, as a preconditioner of the package's interface
 struct JacobiP <: JosephsonCircuits.AbstractPreconditioner
     d::Vector{Float64}
@@ -20,9 +24,8 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
 @testset verbose=true "krylov" begin
 
     @testset "argument checking" begin
-        @test_throws ArgumentError JosephsonCircuits.GMRESWorkspace(5, 0)
-        @test_throws ArgumentError JosephsonCircuits.GMRESWorkspace(-1, 3)
-        ws = JosephsonCircuits.GMRESWorkspace(5, 3)
+        @test_throws ArgumentError JosephsonCircuits.GMRESWorkspace(zeros(5), 0)
+        ws = JosephsonCircuits.GMRESWorkspace(zeros(5), 3)
         A = Matrix(1.0I, 5, 5)
         op! = matrixproduct(A)
         @test_throws DimensionMismatch JosephsonCircuits.gmres!(
@@ -33,6 +36,26 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
             zeros(5), op!, ones(5), ws; rtol = -1.0)
         @test_throws ArgumentError JosephsonCircuits.gmres!(
             zeros(5), op!, ones(5), ws; maxrestarts = 0)
+        @test_throws ArgumentError JosephsonCircuits.gmres!(
+            zeros(5), op!, ones(5), ws; maxiterations = 0)
+    end
+
+    @testset "an iteration cap ends the cycle it falls in" begin
+        # capped at 7 Arnoldi steps, a long cycle stops where a cycle of
+        # 7 steps would, and returns that cycle's correction
+        n = 60
+        A = Matrix(Diagonal(1.0 .+ (1:n)./n)) + 0.05*randn(MersenneTwister(3), n, n)
+        b = ones(n)
+        x, y = zeros(n), zeros(n)
+        out = JosephsonCircuits.gmres!(x, matrixproduct(A), b,
+            JosephsonCircuits.GMRESWorkspace(b, 40); rtol = 1e-12,
+            maxrestarts = 4, maxiterations = 7)
+        short = JosephsonCircuits.gmres!(y, matrixproduct(A), b,
+            JosephsonCircuits.GMRESWorkspace(b, 7); rtol = 1e-12,
+            maxrestarts = 1)
+        @test out.iterations == short.iterations == 7
+        @test out.reason === short.reason === :iterationlimit
+        @test x ≈ y rtol = 1e-12
     end
 
     @testset "the basis grows to what the iteration uses" begin
@@ -63,10 +86,31 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         # growth stops at the restart length: a basis asked for more keeps
         # its width
         @test size(JosephsonCircuits.ensurecolumns!(ws, 10*m), 2) == m + 1
+        # a widening the memory does not admit is refused, and the cycles
+        # restart at the width the basis was born with: the solve above,
+        # which needs more than its 16 columns, runs its one cycle of 16
+        # steps and says why it stopped, and given more cycles it converges
+        # at that width
+        ws = JosephsonCircuits.GMRESWorkspace(b, m)
+        JosephsonCircuits.hostfreememory[] = 1
+        try
+            held = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
+                rtol = 1e-12, maxrestarts = 1)
+            @test !held.converged && held.reason === :memory
+            @test held.iterations == 16
+            @test size(ws.V, 2) == size(ws.Z, 2) == 16
+            @test held.residual < 1e-3*norm(b)
+            held = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
+                rtol = 1e-12, maxrestarts = 20)
+            @test held.converged
+            @test norm(A*x - b) <= 1e-10*norm(b)
+        finally
+            JosephsonCircuits.hostfreememory[] = 0
+        end
     end
 
     @testset "zero right hand side" begin
-        ws = JosephsonCircuits.GMRESWorkspace(4, 3)
+        ws = JosephsonCircuits.GMRESWorkspace(zeros(4), 3)
         A = Matrix(2.0I, 4, 4)
         out = JosephsonCircuits.gmres!(ones(4), matrixproduct(A), zeros(4), ws)
         @test out.converged
@@ -78,7 +122,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
             A = randn(n, n) + 5n*I     # diagonally dominant, well conditioned
             b = randn(n)
             xref = A \ b
-            ws = JosephsonCircuits.GMRESWorkspace(n, n)
+            ws = JosephsonCircuits.GMRESWorkspace(zeros(n), n)
             x = zeros(n)
             out = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
                 rtol = 1e-12, maxrestarts = 4)
@@ -96,7 +140,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         n = 12
         A = randn(n, n) + 3n*I
         b = randn(n)
-        ws = JosephsonCircuits.GMRESWorkspace(n, 2n)
+        ws = JosephsonCircuits.GMRESWorkspace(zeros(n), 2n)
         x = zeros(n)
         out = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
             rtol = 1e-13, maxrestarts = 1)
@@ -111,7 +155,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         b = randn(n)
         xref = A \ b
         for m in (5, 15, n)
-            ws = JosephsonCircuits.GMRESWorkspace(n, m)
+            ws = JosephsonCircuits.GMRESWorkspace(zeros(n), m)
             x = zeros(n)
             out = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
                 rtol = 1e-11, maxrestarts = 50)
@@ -127,7 +171,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         b = randn(n)
         Aop! = matrixproduct(A)
 
-        ws1 = JosephsonCircuits.GMRESWorkspace(n, 40)
+        ws1 = JosephsonCircuits.GMRESWorkspace(zeros(n), 40)
         x1 = zeros(n)
         out1 = JosephsonCircuits.gmres!(x1, Aop!, b, ws1; rtol = 1e-10,
             maxrestarts = 30)
@@ -135,7 +179,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         # exact preconditioner: one iteration, and the answer is the direct one
         F = lu(A)
         Mop! = factorsolve(F)
-        ws2 = JosephsonCircuits.GMRESWorkspace(n, 40)
+        ws2 = JosephsonCircuits.GMRESWorkspace(zeros(n), 40)
         x2 = zeros(n)
         out2 = JosephsonCircuits.gmres!(x2, Aop!, b, ws2; Mop! = Mop!,
             rtol = 1e-10, maxrestarts = 30)
@@ -145,6 +189,22 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         @test out2.iterations <= 2
         @test isapprox(x1, x2; rtol = 1e-6)
         @test isapprox(x2, A \ b; rtol = 1e-8)
+    end
+
+    @testset "the correction combines the preconditioned basis" begin
+        # the preconditioner's images of the basis vectors are what the
+        # Arnoldi relation holds for, so a correction combined from them
+        # has the recurrence's residual even when the preconditioner does
+        # not apply linearly, as one in single precision whose rounding its
+        # condition amplifies does not
+        rng = MersenneTwister(3); n = 40
+        A = Matrix(Diagonal(1.0 .+ (1:n)./n)) + 0.05*randn(rng, n, n)
+        b = randn(rng, n); x = zeros(n)
+        out = JosephsonCircuits.gmres!(x, matrixproduct(A), b,
+            JosephsonCircuits.GMRESWorkspace(b, n); Mop! = scaledjacobi(diag(A)),
+            rtol = 1e-10, maxrestarts = 1)
+        @test out.converged
+        @test norm(b - A*x) <= 1e-9*norm(b)
     end
 
     @testset "stale preconditioner still converges" begin
@@ -157,7 +217,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         b = randn(n)
         for pert in (0.0, 0.05, 0.25)
             A = A0 + pert*spdiagm(0 => randn(n))
-            ws = JosephsonCircuits.GMRESWorkspace(n, 30)
+            ws = JosephsonCircuits.GMRESWorkspace(zeros(n), 30)
             x = zeros(n)
             out = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
                 Mop! = Mop!, rtol = 1e-10, maxrestarts = 20)
@@ -179,12 +239,12 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         # testset)
         allocations(x, ws, rtol, maxrestarts) = @allocated JosephsonCircuits.gmres!(
             x, Aop!, b, ws; rtol, maxrestarts)
-        ws1 = JosephsonCircuits.GMRESWorkspace(n, 3)
+        ws1 = JosephsonCircuits.GMRESWorkspace(zeros(n), 3)
         x1 = zeros(n)
         JosephsonCircuits.gmres!(x1, Aop!, b, ws1; rtol = 1e-10, maxrestarts = 1)
         short = allocations(x1, ws1, 1e-10, 1)
 
-        ws2 = JosephsonCircuits.GMRESWorkspace(n, 40)
+        ws2 = JosephsonCircuits.GMRESWorkspace(zeros(n), 40)
         x2 = zeros(n)
         JosephsonCircuits.gmres!(x2, Aop!, b, ws2; rtol = 1e-12, maxrestarts = 20)
         long = allocations(x2, ws2, 1e-12, 20)
@@ -205,12 +265,12 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         M = JosephsonCircuits.erased(JacobiP(diag(A)))
         allocations(x, ws, rtol, maxrestarts) = @allocated JosephsonCircuits.gmres!(
             x, Aop, b, ws; Mop! = M, rtol, maxrestarts)
-        ws1 = JosephsonCircuits.GMRESWorkspace(n, 3)
+        ws1 = JosephsonCircuits.GMRESWorkspace(zeros(n), 3)
         x1 = zeros(n)
         JosephsonCircuits.gmres!(x1, Aop, b, ws1; Mop! = M, rtol = 1e-12,
             maxrestarts = 1)
         short = allocations(x1, ws1, 1e-12, 1)
-        ws2 = JosephsonCircuits.GMRESWorkspace(n, 40)
+        ws2 = JosephsonCircuits.GMRESWorkspace(zeros(n), 40)
         x2 = zeros(n)
         # with no tolerance to meet, the long solve's one cycle takes all
         # its forty steps, against the short one's three
@@ -240,7 +300,7 @@ end
     A = zeros(3, 3)
     b = [1.0, 2.0, 3.0]
     x = zeros(3)
-    ws = JosephsonCircuits.GMRESWorkspace(3, 3, Float64)
+    ws = JosephsonCircuits.GMRESWorkspace(zeros(3), 3)
     out = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
         rtol = 1e-8, maxrestarts = 5)
     @test !out.converged
@@ -254,7 +314,7 @@ end
     A2 = [1.0 0.0 0.0; 0.0 1.0 0.0; 0.0 0.0 0.0]
     b2 = [1.0, 1.0, 1.0]
     x2 = zeros(3)
-    ws2 = JosephsonCircuits.GMRESWorkspace(3, 3, Float64)
+    ws2 = JosephsonCircuits.GMRESWorkspace(zeros(3), 3)
     out2 = JosephsonCircuits.gmres!(x2, matrixproduct(A2), b2, ws2;
         rtol = 1e-8, maxrestarts = 3)
     @test !out2.converged
@@ -268,7 +328,7 @@ end
     Ar = Matrix(Diagonal(1.0 .+ (1:20) ./ 20)) .+ 0.05 .* sin.((1:20) .* (1:20)')
     br = ones(20)
     xr1 = zeros(20); xrs = zeros(20)
-    wsr = JosephsonCircuits.GMRESWorkspace(20, 20, Float64)
+    wsr = JosephsonCircuits.GMRESWorkspace(zeros(20), 20)
     outr1 = JosephsonCircuits.gmres!(xr1, matrixproduct(Ar), br, wsr;
         rtol = 1e-10, maxrestarts = 3)
     outrs = JosephsonCircuits.gmres!(xrs, matrixproduct(1e-18*Ar), br,
@@ -276,19 +336,15 @@ end
     @test outr1.converged && outrs.converged
     @test isapprox(1e-18*xrs, xr1; rtol = 1e-9)
 
-    # a preconditioner which is not fixed makes the recurrence estimate run
-    # ahead of the explicit residual, so a cycle ends early and another
-    # follows, whose lengths the per cycle callback sees
-    calls = Ref(0)
-    Mv!(z, v) = (calls[] += 1; z .= v .* (1 + 0.3*sin(calls[])); z)
+    # a solve longer than the restart length ends its cycles there: every
+    # cycle but the last takes the restart length in Arnoldi steps
     Av = Matrix(Diagonal(1.0 .+ (1:40) ./ 40)) .+ 0.05 .* sin.((1:40) .* (1:40)')
-    wsv = JosephsonCircuits.GMRESWorkspace(40, 30, Float64)
-    lengths = Int[]
+    wsv = JosephsonCircuits.GMRESWorkspace(zeros(40), 4)
     outv = JosephsonCircuits.gmres!(zeros(40), matrixproduct(Av),
-        ones(40), wsv; Mop! = Mv!, rtol = 1e-10, maxrestarts = 6,
-        oncycle = (ws, j) -> push!(lengths, j))
-    @test outv.cycles == length(lengths) >= 2
-    @test first(lengths) < 30
+        ones(40), wsv; rtol = 1e-10, maxrestarts = 20)
+    @test outv.converged
+    @test outv.cycles >= 2
+    @test 4*(outv.cycles - 1) < outv.iterations <= 4*outv.cycles
 
     # a non-finite value from the preconditioner or the operator ends the
     # cycle at the step which met it: the solve does not run the cycle out
@@ -304,7 +360,7 @@ end
             poisoned === :operator && calls[] == 3 && (w[1] = Inf); w)
         xn = zeros(40)
         outn = JosephsonCircuits.gmres!(xn, An!, bn,
-            JosephsonCircuits.GMRESWorkspace(40, 30, Float64); Mop! = Mn!,
+            JosephsonCircuits.GMRESWorkspace(zeros(40), 30); Mop! = Mn!,
             rtol = 1e-12, maxrestarts = 4)
         @test !outn.converged
         @test outn.reason == :stagnation
@@ -322,7 +378,7 @@ end
     Me!(z, v) = (applied[] += 1; ldiv!(z, Fe, v))
     xe = zeros(40)
     oute = JosephsonCircuits.gmres!(xe, matrixproduct(An), bn,
-        JosephsonCircuits.GMRESWorkspace(40, 30, Float64); Mop! = Me!,
+        JosephsonCircuits.GMRESWorkspace(zeros(40), 30); Mop! = Me!,
         rtol = 1e-12, maxrestarts = 4)
     @test oute.converged && oute.cycles == 1 && oute.iterations == 1
     @test applied[] == 1
@@ -334,7 +390,7 @@ end
     D = [1.0, 2.0]
     xd = zeros(2)
     outd = JosephsonCircuits.gmres!(xd, matrixproduct([1.0 0.0; 0.0 0.0]),
-        [1.0, 1.0], JosephsonCircuits.GMRESWorkspace(2, 2, Float64);
+        [1.0, 1.0], JosephsonCircuits.GMRESWorkspace(zeros(2), 2);
         Mop! = (z, v) -> (z .= D .* v), rtol = 1e-12, maxrestarts = 1)
     @test outd.cycles == 1 && outd.iterations == 2
     @test xd ≈ [1.0, 2.0]
@@ -344,7 +400,7 @@ end
     A3 = [1.0 0.0; 0.0 1.0]
     b3 = [1.0, 1.0]
     x3 = zeros(2)
-    ws3 = JosephsonCircuits.GMRESWorkspace(2, 2, Float64)
+    ws3 = JosephsonCircuits.GMRESWorkspace(zeros(2), 2)
     @test_throws ArgumentError JosephsonCircuits.gmres!(x3,
         matrixproduct(A3), b3, ws3; rtol = Inf)
     @test_throws ArgumentError JosephsonCircuits.gmres!(x3,
@@ -365,7 +421,7 @@ end
     A5 = Diagonal(exp10.(range(-1, 0, length = 20)))
     b5 = ones(20)
     x5 = zeros(20)
-    ws5 = JosephsonCircuits.GMRESWorkspace(20, 20, Float64)
+    ws5 = JosephsonCircuits.GMRESWorkspace(zeros(20), 20)
     out5 = JosephsonCircuits.gmres!(x5, matrixproduct(A5), b5, ws5;
         rtol = 1e-10, maxrestarts = 3)
     @test out5.converged
@@ -387,4 +443,35 @@ end
     fromresidual = JosephsonCircuits.meritslope!(Jv, op, p6, F6, ϕ0,
         out5.residualvector)
     @test fromresidual ≈ fromproduct
+end
+
+@testset "a host solve at an extreme scale of its right hand side" begin
+    # the same system with its right hand side scaled by 1e-200 and 1e200,
+    # whose norms are doubles while their squares are not: GMRES solves
+    # both as it solves the unscaled one
+    A = [2.0 1.0; 1.0 3.0]
+    for s in (1.0, 1e-200, 1e200)
+        b = s .* [1.0, 2.0]
+        x = zeros(2)
+        info = JosephsonCircuits.gmres!(x, A, b,
+            JosephsonCircuits.GMRESWorkspace(zeros(2), 2); rtol = 1e-12, atol = 0.0)
+        @test info.reason === :converged
+        @test norm(b - A*x) <= 1e-12*norm(b)
+    end
+end
+
+@testset "a host solve at an extreme scale of its operator or of a view" begin
+    # a rotation, condition one, scaled by 1e-200 and 1e200, and a unit
+    # right hand side scaled likewise as a view: every solve is the exact
+    # two step one of the unscaled system
+    R = [0.0 -1.0; 1.0 0.0]
+    for s in (1e-200, 1e200)
+        for (A, b) in ((s .* R, [1.0, 0.0]), (R, view(s .* [1.0, 0.0], :)))
+            x = zeros(2)
+            info = JosephsonCircuits.gmres!(x, A, b,
+                JosephsonCircuits.GMRESWorkspace(zeros(2), 2); rtol = 1e-12)
+            @test info.converged && info.iterations == 2
+            @test norm(A*x - b) <= 1e-12*norm(b)
+        end
+    end
 end

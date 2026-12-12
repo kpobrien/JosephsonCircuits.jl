@@ -35,10 +35,15 @@ wp = (2pi*fp,)
 sources = [(mode = (1,), port = 1, current = 0.00565e-6)]
 ws = 2pi .* collect(range(4e9, 5.5e9; length = 76))
 device = hbsolve(ws, wp, sources, (4,), (8,), jpa;
-    atol = 1e-14, returnCnoise = true, returnVout = true)
+    rtol = 1e-14, returnCnoise = true, returnVout = true)
 @assert device.nonlinear.solverinfo.converged
 nothing # hide
 ```
+
+The loss leaves this pump below the gain point: the reflection gain peaks
+at about 2 dB near 4.75 GHz, and at the 4.7 GHz of the time-domain check
+below the signal gain is 0.13 dB and the idler conversion -10 dB, so the
+comparison tests a weak conversion.
 
 `Cnoise` is the internal added covariance used to export the device;
 `Vout` also includes noise entering through the external port. Substituting
@@ -71,10 +76,11 @@ junction's pump turn-on. The static response and noise model still belong
 to the exported operating point. It lets this example begin with
 unconverted stationary prehistory and wait for a settled measurement.
 For physical pump transients, simulate the original nonlinear circuit as
-in the [pulsed-noise recipe](pumped-noise.md).
+in the [finite-window noise recipe](pumped-noise.md).
 
-`tol` controls the scattering fit and `noisetol` the noise completion in
-quanta. Neither bounds the final circuit error. A pumped amplifier is
+`tol` controls the scattering fit, and `noisetol` bounds the noise the
+completion adds, in quanta, relative to the square of the largest
+response. Neither bounds the final circuit error. A pumped amplifier is
 active, so passive-fit criteria are not an amplifier stability test;
 check the original operating point with [stability analysis](../stability.md).
 

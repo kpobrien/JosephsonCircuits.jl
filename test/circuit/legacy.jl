@@ -298,21 +298,6 @@ end
 # replace them; the wording of the warnings is not pinned.
 @testset verbose=true "deprecated" begin
 
-    @testset "connectS is intraconnectS and interconnectS" begin
-        Sa = rand(Complex{Float64},3,3)
-        Sb = rand(Complex{Float64},3,3)
-        Sout1 = zeros(Complex{Float64},1,1)
-        Sout2 = zeros(Complex{Float64},4,4)
-        a = @test_logs (:warn,) JosephsonCircuits.connectS(Sa,1,2)
-        @test a == JosephsonCircuits.intraconnectS(Sa,1,2)
-        b = @test_logs (:warn,) JosephsonCircuits.connectS(Sa,Sb,1,2)
-        @test b == JosephsonCircuits.interconnectS(Sa,Sb,1,2)
-        @test_logs (:warn,) JosephsonCircuits.connectS!(Sout1,Sa,1,2)
-        @test Sout1 == JosephsonCircuits.intraconnectS(Sa,1,2)
-        @test_logs (:warn,) JosephsonCircuits.connectS!(Sout2,Sa,Sb,1,2)
-        @test Sout2 == JosephsonCircuits.interconnectS(Sa,Sb,1,2)
-    end
-
     @testset "X_Y_to_sympletic is X_Y_to_symplectic" begin
         # a noisy attenuator of two modes, the same in pair and block order
         X, Y = 0.6*Matrix(1.0I, 4, 4), Matrix(1.0I, 4, 4)
@@ -322,9 +307,18 @@ end
         @test S == JosephsonCircuits.X_Y_to_symplectic_block(X, Y)
     end
 
+    @testset "the factorizations of v0.5.4's names" begin
+        for (old, new) in ((:KLUfactorization, JosephsonCircuits.KLUFactorization),
+                (:LUfactorization, JosephsonCircuits.LUFactorization), (:QRfactorization, JosephsonCircuits.QRFactorization))
+            f = @test_logs (:warn,) getfield(JosephsonCircuits, old)()
+            @test f === new()
+            @test old ∉ names(JosephsonCircuits)
+        end
+    end
+
     @testset "the noise keyword of connectS_initialize" begin
-        networks = [("A", rand(Complex{Float64}, 2, 2)),
-            ("B", rand(Complex{Float64}, 2, 2))]
+        networks = [("A", rand(Complex{Float64}, 2, 2) ./ 4),
+            ("B", rand(Complex{Float64}, 2, 2) ./ 4)]
         connections = [[("A", 2), ("B", 1)]]
         init = @test_logs (:warn,) JosephsonCircuits.connectS_initialize(
             networks, connections; noise = true)
@@ -349,30 +343,6 @@ end
         same(sol) = isapprox(Array(sol.linearized.S), ref.linearized.S;
             rtol = 1e-10) && isapprox(Array(sol.nonlinear.nodeflux),
             ref.nonlinear.nodeflux; rtol = 1e-10)
-
-        # the single pump frequency, integer harmonic count form of hbsolve:
-        # its pump count Npumpmodes is the tuple form's (2*Npumpmodes,), so
-        # the operating points agree; its signal mode set is the legacy
-        # solver's own, so of the linearized outputs the signal to signal
-        # entry is compared, with one signal mode either way
-        old = @test_logs (:warn,) match_mode = :any hbsolve(ws, wp[1], Ip, 1, 2,
-            circuit, circuitdefs, pumpports = [1], keyedarrays = true)
-        oldref = hbsolve(ws, wp, sources, (1,), (4,), circuit, circuitdefs)
-        @test isapprox(Array(old.nonlinear.nodeflux(outputmode = (1,))),
-            Array(oldref.nonlinear.nodeflux(outputmode = (1,))); rtol = 1e-10)
-        @test isapprox(old.linearized.S((0,), 1, (0,), 1, 1),
-            oldref.linearized.S((0,), 1, (0,), 1, 1); rtol = 1e-6)
-        # a compiled circuit keeps the order it was compiled with
-        compiled = @test_logs (:warn,) hbsolve(ws, wp[1], Ip, 1, 2,
-            compile(circuit), circuitdefs; pumpports = [1], keyedarrays = true)
-        @test compiled.nonlinear.nodeflux == old.nonlinear.nodeflux
-        # the line search keywords it took are ignored, named in the form's
-        # warning
-        for kw in ((switchofflinesearchtol = 1,), (alphamin = 0.1,))
-            sol = @test_logs (:warn,) hbsolve(ws, wp[1], Ip, 1, 2,
-                circuit, circuitdefs; pumpports = [1], keyedarrays = true, kw...)
-            @test sol.nonlinear.nodeflux == old.nonlinear.nodeflux
-        end
 
         nlref = hbnlsolve(wp, (2,), sources, circuit, circuitdefs;
             keyedarrays = false)
@@ -415,32 +385,39 @@ end
         @test same(sol)
     end
 
-    @testset "ftol is atol" begin
+    @testset "ftol is rtol" begin
         circuit = Circuit([(:P1, 1, 0, Port(1; Z0 = 50.0)),
             (:C1, 1, 0, Capacitor(1e-12)), (:Lj1, 1, 0, JosephsonJunction(1e-9))])
         wp = (2pi*5e9,)
         src = [(mode = (1,), port = 1, current = 1e-8)]
         old = @test_logs (:warn,) hbnlsolve(wp, (2,), src, circuit; ftol = 1e-10, keyedarrays = false)
-        new = hbnlsolve(wp, (2,), src, circuit; atol = 1e-10, keyedarrays = false)
+        new = hbnlsolve(wp, (2,), src, circuit; rtol = 1e-10, keyedarrays = false)
         @test old.nodeflux == new.nodeflux
         ws = 2pi*[4e9]
         olds = @test_logs (:warn,) hbsolve(ws, wp, src, (1,), (2,), circuit; ftol = 1e-10, keyedarrays = false)
-        news = hbsolve(ws, wp, src, (1,), (2,), circuit; atol = 1e-10, keyedarrays = false)
+        news = hbsolve(ws, wp, src, (1,), (2,), circuit; rtol = 1e-10, keyedarrays = false)
         @test olds.linearized.S == news.linearized.S
     end
 
-    @testset "hbnlsolve's factorization is the Newton method's" begin
+    @testset "hbnlsolve's factorization is ignored" begin
+        # the solve runs with the method given, or the default, which a
+        # Krylov stage record tells from Newton's direct steps
         circuit = Circuit([(:P1, 1, 0, Port(1; Z0 = 50.0)),
             (:C1, 1, 0, Capacitor(1e-12)), (:Lj1, 1, 0, JosephsonJunction(1e-9))])
         wp = (2pi*5e9,)
         src = [(mode = (1,), port = 1, current = 1e-8)]
+        krylov(sol) = !isempty(only(sol.solverinfo.stages).krylov)
         old = @test_logs (:warn,) match_mode = :any hbnlsolve(wp, (2,), src,
-            circuit; factorization = LUfactorization(), keyedarrays = false)
-        new = hbnlsolve(wp, (2,), src, circuit;
-            method = Newton(factorization = LUfactorization()), keyedarrays = false)
+            circuit; factorization = JosephsonCircuits.LUFactorization(), keyedarrays = false)
+        new = hbnlsolve(wp, (2,), src, circuit; keyedarrays = false)
+        @test krylov(old) && krylov(new)
         @test old.nodeflux == new.nodeflux
-        @test_throws ArgumentError hbnlsolve(wp, (2,), src, circuit;
-            factorization = LUfactorization(), method = QuasiNewton(), keyedarrays = false)
+        old = @test_logs (:warn,) match_mode = :any hbnlsolve(wp, (2,), src,
+            circuit; factorization = JosephsonCircuits.LUFactorization(), method = Newton(),
+            keyedarrays = false)
+        new = hbnlsolve(wp, (2,), src, circuit; method = Newton(), keyedarrays = false)
+        @test !krylov(old)
+        @test old.nodeflux == new.nodeflux
     end
 
     @testset "the deprecations of one call warn together" begin
@@ -449,23 +426,17 @@ end
         # rather than the first of them alone
         circuit = Circuit([(:P1, 1, 0, Port(1; Z0 = 50.0)),
             (:C1, 1, 0, Capacitor(1e-12)), (:Lj1, 1, 0, JosephsonJunction(1e-9))])
-        netlist = [("P1", "1", "0", 1), ("R1", "1", "0", 50.0),
-            ("C1", "1", "0", 1e-12), ("Lj1", "1", "0", 1e-9)]
         wp = (2pi*5e9,)
         src = [(mode = (1,), port = 1, current = 1e-8)]
         ws = 2pi*[4e9]
         for (call, named) in (
                 (() -> hbnlsolve(wp, (2,), src, circuit; keyedarrays = false,
                     ftol = 1e-10, alphamin = 0.1, switchofflinesearchtol = 1,
-                    factorization = LUfactorization()),
+                    factorization = JosephsonCircuits.LUFactorization()),
                     ("ftol", "alphamin", "switchofflinesearchtol", "factorization")),
                 (() -> hbsolve(ws, wp, src, (1,), (2,), circuit; keyedarrays = false,
                     ftol = 1e-10, maxpumpharmonics = (2,), returnZ = true),
-                    ("ftol", "maxpumpharmonics", "returnZ")),
-                # the single pump form, of a tuple netlist
-                (() -> hbsolve(ws, wp[1], [1e-8], 1, 2, netlist, Dict();
-                    keyedarrays = false, alphamin = 0.1, returnZ = true),
-                    ("alphamin", "returnZ", JosephsonCircuits.tuplenetlistmessage)))
+                    ("ftol", "maxpumpharmonics", "returnZ")))
             logs, _ = Test.collect_test_logs(call; min_level = Base.CoreLogging.Warn)
             @test length(logs) == 1
             @test all(n -> occursin(n, string(only(logs).message)), named)

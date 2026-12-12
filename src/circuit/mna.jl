@@ -258,63 +258,6 @@ function mnagaugenormalize!(x::AbstractVector,
 end
 
 """
-    mnaungaugedkcl(F::AbstractVector, x::AbstractVector,
-        gaugeindices::Vector{Int}, Nnodal::Int)
-
-Reconstruct the residuals of the original, ungauged Kirchhoff current law
-equations from the augmented residual `F` and the state `x`. The gauge
-fixing equations add `x[g]` to the augmented residual of each gauge row
-`g`, so the physical residual is `F[g] - x[g]` at the gauge rows and
-`F[i]` elsewhere in the node block. This is the quantity which must be
-small for the reported solution to satisfy the original circuit
-equations: a gauge equation can otherwise absorb an incompatibility (for
-example a net direct current injected into a floating subnetwork which
-slipped past the direct current subsystem's solvability check) into the arbitrary
-flux reference while the augmented residual converges to zero.
-"""
-function mnaungaugedkcl(F::AbstractVector, x::AbstractVector,
-    gaugeindices::Vector{Int}, Nnodal::Int)
-    Fkcl = Vector(view(F, 1:Nnodal))
-    for g in gaugeindices
-        Fkcl[g] -= x[g]
-    end
-    return Fkcl
-end
-
-"""
-    mnavalidatekcl(F::AbstractVector, x::AbstractVector,
-        gaugeindices::Vector{Int}, Nnodal::Int, bnm::AbstractVector, atol;
-        kclfactor = 10)
-
-Validate the original, ungauged Kirchhoff current law equations at a
-converged solution by reconstructing their residuals with
-[`mnaungaugedkcl`](@ref) and comparing their infinity norm against a
-block-relative infinity-norm tolerance,
-
-`kclfactor*atol*(1 + norm(bnm[1:Nnodal], Inf)),`
-
-so both sides have the same per-row interpretation and the accepted error
-in any one equation does not grow with the number of driven rows. The
-tolerance is deliberately independent of the achieved augmented residual
-(which would be circular) and of the auxiliary current entries of the
-state, which are not Kirchhoff current law quantities. A non-finite reconstructed norm, or a non-finite source scale
-(which would make the tolerance infinite and accept anything), fails the
-validation. Returns `(ok, normkcl, kcltol)` so a diagnostic can report
-the achieved residual against the applied tolerance.
-"""
-function mnavalidatekcl(F::AbstractVector, x::AbstractVector,
-    gaugeindices::Vector{Int}, Nnodal::Int, bnm::AbstractVector, atol;
-    kclfactor::Real = 10)
-    Fkcl = mnaungaugedkcl(F, x, gaugeindices, Nnodal)
-    normkcl = norm(Fkcl, Inf)
-    T = real(eltype(Fkcl))
-    sourcescale = norm(view(bnm, 1:Nnodal), Inf)
-    kcltol = kclfactor*atol*(one(T) + sourcescale)
-    ok = isfinite(normkcl) && isfinite(sourcescale) && normkcl <= kcltol
-    return ok, normkcl, kcltol
-end
-
-"""
     auxcurrentscale(Lscale)
 
 The scale of the auxiliary port current unknowns of the scattering blocks in
@@ -407,118 +350,72 @@ function calcsolverscale(w, componenttypes::Vector{Symbol}, vvn::Vector,
 end
 
 """
-    mnacoupledbranches(Mb::SparseMatrixCSC)
-
-Return the sorted branch indices which participate in mutual inductive
-coupling, the union of the row and column supports of the branch mutual
-inductance matrix `Mb`. These branches are assigned auxiliary branch current
-variables by the modified nodal analysis formulation instead of being
-eliminated through the inverse of the branch inductance matrix, so the system
-matrix entries remain bounded as the coupling coefficient approaches one,
-where the inverse inductance entries of the nodal formulation diverge as
-`1/(1-k^2)`.
-"""
-function mnacoupledbranches(Mb::SparseMatrixCSC)
-    checkcoupleddiagonal(Mb)
-    I, J, _ = findnz(Mb)
-    return sort(unique(vcat(I, J)))
-end
-
-function checkcoupleddiagonal(Mb::SparseMatrixCSC)
-    nnz(Mb) == 0 && return nothing
-    for j in axes(Mb, 2), k in nzrange(Mb, j)
-        if rowvals(Mb)[k] == j && !iszero(nonzeros(Mb)[k])
-            throw(ArgumentError("Mutual coupling between inductors which "*
-                "share the same branch (the same pair of nodes) is not "*
-                "supported: the parallel inductors are combined into a "*
-                "single branch inductance before the coupling is applied, "*
-                "which silently misrepresents the coupled pair. Route one "*
-                "of the coupled inductors through an intermediate node so "*
-                "the two inductors occupy distinct branches."))
-        end
-    end
-    return nothing
-end
-
-"""
-    calcAmnaind(coupledbranches::Vector{Int}, Lb::SparseVector,
-        Mb::SparseMatrixCSC, Rbn::SparseMatrixCSC, Nmodes::Int,
-        auxoffset::Int, Ntot::Int, Lscale)
+    calcAmnaind(coupledbranches::Vector{Int}, Lc::SparseMatrixCSC,
+        Rbn::SparseMatrixCSC, Nmodes::Int, auxoffset::Int, Ntot::Int,
+        Lscale)
 
 Calculate the constant sparse matrix which augments the harmonic balance
-system with auxiliary branch current variables for the mutually coupled
-inductors. For each coupled branch `b` and mode `m` an auxiliary variable `u`
-is added at index `auxoffset + (r-1)*Nmodes + m` (with `r` the position of
-`b` in `coupledbranches`) together with the branch flux constitutive equation
+system with auxiliary current variables for the mutually coupled
+inductors. For each coupled inductor `r`, on the branch
+`b = coupledbranches[r]`, and mode `m` an auxiliary variable `u` is added
+at index `auxoffset + (r-1)*Nmodes + m` together with the constitutive
+equation of the inductor's flux,
 
-`sum_p Rbn[b,p]*phi_p - sum_k (L[b,k]/Lscale)*u_k = 0,`
+`sum_p Rbn[b,p]*phi_p - sum_k (Lc[r,k]/Lscale)*u_k = 0,`
 
-where `L[b,k]` is the branch inductance matrix (the branch self inductances
-on the diagonal and the mutual inductances `Mb` off the diagonal), and the
+where `Lc` is the inductance matrix of the coupled inductors (their
+inductances on the diagonal and the mutual inductances off it), and the
 auxiliary variable enters the Kirchhoff current law equation of each node
-`p` of the branch with coefficient `Rbn[b,p]`. In the scaled units of the
+`p` of the inductor with coefficient `Rbn[b,p]`. In the scaled units of the
 nonlinear solver the auxiliary variable is `u = Lscale*i/phi0` with `i` the
-physical branch current in the orientation of the incidence matrix; the
-linearized solver uses `Lscale = 1` and unscaled branch currents. All
+physical current of the inductor in the orientation of the incidence
+matrix; the linearized solver uses `Lscale = 1` and unscaled currents. All
 entries are real and frequency independent. Eliminating the auxiliary
 variables recovers exactly the coupled part of the nodal inverse inductance
-stamp, `Lscale*Rbn'*inv(L)*Rbn` (unit tested as a Schur complement
-identity), so the formulation is algebraically equivalent to the nodal one
-wherever the branch inductance matrix is invertible. Its entries remain
-bounded as the coupling coefficient approaches one, and unlike the nodal
-formulation it remains well posed at perfect coupling (|k| = 1) whenever
-the surrounding circuit determines the branch currents. Coupling between
-inductors sharing a single branch is rejected with an informative error
-(see [`mnacoupledbranches`](@ref)); a coupling matrix which leaves some
-branch current combination physically undetermined would produce a
-singular system caught at factorization.
+stamp, `Lscale*Rc'*inv(Lc)*Rc` with `Rc` the rows `coupledbranches` of
+`Rbn` (unit tested as a Schur complement identity), so the formulation is
+algebraically equivalent to the nodal one wherever the inductance matrix is
+invertible. Its entries remain bounded as the coupling coefficient
+approaches one, and unlike the nodal formulation it remains well posed at
+perfect coupling (|k| = 1) whenever the surrounding circuit determines the
+currents.
+
+The auxiliary current is the coupled inductor's own, not its branch's: an
+inductor between the same two nodes which no coupling names is a term of
+the inverse inductance matrix, and two coupled inductors between the same
+two nodes, coupled to each other or to others, have a current each. A
+coupling matrix which leaves some combination of the currents physically
+undetermined, two perfectly coupled equal inductors between the same nodes
+for one, gives a singular system caught at factorization.
 """
-function calcAmnaind(coupledbranches::Vector{Int}, Lb::SparseVector,
-    Mb::SparseMatrixCSC, Rbn::SparseMatrixCSC, Nmodes::Int,
-    auxoffset::Int, Ntot::Int, Lscale)
+function calcAmnaind(coupledbranches::Vector{Int}, Lc::SparseMatrixCSC,
+    Rbn::SparseMatrixCSC, Nmodes::Int, auxoffset::Int, Ntot::Int, Lscale)
 
     I = Int[]
     J = Int[]
     V = Complex{Float64}[]
-    branchposition = Dict(b => r for (r, b) in enumerate(coupledbranches))
     # transpose so the nodes of each branch are a column
     Rnb = sparse(transpose(Rbn))
     Rnbrows = rowvals(Rnb)
     Rnbvals = nonzeros(Rnb)
-    Mbrows = rowvals(Mb)
-    Mbvals = nonzeros(Mb)
+    Lcrows = rowvals(Lc)
+    Lcvals = nonzeros(Lc)
     for (r, b) in enumerate(coupledbranches)
-        if iszero(Lb[b])
-            throw(ArgumentError("The mutually coupled branch $(b) has no "*
-                "self inductance. Mutual coupling requires the coupled "*
-                "inductors to have finite, nonzero inductances."))
-        end
         for m in 1:Nmodes
             aux = auxoffset + (r-1)*Nmodes + m
-            # the Kirchhoff current law couplings of the branch current and
-            # the branch flux entries of the constitutive equation
+            # the Kirchhoff current law couplings of the inductor's current
+            # and the flux entries of the constitutive equation
             for ptr in nzrange(Rnb, b)
                 p = Rnbrows[ptr]
                 s = Rnbvals[ptr]
                 push!(I, (p-1)*Nmodes + m); push!(J, aux); push!(V, s)
                 push!(I, aux); push!(J, (p-1)*Nmodes + m); push!(V, s)
             end
-            # the branch inductance matrix row, scaled
-            push!(I, aux); push!(J, aux); push!(V, -Lb[b]/Lscale)
-            for ptr in nzrange(Mb, b)
-                k = Mbrows[ptr]
-                if k != b
-                    kr = get(branchposition, k, 0)
-                    if kr == 0
-                        throw(ArgumentError("The mutual inductance between "*
-                            "branches $(b) and $(k) references a branch "*
-                            "outside the coupled set. This indicates an "*
-                            "inconsistency in the mutual inductance matrix."))
-                    end
-                    kaux = auxoffset + (kr-1)*Nmodes + m
-                    push!(I, aux); push!(J, kaux)
-                    push!(V, -Mbvals[ptr]/Lscale)
-                end
+            # the inductor's row of the inductance matrix, which is
+            # symmetric, scaled
+            for ptr in nzrange(Lc, r)
+                kaux = auxoffset + (Lcrows[ptr]-1)*Nmodes + m
+                push!(I, aux); push!(J, kaux); push!(V, -Lcvals[ptr]/Lscale)
             end
         end
     end
@@ -527,43 +424,42 @@ end
 
 """
     mnainitialauxind!(x::AbstractVector, coupledbranches::Vector{Int},
-        Lb::SparseVector, Mb::SparseMatrixCSC, Rbn::SparseMatrixCSC,
-        Nmodes::Int, auxoffset::Int, Lscale)
+        Lc::SparseMatrixCSC, Rbn::SparseMatrixCSC, Nmodes::Int,
+        auxoffset::Int, Lscale; null = nothing)
 
-Initialize the auxiliary branch current variables of the mutually coupled
-inductors consistently with the node fluxes in `x`, by solving the branch
-inductance system `(L/Lscale)*u = Rbn*phi` over the coupled branches, with
-one sparse factorization for every mode, which zeros their constitutive
-rows exactly. If the branch
-inductance matrix is singular (a perfectly coupled pair, `|k| = 1`) the
-auxiliary variables are left unchanged: the full system can still be well
-posed and solvable in that case, because the constitutive equations use
-the un-inverted branch inductance matrix, so only this warm start
-refinement is skipped.
+Initialize the auxiliary current variables of the mutually coupled
+inductors consistently with the node fluxes in `x`, by solving the
+inductance system `(Lc/Lscale)*u = Rc*phi` over the coupled inductors,
+`Rc` the rows `coupledbranches` of `Rbn`, with one sparse factorization
+for every mode, which zeros their constitutive rows exactly. A perfect
+coupling, `|k| = 1`, makes the inductance matrix singular: given its null
+vectors `null`, orthonormal columns over the coupled inductors (see
+`couplednull`), the system is solved bordered by them,
+`[Lc/Lscale null; null' 0]`, for the currents orthogonal to the null
+vectors, which zero the constitutive rows wherever the fluxes meet the
+constraints `null' Rc phi = 0`; the current along a null vector, the
+constraint's multiplier, is not determined by the fluxes and is left at
+zero. Without them a singular matrix leaves the auxiliary variables
+unchanged: the full system can still be well posed and solvable, because
+the constitutive equations use the un-inverted inductance matrix, so only
+this warm start refinement is skipped.
 """
 function mnainitialauxind!(x::AbstractVector, coupledbranches::Vector{Int},
-    Lb::SparseVector, Mb::SparseMatrixCSC, Rbn::SparseMatrixCSC,
-    Nmodes::Int, auxoffset::Int, Lscale)
+    Lc::SparseMatrixCSC, Rbn::SparseMatrixCSC, Nmodes::Int, auxoffset::Int,
+    Lscale; null::Union{Nothing,SparseMatrixCSC} = nothing)
 
     nb = length(coupledbranches)
     nb == 0 && return x
-    # the branch inductance matrix over the coupled branches, scaled: the
-    # diagonal and the couplings, sparse, factorized once for every mode.
-    # The coupled branches are sorted, so a branch's position is a search.
-    I = Int[]; J = Int[]; V = Complex{Float64}[]
-    for (r, b) in enumerate(coupledbranches)
-        push!(I, r); push!(J, r); push!(V, Lb[b]/Lscale)
-        for ptr in nzrange(Mb, b)
-            k = rowvals(Mb)[ptr]
-            k == b && continue
-            push!(I, searchsortedfirst(coupledbranches, k)); push!(J, r)
-            push!(V, nonzeros(Mb)[ptr]/Lscale)
-        end
-    end
-    # a singular matrix, a unit coupling, leaves the currents as they are
-    F = lu(sparse(I, J, V, nb, nb); check = false)
+    # the inductance matrix of the coupled inductors, scaled, bordered by
+    # its null vectors where they are given, factorized once for every
+    # mode. A singular matrix without them, a unit coupling, leaves the
+    # currents as they are.
+    nnull = isnothing(null) ? 0 : size(null, 2)
+    A = SparseMatrixCSC{Complex{Float64},Int}(Lc)/Lscale
+    nnull > 0 && (A = [A null; transpose(null) spzeros(nnull, nnull)])
+    F = lu(A; check = false)
     issuccess(F) || return x
-    # the branch fluxes of the coupled branches, a column per mode
+    # the fluxes of the coupled inductors, a column per mode
     Rnb = sparse(transpose(Rbn))
     phib = zeros(Complex{Float64}, nb, Nmodes)
     for m in 1:Nmodes, (r, b) in enumerate(coupledbranches)
@@ -572,7 +468,7 @@ function mnainitialauxind!(x::AbstractVector, coupledbranches::Vector{Int},
             phib[r, m] += nonzeros(Rnb)[ptr]*x[(p-1)*Nmodes + m]
         end
     end
-    u = F \ phib
+    u = (F \ vcat(phib, zeros(nnull, Nmodes)))[1:nb, :]
     for m in 1:Nmodes
         all(isfinite, view(u, :, m)) || continue
         for r in 1:nb
@@ -580,17 +476,4 @@ function mnainitialauxind!(x::AbstractVector, coupledbranches::Vector{Int},
         end
     end
     return x
-end
-
-# the error for inductors which share the branch of a coupling, raised
-# where the mutual stamps are checked
-function throwsharedinductors(offending)
-    throw(ArgumentError("The inductors "*join(offending, ", ")*
-        " share the same branch (the same pair of nodes), and at "*
-        "least one inductor on that branch participates in mutual "*
-        "coupling. Inductors on a shared branch are combined into "*
-        "a single branch inductance before the mutual coupling is "*
-        "applied, which misrepresents the coupled system. Route "*
-        "the inductors through intermediate nodes so each "*
-        "mutually coupled inductor occupies its own branch."))
 end

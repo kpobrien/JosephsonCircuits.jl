@@ -29,8 +29,11 @@ function testtransientiq(backend = JosephsonCircuits.CPU())
             end
             @test Array(measured) ≈ expected rtol=3e-12 atol=1e-14
             @test plan.times == times[plan.ntaps:7:end]
-            @test plan.centertimes ≈ plan.times .- 0.1e-9
-            @test plan.groupdelay ≈ 0.1e-9
+            # the Hann window's 101 taps span the duration, the rectangular
+            # window's 100 one interval less
+            delay = window === :hann ? 0.1e-9 : 0.099e-9
+            @test plan.centertimes ≈ plan.times .- delay
+            @test plan.groupdelay ≈ delay
             @test plan.noisebandwidth ≈ pi*sum(abs2, plan.taps)/plan.dt
             at3db = sum(plan.taps[k+1]*exp(-im*plan.bandwidth3db*k*plan.dt)
             for k in 0:(plan.ntaps-1))
@@ -61,7 +64,7 @@ function testtransientiq(backend = JosephsonCircuits.CPU())
         t = collect((0:499) .* 2e-12)
         A, phi = 1.7, 0.37
         plan = transientiqplan(
-            prob, t, [2pi*5e9]; duration = 99*2e-12, window = :rectangular, backend)
+            prob, t, [2pi*5e9]; duration = 100*2e-12, window = :rectangular, backend)
         rf = reshape(A .* cospi.(2*5e9 .* t .+ phi/pi), 1, :)
         @test Array(transientiq(plan, device(rf))) ≈
               fill(A*exp(im*phi), 1, length(plan.times)) rtol=2e-13
@@ -87,12 +90,52 @@ if !@isdefined(TRANSIENTBACKENDTESTS)
         @test_throws ArgumentError transientiqplan(two, t, [0.0]; duration = 20e-12)
         @test_throws ArgumentError transientiqplan(two, t, [2pi*6e11]; duration = 20e-12)
         @test_throws ArgumentError transientiqplan(two, t .^ 2, [2pi*5e9]; duration = 20e-12)
+        # a grid off uniform by two thirds of its step, which late after
+        # its origin the rounding of the times would hide
+        q = eps(2.0^14)
+        late = q .* [0; cumsum(repeat([8, 40], 48))]
+        @test_throws ArgumentError transientiqplan(two, late, [2pi/(8*24q)]; duration = 7*24q, window = :rectangular)
+        @test_throws ArgumentError transientiqplan(two, 2.0^14 .+ late, [2pi/(8*24q)]; duration = 7*24q,
+            window = :rectangular, phasereference = 2.0^14)
+        # a grid whose steps are each within the resolution of uniform but
+        # drift across the record by many times it is refused by both
+        dts = 1e-12 .* (1 .+ 8e-7 .* [k <= 2048 ? 1 : -1 for k in 1:4096])
+        drift = [0; cumsum(dts)]
+        @test_throws ArgumentError transientiqplan(two, drift, [2pi/16e-12]; duration = 16e-12)
+        @test_throws ArgumentError transientquantumplan(two, drift, [2pi*256/(4097e-12)])
+        # a record the solver lays out far from its origin is measured by
+        # both planners, as saved and shifted to its start; times past the
+        # solver's resolution are refused by the solver and both planners
+        rc = transientproblem(Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12))]))
+        rsol = transientsolve(rc, (1e-3, 1e-3 + 63e-12); dt = 1e-12)
+        for ts in (rsol.times, rsol.times .- 1e-3)
+            @test transientiqplan(rc, ts, [2pi/16e-12]; duration = 16e-12).dt ≈ 1e-12
+            @test transientquantumplan(rc, ts, [2pi/16e-12]).dt ≈ 1e-12
+        end
+        # a span of a whole number of steps has that many whatever the
+        # rounding of its endpoints, within a cap of that many, so every
+        # third is a uniform record
+        @test length(transientsolve(rc, (1e-6, 1e-6 + 1e-9); dt = 1e-12, saveevery = 1000,
+            maxsteps = 1000).times) == 2
+        sparse = transientsolve(rc, (1e-4, 1e-4 + 189e-12); dt = 1e-12, saveevery = 3)
+        @test length(sparse.times) == 64
+        @test transientquantumplan(rc, sparse.times, [2pi/48e-12]).dt ≈ 3e-12
+        @test_throws ArgumentError transientsolve(rc, (1e-2, 1e-2 + 63e-12); dt = 1e-12)
+        far = 1e-2 .+ (0:63) .* 1e-12
+        @test_throws ArgumentError transientiqplan(rc, far, [2pi/16e-12]; duration = 16e-12)
+        @test_throws ArgumentError transientquantumplan(rc, far, [2pi/16e-12])
+        # both windows are periodic over the duration: a cosine on the
+        # carrier is read exactly over one period of 64 samples
+        tp = collect((0:256) .* (1e-9/64))
+        cosine = reshape(cos.(2pi*1e9 .* tp .+ 0.3), 1, :)
+        for window in (:rectangular, :hann)
+            wplan = transientiqplan(rc, tp, [2pi*1e9]; duration = 1e-9, window, phasereference = 0.0)
+            @test transientiq(wplan, cosine)[1, end] ≈ cis(0.3) atol = 1e-12
+        end
         # a carrier names a port by its number, which must exist
         @test_throws ArgumentError transientiqplan(two, t, [2pi*5e9]; duration = 20e-12, ports = [3])
         p = transientiqplan(two, t, [2pi*5e9]; duration = 20e-12)
         @test_throws DimensionMismatch transientiq(p, zeros(1, 100))
         @test_throws ArgumentError transientiq(p, zeros(ComplexF64, 1, 101))
-        static = transientiqplan(two, t, [2pi*5e9]; duration = 20e-12, backend = JosephsonCircuits.CPU(; static = true))
-        @test transientiq(static, ones(1, 101)) ≈ transientiq(p, ones(1, 101)) rtol=1e-13
     end
 end

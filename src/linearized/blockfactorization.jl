@@ -1,664 +1,569 @@
-# A block factorization of a sparse matrix, batched over the frequencies of a
-# sweep: the linearized system's direct solve with dense node blocks (the
-# `BlockFactorization` option of `hblinsolve`), sharing the symbolic structure
-# of the preconditioner's clusters in solvers/blockclusters.jl.
+# The checks of the solves of node block factors and the memory budget of
+# the host's sweep: the backward errors a direct solve through a
+# `StructuredFactorization` is refined against and accepted by, the error a
+# solve which fails them throws, and the bytes a batch of the sweep holds.
 
-# ---------------------------------------------------------------------------
-# A block factorization of a sparse matrix, batched: the linearized
-# system's direct solve with dense node blocks, the same symbolic structure
-# as the preconditioner's clusters, filled from the stored values of the
-# assembled matrix, and holding a batch of systems with one pattern (the
-# frequencies of a device sweep) so that every dense operation is one
-# batched call over the batch dimension
+# the magnitude of an entry in the componentwise backward error, `|re| +
+# |im|` as LAPACK's complex refinement takes it, within a factor of
+# `sqrt(2)` of the modulus, without its square root
+magnitude(z::Complex) = abs(real(z)) + abs(imag(z))
+magnitude(x::Real) = abs(x)
 
-# B[dst[i], k] = nzval[src[i], k], `dst` the linear index within one of the
-# batch's blocks B[:, :, k], nzval (entries x batch)
-@kernel function blockfillkernel!(B, @Const(nzval), @Const(src), @Const(dst))
-    gid = @index(Global)
-    @inbounds begin
-        m = length(src)
-        i = (gid - 1) % m + 1
-        k = (gid - 1) ÷ m + 1
-        # `dst` indexes one slice, the batch's slices follow each other
-        B[dst[i] + (k - 1)*(size(B, 1)*size(B, 2))] = nzval[src[i], k]
-    end
-end
-# the equilibration of a single precision factorization: the matrix is
-# scaled symmetrically by the inverse square roots of its diagonal
-# magnitudes, `d[i, k] = 1/sqrt(|A_k[i, i]|)`, so that entries spanning
-# many orders of magnitude (inverse inductances against capacitances
-# times squared frequencies) become of order one before single precision
-# arithmetic sees them; the solves scale the right-hand side and the
-# solution back by the same vector
-@kernel function blockscalekernel!(d, @Const(nzval), @Const(diagidx))
-    gid = @index(Global)
-    @inbounds begin
-        n = length(diagidx)
-        i = (gid - 1) % n + 1
-        k = (gid - 1) ÷ n + 1
-        p = Int(diagidx[i])
-        a = p == 0 ? zero(real(eltype(nzval))) : abs(nzval[p, k])
-        d[i, k] = a > 0 ? one(a)/sqrt(a) : one(a)
-    end
-end
-# the same, times d[rows[i], k]*d[cols[i], k]
-@kernel function blockfillscaledkernel!(B, @Const(nzval), @Const(src),
-        @Const(dst), @Const(rows), @Const(cols), @Const(d))
-    gid = @index(Global)
-    @inbounds begin
-        m = length(src)
-        i = (gid - 1) % m + 1
-        k = (gid - 1) ÷ m + 1
-        B[dst[i] + (k - 1)*(size(B, 1)*size(B, 2))] =
-            nzval[src[i], k]*(d[rows[i], k]*d[cols[i], k])
-    end
-end
-# Z[i, j, k] = R[idx[i], j(, k)]*d[idx[i], k]
-@kernel function blockgatherscaledkernel!(Z, @Const(R), @Const(idx), @Const(d))
-    gid = @index(Global)
-    @inbounds begin
-        m = length(idx); W = size(Z, 2)
-        i = (gid - 1) % m + 1
-        j = ((gid - 1) ÷ m) % W + 1
-        k = (gid - 1) ÷ (m*W) + 1
-        r = ndims(R) == 2 ? R[idx[i], j] : R[idx[i], j, k]
-        Z[i, j, k] = r*d[idx[i], k]
-    end
-end
-# X[idx[i], j, k] = Z[i, j, k]*d[idx[i], k]
-@kernel function blockscatterscaledkernel!(X, @Const(Z), @Const(idx), @Const(d))
-    gid = @index(Global)
-    @inbounds begin
-        m = length(idx); W = size(Z, 2)
-        i = (gid - 1) % m + 1
-        j = ((gid - 1) ÷ m) % W + 1
-        k = (gid - 1) ÷ (m*W) + 1
-        X[idx[i], j, k] = Z[i, j, k]*d[idx[i], k]
-    end
-end
+# the most steps the refinement of a checked solve against the residual
+# takes by default: each step multiplies the error by about the accuracy
+# of the factors, the growth of the elimination, so a moderately
+# conditioned system reaches double precision within a few,
+# and a system stops refining at the first step that fails to reduce its
+# error enough (`refinedsolve!`), or at the first that reaches it, so that
+# the limit costs only the systems which need the steps. It keeps a margin
+# over the steps the solves of a strongly pumped line's sweep take.
+const BLOCKREFINESTEPS = 15
+
+# The componentwise backward error, in epsilons of the solution's
+# precision, by which every solve of a linearized sweep is accepted, on
+# the host through any factorization and on a device: the largest
+# `|B - A X|_i/(|A| |X| + |B|)_i` over the entries of the residual
+# (`componentwisebackward!`), the relative perturbation of the matrix's
+# entries and of the right-hand side of which the solution is the exact
+# one. Unlike a normwise error it does not depend on how the rows and the
+# columns are scaled, and it bounds the error of each unknown by ten
+# epsilons times the system's componentwise condition, the error of a
+# backward stable solve. A solve above it is refined while each step at
+# least halves its error (`refinedsolve!`, `refinesolves!` on a device),
+# then solved by one recovery and, above it still, refused: its outputs
+# are `NaN` and its frequency is counted and named in one warning
+# (`warnunresolved`). The residual of the exact solution
+# rounded is computed with an error of up to `k + 1` epsilons of this
+# scale for a row of `k` stored entries, about its square root where the
+# roundings are independent.
+const LINEARACCEPTEPS = 10
+
+# The level, in epsilons, of the entries of a solution which are the
+# rounding of zero: a row whose entries of the solution, right-hand side
+# and residual are all within it of the row's scale by row,
+# `‖A_i‖₁ ‖X‖∞ + |B_i|`, reads only the rounding of a solution whose
+# exact entries there are zero, as an unexcited mode's row or a perfectly
+# coupled pair's current without a source. Its componentwise error is
+# near one whatever the solve, and it is judged by its error by row,
+# `|B - A X|_i/(‖A_i‖₁ ‖X‖∞ + |B_i|)`, against `LINEARACCEPTEPS`
+# (`floorerror`, `rowomega` on a device). Entries of rounding size come
+# out of an elimination at its growth times an epsilon of the solution's
+# largest, which this level stands above. A row which reads a larger entry
+# is judged by its componentwise error, its scale `|A_i| |X| + |B_i|` no
+# less than one epsilon of `‖A_i‖₁ max_{j: A_ij ≠ 0} |X_j| + |B_i|`
+# (`floorscale`).
+const ROUNDINGEPS = 1024
+
+# the backward error a double precision solve of a sweep is accepted by
+sweepacceptance() = LINEARACCEPTEPS*eps(Float64)
+
 """
-    SparseBlockFactorization
+    BlockSolveError(backwarderror, tolerance, transposed, frequency)
 
-The [`BlockFactorization`](@ref) of a sparse matrix whose unknowns come
-in node blocks: the matrix of the linearized solve, `Nmodes` unknowns per
-circuit node (and per auxiliary variable of the modified nodal analysis),
-whose sparse LU has the block structure of the matrix itself. Built by
-[`factorize`](@ref) from the pattern: the node graph is read off the
-pattern and ordered by KLU, one node per supernode
-([`blocksymbolic`](@ref)), and every stored entry of the matrix is mapped
-once to its place in a diagonal block or a panel, so a refactorization is
-one scatter of the stored values and one block LU.
-
-The factorization holds `nb` systems with the one pattern, the
-frequencies of a batch of a device sweep (one on the host): every block
-is an array `(rows, columns, nb)` and every dense operation of the
-factorization and the solves is one batched call over the batch
-([`batchedinverse!`](@ref), [`batchedmul!`](@ref)), which is what fills a
-device with the many small blocks of a chain. Solves take a right-hand
-side shared by the batch or one per system, a GEMM per block, and the
-transposed system from the same factors; factors in single precision
-refine against the double residual formed from the matrix's own blocks
-kept in double ([`blockresidual!`](@ref)), at close to twice the memory,
-since the originals cost as much as the single precision factors.
-
-# Fields
-- `lu`: the [`BlockLU`](@ref), the factors and the Schur schedule shared
-    with the preconditioner's clusters.
-- `fills`: per block, the stored entries which land in it.
-- `original`: the matrix's own blocks in its precision when refining.
-- `scale`, `diagidx`: the equilibration of single precision factors, the
-    symmetric diagonal scaling by the inverse square roots of the diagonal
-    magnitudes, which brings a linearized matrix's entries (inverse
-    inductances against capacitances times squared frequencies) to order
-    one before single precision arithmetic sees them; `nothing` in double.
-- `A`: the sparse pattern matrix; `refine` and `refinesteps`: whether the
-    solves refine against the double residual and the most steps they
-    take; `backend`; `work`: the work arrays of the last right-hand side
-    width.
+A solve through a factorization whose backward error stayed above
+`tolerance`, `LINEARACCEPTEPS` epsilons, after its refinement and after
+that of its recovery: the componentwise backward error, or on a row
+which reads only the rounding of zero the error by row (`floorerror`).
+`backwarderror` is the recovery's, infinite for a solution which is not
+finite. `transposed` says which system was solved, and `frequency` the
+signal frequency of the linearized sweep in rad/s, `NaN` outside a
+sweep. A sweep does not throw it: it sets the solutions of the frequency
+to `NaN`, counts it as `unresolved` in its [`RefinementInfo`](@ref) and
+names it in a warning, on the host as on a device.
 """
-mutable struct SparseBlockFactorization{T,A3,VI}
-    const lu::BlockLU{T,A3,VI}
-    # (slot, stored entry indices, linear indices in the block, rows,
-    # columns): slot `P` is `D[P]`, `N + P` is `U[P]`, `2N + P` is `L[P]`
-    const fills::Vector{Tuple{Int,VI,VI,VI,VI}}
-    const original::Any
-    A::SparseMatrixCSC
-    const refine::Bool
-    const refinesteps::Int
-    # single precision factors are of the equilibrated matrix: `scale` is
-    # `(n, nb)` in the factors' real precision, `diagidx` the stored
-    # position of each diagonal entry (0 when not stored)
-    const scale::Any
-    const diagidx::Any
-    const backend
+struct BlockSolveError <: Exception
+    backwarderror::Float64
+    tolerance::Float64
+    transposed::Bool
+    frequency::Float64
+end
+function Base.showerror(io::IO, e::BlockSolveError)
+    print(io, "BlockSolveError: the solve of the ",
+        e.transposed ? "transposed " : "", "linear system",
+        isnan(e.frequency) ? "" : " at the signal frequency w = $(e.frequency) rad/s",
+        " has a backward error of ", e.backwarderror, ", above ", e.tolerance,
+        ", after its refinement and that of its recovery.")
+end
+# the error of a sweep's solve at the signal frequency `w`
+atfrequency(e::BlockSolveError, w::Real) =
+    BlockSolveError(e.backwarderror, e.tolerance, e.transposed, w)
+
+"""
+    SweepCheck()
+
+The record of one worker's solves of a host sweep: the check workspace of
+a factorization which does not check its own solves (KLU, UMFPACK, QR),
+made at the first solve, the [`RefinementInfo`](@ref) of the solves
+checked through it, and the signal frequency and the backward error of
+each frequency a solve of which was refused.
+"""
+mutable struct SweepCheck
     work::Any
+    refinement::RefinementInfo
+    const unresolved::Vector{Tuple{Float64,Float64}}
+end
+SweepCheck() = SweepCheck(nothing, RefinementInfo(), Tuple{Float64,Float64}[])
+
+# a warning naming the signal frequencies, in rad/s, whose solves a sweep
+# refused, the first `maxlisted` of them, and the largest backward error,
+# when there are any: the outputs read from those solves are `NaN`
+function warnunresolved(unresolved::AbstractVector{<:Tuple{Real,Real}};
+    maxlisted::Integer = 10)
+    isempty(unresolved) && return nothing
+    ws = first.(unresolved)
+    worst = maximum(last, unresolved)
+    listed = join(string.(ws[1:min(end, maxlisted)]), ", ") *
+        (length(ws) > maxlisted ? " and $(length(ws) - maxlisted) more" : "")
+    @warn "The sweep's solves at $(length(ws)) signal frequencies ($(listed) rad/s) have a backward error above $(LINEARACCEPTEPS) epsilons, the largest $(worst), after their refinement and the recovery of their factorization; their outputs are NaN."
+    return nothing
 end
 
-"""
-    blocknodegraph(A::SparseMatrixCSC, blocksize::Integer)
-
-The node graph of a matrix whose unknowns come in contiguous blocks of
-`blocksize` (a trailing shorter block allowed): the slot lists of the
-nodes and the symmetric adjacency read off the pattern.
-"""
-function blocknodegraph(A::SparseMatrixCSC, blocksize::Integer)
-    n = size(A, 1)
-    size(A, 2) == n || throw(DimensionMismatch("the matrix must be square."))
-    blocksize >= 1 || throw(ArgumentError("`blocksize` must be positive."))
-    nnodes = cld(n, blocksize)
-    noderows = [collect((a - 1)*blocksize + 1:min(a*blocksize, n)) for a in 1:nnodes]
-    nodeof(s) = (s - 1) ÷ blocksize + 1
-    adj = [Set{Int}() for _ in 1:nnodes]
-    rows = rowvals(A)
-    for j in 1:n
-        b = nodeof(j)
-        for k in nzrange(A, j)
-            a = nodeof(rows[k])
-            a == b && continue
-            push!(adj[a], b); push!(adj[b], a)
-        end
-    end
-    return noderows, [sort!(collect(x)) for x in adj]
-end
-
-"""
-    blocksymbolic(A::SparseMatrixCSC, blocksize::Integer)
-
-The symbolic structure ([`clustersymbolic`](@ref)) of the block
-factorization of the linearized solve: the node graph of `A` with
-`blocksize` unknowns per node ([`blocknodegraph`](@ref)), ordered by KLU,
-one node per supernode. The factorization and the memory estimates that
-choose it and size a device sweep's batches take it from here. Pivoting
-stays within a supernode's diagonal block, and a merged block, which the
-separators of a meshed circuit would form, can be ill conditioned at a
-frequency where the matrix is not, which costs the solution more digits
-than node by node elimination does; the preconditioner's clusters merge
-([`amalgamate`](@ref)), since their accuracy costs only iterations.
-"""
-function blocksymbolic(A::SparseMatrixCSC, blocksize::Integer)
-    noderows, adj = blocknodegraph(A, blocksize)
-    return clustersymbolic(noderows, adj, klunodeorder(adj); maxrows = blocksize)
-end
-
-"""
-    blocksystembytes(::Type{T}, sym; refine = false, TA = T)
-
-The bytes one system of a [`SparseBlockFactorization`](@ref) in precision
-`T` holds, from the symbolic structure: blocks, panels, inverses, scratch,
-and the original blocks in `TA` when refining. What sizes the batch of a
-device sweep.
-"""
-function blocksystembytes(::Type{T}, sym; refine::Bool = false,
-    TA::Type = T) where {T}
-    bytes = 0; scratch = Set{Tuple{Int,Int}}()
-    for P in 1:sym.N
-        n = length(sym.range[P]); m = length(sym.rowidxh[P])
-        bytes += (2*n*n + 2*m*n)*sizeof(T)
-        refine && (bytes += (n*n + 2*m*n)*sizeof(TA))
-        push!(scratch, (n, n)); m > 0 && (push!(scratch, (m, n)); push!(scratch, (m, m)))
-    end
-    return bytes + sum(a*b for (a, b) in scratch; init = 0)*sizeof(T)
-end
-
-# the most steps the refinement of single precision block factors against
-# the double residual takes by default: each step multiplies the error by
-# about the accuracy of the factors, so a moderately conditioned system
-# reaches double precision within a few, and a system stops refining at
-# the first step that fails to reduce its residual enough
-# (`refinedsolve!`)
-const BLOCKREFINESTEPS = 6
-
-"""
-    blockanalysis(f::BlockFactorization, A::SparseMatrixCSC; blocksize,
-        backend = CPU(), nb = 1, refine = BLOCKREFINESTEPS)
-
-The [`SparseBlockFactorization`](@ref) of the pattern of `A` before its
-first numeric factorization: the symbolic analysis with node blocks of
-`blocksize` unknowns (the linearized solve passes its mode count), one
-node per supernode ([`blocksymbolic`](@ref)), and the blocks of `nb`
-systems of the pattern allocated on `backend` with the destinations of
-the stored entries in them.
-[`fillandfactorize!`](@ref) factorizes it from the values of a batch, as
-the device sweep does for each of its batches, and [`factorize`](@ref)
-from `A`'s. Precision from `f`; `Float32` factors of a double matrix
-refine against the double residual for at most `refine` steps
-(`BLOCKREFINESTEPS`, six, by default, until the residual stops halving,
-see [`refinedsolve!`](@ref)); `refine = 0` leaves the
-solutions single precision solutions of the double system, computed
-entirely in single precision.
-"""
-function blockanalysis(f::BlockFactorization, A::SparseMatrixCSC;
-    blocksize::Integer, backend = CPU(), nb::Integer = 1,
-    refine::Integer = BLOCKREFINESTEPS)
-    n = size(A, 1)
-    # the stored entries and their block positions are Int32 on the backend
-    nnz(A) < typemax(Int32) || throw(ArgumentError(
-        lazy"the block factorization indexes the $(nnz(A)) stored entries in Int32."))
-    Tf = something(f.precision, real(eltype(A)))
-    T = eltype(A) <: Complex ? Complex{Tf} : Tf
-    TA = eltype(A)
-    refinesteps = Tf === Float32 && real(TA) !== Float32 ? Int(refine) : 0
-    refine = refinesteps > 0
-    sym = blocksymbolic(A, blocksize)
-    (; N, perm, range, rowsnodes, rowidxh, paneloff, snode, nodepos, nrows) = sym
-    dI = x -> tobackend(backend, Vector{Int32}(x))
-    lu = blocklu(T, sym, backend; nb = nb)
-    A3 = eltype(lu.D); VI = typeof(lu.perm)
-    D, L, U = lu.D, lu.L, lu.U
-    alloc = (S, r, c) -> KernelAbstractions.zeros(backend, S, r, c, nb)
-    original = refine ? (D = [alloc(TA, size(D[P], 1), size(D[P], 2)) for P in 1:N],
-        L = [alloc(TA, size(L[P], 1), size(L[P], 2)) for P in 1:N],
-        U = [alloc(TA, size(U[P], 1), size(U[P], 2)) for P in 1:N]) : nothing
-    # every stored entry's destination: its supernode pair decides the
-    # diagonal block or panel, its position within them the linear index
-    nodeof(s) = (s - 1) ÷ blocksize + 1
-    pos = invperm(perm)
-    srcs = [Int32[] for _ in 1:3N]; dsts = [Int32[] for _ in 1:3N]
-    rows = rowvals(A)
-    for j in 1:n
-        pj = pos[j]; Q = snode[nodeof(j)]
-        for k in nzrange(A, j)
-            i = rows[k]; pi = pos[i]; P = snode[nodeof(i)]
-            if P == Q
-                slot = P
-                r = pi - first(range[P]) + 1; c = pj - first(range[P]) + 1
-                lin = r + (c - 1)*length(range[P])
-            elseif P < Q
-                slot = N + P                # U[P]: rows of P, panel columns
-                r = pi - first(range[P]) + 1
-                c = paneloff[P][nodeof(j)] + (pj - nodepos[nodeof(j)]) + 1
-                lin = r + (c - 1)*length(range[P])
-            else
-                slot = 2N + Q               # L[Q]: panel rows, columns of Q
-                r = paneloff[Q][nodeof(i)] + (pi - nodepos[nodeof(i)]) + 1
-                c = pj - first(range[Q]) + 1
-                lin = r + (c - 1)*size(L[Q], 1)
-            end
-            push!(srcs[slot], k); push!(dsts[slot], lin)
-        end
-    end
-    scaled = Tf === Float32
-    fills = Tuple{Int,VI,VI,VI,VI}[]
-    colof = Int32[]
-    for j in 1:n, _ in nzrange(A, j)
-        push!(colof, j)
-    end
-    for slot in 1:3N
-        isempty(srcs[slot]) && continue
-        src = srcs[slot]
-        push!(fills, (slot, dI(src), dI(dsts[slot]),
-            scaled ? dI(rows[src]) : dI(Int32[]),
-            scaled ? dI(colof[src]) : dI(Int32[])))
-    end
-    scale = scaled ? KernelAbstractions.zeros(backend, Tf, n, nb) : nothing
-    diagidx = if scaled
-        di = zeros(Int32, n)
-        for j in 1:n, k in nzrange(A, j)
-            rows[k] == j && (di[j] = k)
-        end
-        dI(di)
+# The work of the check of `W` right-hand sides of `n` rows in the
+# precision `S`, the right-hand sides along the first dimension: the
+# solution and the residual, real `W x n` planes, or, complex, `2W x n` with
+# the real parts in the first `W` rows and the imaginary parts in the last,
+# so that the products are real multiply-adds over contiguous memory, and
+# the residual's scale, `W x n`
+checkplanes(::Type{S}, W::Integer, n::Integer) where {S} =
+    (x = zeros(real(S), planerows(S, W), n), r = zeros(real(S), planerows(S, W), n),
+        scale = zeros(real(S), W, n))
+planerows(::Type{<:Real}, W) = W
+planerows(::Type{<:Complex}, W) = 2W
+# value `k` of row `j` of the planes `p` of `W` values a row, its magnitude
+# and its storing
+@inline planevalue(p, W, k, j) =
+    @inbounds size(p, 1) == W ? p[k, j] : complex(p[k, j], p[k + W, j])
+@inline planemagnitude(p, W, k, j) =
+    @inbounds size(p, 1) == W ? abs(p[k, j]) : abs(p[k, j]) + abs(p[k + W, j])
+@inline function setplane!(p, W, k, j, z)
+    @inbounds if size(p, 1) == W
+        p[k, j] = z
     else
-        nothing
+        p[k, j], p[k + W, j] = reim(z)
     end
-    return SparseBlockFactorization{T,A3,VI}(lu, fills,
-        original, A, refine, refinesteps, scale, diagidx, backend, nothing)
+    return p
 end
 
-"""
-    factorize(f::BlockFactorization, A::SparseMatrixCSC; blocksize,
-        backend = CPU(), nb = 1, refine = BLOCKREFINESTEPS)
-
-The [`SparseBlockFactorization`](@ref) of `A`, its analysis
-([`blockanalysis`](@ref), whose keywords these are) factorized from `A`'s
-values in every slot of its `nb` systems.
-"""
-factorize(f::BlockFactorization, A::SparseMatrixCSC; kwargs...) =
-    fillandfactorize!(blockanalysis(f, A; kwargs...), A)
-
-# refactorize from a matrix with the pattern, in every slot of the batch;
-# one system on the host is filled from the matrix's stored values
-# themselves, without a copy
-function fillandfactorize!(F::SparseBlockFactorization, A::SparseMatrixCSC)
-    size(A) == size(F.A) && SparseArrays.getcolptr(A) == SparseArrays.getcolptr(F.A) &&
-        rowvals(A) == rowvals(F.A) || throw(DimensionMismatch(
-        "the matrix does not have the sparsity pattern the factorization was built for."))
-    vals = F.lu.nb == 1 && F.backend isa CPU ? reshape(nonzeros(A), :, 1) :
-        tobackend(F.backend, repeat(nonzeros(A), 1, F.lu.nb))
-    fillandfactorize!(F, vals)
-    F.A = A
-    return F
-end
-
-"""
-    fillandfactorize!(F::SparseBlockFactorization, vals::AbstractMatrix)
-
-Refactorize the batch from the stored values `vals`, one column per
-system in the order of `nonzeros` of the pattern, on the backend: the
-device sweep assembles the values of a batch of frequencies there.
-"""
-function fillandfactorize!(F::SparseBlockFactorization{T},
-    vals::AbstractMatrix) where {T}
-    size(vals) == (nnz(F.A), F.lu.nb) || throw(DimensionMismatch(
-        lazy"the values must be $(nnz(F.A)) entries by $(F.lu.nb) systems."))
-    # the fields held untyped are read behind this call
-    fillblocks!(F.lu, F.fills, vals, F.original, F.scale, F.diagidx,
-        F.backend)
-    blocklu!(F.lu, F.backend)
-    return F
-end
-
-# The blocks of the batch filled from the stored values `vals`: every
-# block from zero, since the positions the pattern does not cover hold the
-# last factorization's Schur updates; the originals, unscaled in the
-# matrix's precision, when refining; and the blocks to factorize, of the
-# equilibrated matrix when `scale` is given (single precision factors)
-function fillblocks!(lu::BlockLU, fills, vals::AbstractMatrix, original,
-    scale, diagidx, backend)
-    N = lu.N
-    # slot `P` is `D[P]`, `N + P` is `U[P]`, `2N + P` is `L[P]`
-    block(bs, slot) = slot <= N ? bs.D[slot] :
-        slot <= 2N ? bs.U[slot - N] : bs.L[slot - 2N]
-    for bs in (lu.D, lu.L, lu.U), Bk in bs
-        fill!(Bk, zero(eltype(Bk)))
-    end
-    if !isnothing(original)
-        for bs in (original.D, original.L, original.U), Bk in bs
-            fill!(Bk, zero(eltype(Bk)))
-        end
-        for (slot, src, dst, _, _) in fills
-            fillblock!(block(original, slot), vals, src, dst, backend)
-        end
-    end
-    if isnothing(scale)
-        for (slot, src, dst, _, _) in fills
-            fillblock!(block(lu, slot), vals, src, dst, backend)
+# the update of row `to` of the residual planes `rt` and of its scale `s` by
+# the entry `a`, of magnitude `am`, of column `from`: `rt -= a xt`,
+# `s += am |xt|` over the `W` right-hand sides
+@inline function subtractproduct!(rt, s, xt, to, from, a, am, W)
+    T = eltype(rt)
+    @inbounds if size(rt, 1) == W
+        ar = T(real(a))
+        @simd ivdep for k in 1:W
+            x = xt[k, from]
+            rt[k, to] = muladd(-ar, x, rt[k, to])
+            s[k, to] = muladd(am, abs(x), s[k, to])
         end
     else
-        equilibrationscale!(scale, vals, diagidx, backend)
-        for (slot, src, dst, rows, cols) in fills
-            fillblock!(block(lu, slot), vals, src, dst, backend, rows, cols,
-                scale)
+        ar, ai = T(real(a)), T(imag(a))
+        @simd ivdep for k in 1:W
+            x1 = xt[k, from]
+            x2 = xt[k + W, from]
+            rt[k, to] = muladd(-ar, x1, muladd(ai, x2, rt[k, to]))
+            rt[k + W, to] = muladd(-ar, x2, muladd(-ai, x1, rt[k + W, to]))
+            s[k, to] = muladd(am, abs(x1) + abs(x2), s[k, to])
         end
     end
-    KernelAbstractions.synchronize(backend)
-    return lu
+    return nothing
 end
-refactorize!(::BlockFactorization, F::SparseBlockFactorization, A::SparseMatrixCSC) =
-    fillandfactorize!(F, A)
-
-# The fill of one block from the stored values of the batch, `B[dst[i], k]
-# = vals[src[i], k]`, times the equilibration of its row and column when
-# `d` is given; and the equilibration itself. The kernels above on a
-# device, plain loops on the host, where a launch per block costs more
-# than the entries it moves (`hostloop`).
-function fillblock!(B::AbstractArray{<:Any,3}, vals::AbstractMatrix,
-    src::AbstractVector, dst::AbstractVector, backend, rows = nothing,
-    cols = nothing, d = nothing)
-    nb = size(B, 3)
-    if hostloop(backend, length(src)*nb)
-        # `dst` indexes one slice, the batch's slices follow each other
-        slice = size(B, 1)*size(B, 2)
-        @inbounds for k in 1:nb, i in eachindex(src)
-            v = vals[src[i], k]
-            B[dst[i] + (k - 1)*slice] = isnothing(d) ? v :
-                v*(d[rows[i], k]*d[cols[i], k])
-        end
-    # the block itself to the kernels, not a reshape of it, which on a
-    # device would be a second array holding the block's memory until the
-    # collector finds it (see `releasesweep!`)
-    elseif isnothing(d)
-        blockfillkernel!(backend, 256)(B, vals, src, dst;
-            ndrange = length(src)*nb)
-    else
-        blockfillscaledkernel!(backend, 256)(B, vals, src, dst, rows, cols,
-            d; ndrange = length(src)*nb)
-    end
-    return B
-end
-function equilibrationscale!(d::AbstractMatrix, vals::AbstractMatrix,
-    diagidx::AbstractVector, backend)
-    if hostloop(backend, length(d))
-        @inbounds for k in axes(d, 2), i in axes(d, 1)
-            p = Int(diagidx[i])
-            a = p == 0 ? zero(real(eltype(vals))) : abs(vals[p, k])
-            d[i, k] = a > 0 ? one(a)/sqrt(a) : one(a)
+# the same update of row `to` by two entries, `a1` of column `f1` and `a2`
+# of column `f2`, the row read and written once
+@inline function subtractproducts!(rt, s, xt, to, f1, a1, m1, f2, a2, m2, W)
+    T = eltype(rt)
+    @inbounds if size(rt, 1) == W
+        p, q = T(real(a1)), T(real(a2))
+        @simd ivdep for k in 1:W
+            x = xt[k, f1]
+            y = xt[k, f2]
+            rt[k, to] = muladd(-q, y, muladd(-p, x, rt[k, to]))
+            s[k, to] = muladd(m2, abs(y), muladd(m1, abs(x), s[k, to]))
         end
     else
-        blockscalekernel!(backend, 256)(d, vals, diagidx; ndrange = length(d))
+        pr, pim, qr, qim = T(real(a1)), T(imag(a1)), T(real(a2)), T(imag(a2))
+        @simd ivdep for k in 1:W
+            x1 = xt[k, f1]
+            x2 = xt[k + W, f1]
+            y1 = xt[k, f2]
+            y2 = xt[k + W, f2]
+            rt[k, to] = muladd(-qr, y1, muladd(qim, y2,
+                muladd(-pr, x1, muladd(pim, x2, rt[k, to]))))
+            rt[k + W, to] = muladd(-qr, y2, muladd(-qim, y1,
+                muladd(-pr, x2, muladd(-pim, x1, rt[k + W, to]))))
+            s[k, to] = muladd(m2, abs(y1) + abs(y2),
+                muladd(m1, abs(x1) + abs(x2), s[k, to]))
+        end
     end
-    return d
+    return nothing
 end
 
-# the work arrays for a right-hand side of `W` columns: those of the
-# substitutions, and when refining those of the residual and the residual
-# itself, the correction and the residual norm and progress of each system
-function blockwork(F::SparseBlockFactorization{T}, W::Integer) where {T}
-    w = F.work
-    if isnothing(w) || w.W != W
-        maxpanel = max(maximum(length.(F.lu.rowidx); init = 0), 1)
-        alloc = (S, r, c) -> KernelAbstractions.zeros(F.backend, S, r, c, F.lu.nb)
-        TA = eltype(F.A)
-        nb = F.lu.nb
-        w = (; W = Int(W), Z = alloc(T, F.lu.n, W), Y = alloc(T, F.lu.n, W),
-            P = alloc(T, maxpanel, W),
-            Zo = F.refine ? alloc(TA, F.lu.n, W) : nothing,
-            Yo = F.refine ? alloc(TA, F.lu.n, W) : nothing,
-            Po = F.refine ? alloc(TA, maxpanel, W) : nothing,
-            R = F.refine ? alloc(TA, F.lu.n, W) : nothing,
-            dX = F.refine ? alloc(TA, F.lu.n, W) : nothing,
-            rnorm = zeros(real(TA), nb), active = zeros(Bool, nb))
-        F.work = w
+# the columns of the solution copied into the planes at a time
+const PLANECOLUMNS = 8
+
+"""
+    checkresidual!(c, A, Am, X, B, transposed)
+
+The residual `R = B - A X` of the solution `X` of `A X = B` (of
+`transpose(A) X = B` with `transposed`) and its componentwise scale
+`|A| |X| + |B|`, with `|z| = |re| + |im|`, on the work `c`
+(`checkplanes`), which holds the right-hand sides along its first
+dimension, so that each entry's products run over every right-hand side
+in contiguous memory: one pass over the stored entries, the magnitudes of
+`A`'s values taken as they are read. The residual stays in `c`;
+[`planeswithin`](@ref) and [`planeerror`](@ref) judge it and
+[`planeresidual!`](@ref) copies it out for a correction. `Am` is `nothing`
+for a sparse `A`; a [`StructuredFactorization`](@ref)'s directly assembled
+source passes its original blocks, which its own `residualplanes!` reads.
+"""
+function checkresidual!(c::NamedTuple, A, Am, X::AbstractMatrix,
+    B::AbstractMatrix, transposed::Bool)
+    xt, rt, s = c.x, c.r, c.scale
+    W, n = size(s)
+    # the solution a few columns at a time, each read in order
+    @inbounds for k0 in 1:PLANECOLUMNS:W, j in 1:n, k in k0:min(k0 + PLANECOLUMNS - 1, W)
+        setplane!(xt, W, k, j, X[j, k])
     end
-    return w
+    # the right-hand sides, of which a sweep's sources fill few entries
+    fill!(rt, zero(eltype(rt)))
+    fill!(s, zero(eltype(s)))
+    @inbounds for k in 1:W, j in 1:n
+        b = B[j, k]
+        iszero(b) && continue
+        setplane!(rt, W, k, j, b)
+        s[k, j] = magnitude(b)
+    end
+    if transposed
+        residualplanes!(rt, s, xt, A, Am, Val(true))
+    else
+        residualplanes!(rt, s, xt, A, Am, Val(false))
+    end
+    return c
 end
 
 """
-    blocksolve!(X, F::SparseBlockFactorization, B; transposed = false)
+    componentwisebackward!(c, A, Am, X, B, transposed)
 
-Overwrite `X` (`n x W x nb`) with the solutions of `A_k X_k = B` (or
-`transpose(A_k) X_k = B`) for the batch, `B` (`n x W`) shared by the
-batch or (`n x W x nb`) one per system: every
-operation a batched dense product over a whole block, the right-hand
-side's columns and the batch. Forward substitution through the scaled
-panels, back substitution through the panels and the inverses; for the
-transposed system the same factors read the other way round, `(D ⊕ U)ᵀ`
-first as a lower block triangular solve with the transposed inverses,
-then `(I + L)ᵀ` backward.
+The componentwise backward error of the solution `X` of `A X = B` (of
+`transpose(A) X = B` with `transposed`), the largest
+`|R_ij|/(|A| |X| + |B|)_ij` over the residual `R = B - A X`: the smallest
+relative perturbation of the entries of `A` and `B` of which `X` is the
+exact solution (Oettli and Prager), whatever the scaling of the rows and
+the columns, from the residual and the scale of
+[`checkresidual!`](@ref) on the work `c` ([`planeerror`](@ref)).
 """
-function blocksolve!(X::AbstractArray{<:Any,3}, F::SparseBlockFactorization,
-    B::AbstractArray; transposed::Bool = false)
-    # the fields held untyped are read behind this call
-    return blocksolve!(X, F.lu, B, blockwork(F, size(B, 2)), F.scale,
-        F.backend, transposed)
-end
-function blocksolve!(X::AbstractArray{<:Any,3}, lu::BlockLU, B::AbstractArray,
-    w::NamedTuple, scale, backend, transposed::Bool)
-    Z, Y = w.Z, w.Y
-    if isnothing(scale)
-        gatherrows!(Z, B, lu.perm, backend)
-    else
-        gatherscaled!(Z, B, lu.perm, scale, backend)
-    end
-    substitute!(Y, lu, Z, w.P, backend; transposed)
-    if isnothing(scale)
-        scatterrows!(X, Y, lu.perm, backend)
-    else
-        scatterscaled!(X, Y, lu.perm, scale, backend)
-    end
-    KernelAbstractions.synchronize(backend)
-    return X
-end
-
-# the gather of an equilibrated right-hand side and the scatter of its
-# solution back to the unscaled unknowns: the kernels above on a device,
-# plain loops on the host (`hostloop`)
-function gatherscaled!(Z::AbstractArray{<:Any,3}, R::AbstractArray,
-    idx::AbstractVector, d::AbstractMatrix, backend)
-    if hostloop(backend, length(Z))
-        @inbounds for k in axes(Z, 3), j in axes(Z, 2), i in axes(Z, 1)
-            r = ndims(R) == 2 ? R[idx[i], j] : R[idx[i], j, k]
-            Z[i, j, k] = r*d[idx[i], k]
-        end
-    else
-        blockgatherscaledkernel!(backend, 256)(Z, R, idx, d;
-            ndrange = length(Z))
-    end
-    return Z
-end
-function scatterscaled!(X::AbstractArray{<:Any,3}, Z::AbstractArray{<:Any,3},
-    idx::AbstractVector, d::AbstractMatrix, backend)
-    if hostloop(backend, length(Z))
-        @inbounds for k in axes(Z, 3), j in axes(Z, 2), i in axes(Z, 1)
-            X[idx[i], j, k] = Z[i, j, k]*d[idx[i], k]
-        end
-    else
-        blockscatterscaledkernel!(backend, 256)(X, Z, idx, d;
-            ndrange = length(Z))
-    end
-    return X
-end
+componentwisebackward!(c::NamedTuple, A, Am, X::AbstractMatrix,
+    B::AbstractMatrix, transposed::Bool) =
+    planeerror(checkresidual!(c, A, Am, X, B, transposed))
 
 """
-    blockresidual!(R, lu::BlockLU, o, X, B, w, backend, transposed::Bool)
+    planeswithin(c, tol)
 
-`R_k = B - A_k X_k` for the batch, or `B - transpose(A_k) X_k` with
-`transposed`, from the matrix's own blocks `o` kept for the refinement, a
-batched dense product per block, in the matrix's precision, on the work
-arrays `w` of the right-hand side's width.
+Whether every entry of the residual on the work `c`
+([`checkresidual!`](@ref)) is within `tol` of its scale, the componentwise
+backward error within `tol`, without a division: false too where a
+residual or a scale is not finite.
 """
-function blockresidual!(R::AbstractArray{<:Any,3}, lu::BlockLU, o::NamedTuple,
-    X::AbstractArray{<:Any,3}, B::AbstractMatrix, w::NamedTuple, backend,
-    transposed::Bool)
-    TA = eltype(B)
-    Z, Y, Pn = w.Zo, w.Yo, w.Po
-    gatherrows!(Z, X, lu.perm, backend)
-    gatherrows!(Y, B, lu.perm, backend)
-    for P in 1:lu.N
-        zP = view(Z, lu.range[P], :, :); yP = view(Y, lu.range[P], :, :)
-        m = length(lu.rowidx[P])
-        t = view(Pn, 1:m, :, :)
-        batchedmul!(yP, o.D[P], zP, -one(TA), one(TA), transposed, backend)
-        m == 0 && continue
-        gatherrows!(t, Z, lu.rowidx[P], backend)
-        if !transposed
-            batchedmul!(yP, o.U[P], t, -one(TA), one(TA), false, backend)
-            batchedmul!(t, o.L[P], zP, one(TA), zero(TA), false, backend)
-        else
-            batchedmul!(yP, o.L[P], t, -one(TA), one(TA), true, backend)
-            batchedmul!(t, o.U[P], zP, one(TA), zero(TA), true, backend)
+function planeswithin(c::NamedTuple, tol::Real)
+    rt, s = c.r, c.scale
+    W, n = size(s)
+    R = eltype(s)
+    t = R(tol)
+    split = size(rt, 1) != W
+    fails = false
+    @inbounds for i in 1:n
+        @simd for k in 1:W
+            r = split ? abs(rt[k, i]) + abs(rt[k + W, i]) : abs(rt[k, i])
+            d = s[k, i]
+            fails |= !(r <= t*d) | (d == R(Inf))
         end
-        scattersubrows!(Y, t, lu.rowidx[P], backend)
     end
-    scatterrows!(R, Y, lu.perm, backend)
-    KernelAbstractions.synchronize(backend)
+    return !fails
+end
+"""
+    planeerror(c)
+
+The largest quotient of the residual's magnitude and its scale on the
+work `c` ([`checkresidual!`](@ref)): an entry whose residual is zero
+contributes zero, one whose scale is zero an infinite error, and the
+error is `NaN` where a nonzero residual or its quotient is not finite or
+its scale is not finite, so that a solution whose error cannot be judged
+is not accepted.
+"""
+function planeerror(c::NamedTuple)
+    rt, s = c.r, c.scale
+    W, n = size(s)
+    R = eltype(s)
+    worst = zero(R)
+    bad = false
+    split = size(rt, 1) != W
+    @inbounds for i in 1:n
+        @simd for k in 1:W
+            r = split ? abs(rt[k, i]) + abs(rt[k + W, i]) : abs(rt[k, i])
+            d = s[k, i]
+            q = r/d
+            nonzero = !iszero(r)
+            bad |= nonzero & (isnan(q) | !isfinite(d))
+            worst = ifelse(nonzero & (q > worst), q, worst)
+        end
+    end
+    return bad ? R(NaN) : worst
+end
+"""
+    planeresidual!(R, c)
+
+The residual of the last [`checkresidual!`](@ref) on the work `c` into
+`R`, with the right-hand sides along its second dimension.
+"""
+function planeresidual!(R::AbstractMatrix, c::NamedTuple)
+    rt = c.r
+    W, n = size(c.scale)
+    @inbounds for k0 in 1:PLANECOLUMNS:W, j in 1:n, k in k0:min(k0 + PLANECOLUMNS - 1, W)
+        R[j, k] = planevalue(rt, W, k, j)
+    end
     return R
 end
-
 """
-    refinedsolve!(X, F::SparseBlockFactorization, B; transposed = false,
-        rtol = 4*eps(real(eltype(B))), contraction = 1/2)
+    floorscale(s, w)
 
-The batched solve, refined against the residual when the factors are in
-single precision: `X += F \\ (B - A X)` for at most `refinesteps`
-steps, each system until its residual is within `rtol*norm(B)`, the
-rounding of the double residual, or until a step fails to bring its
-residual below `contraction` times the last. Exact factors solve once.
+The scale the residual of a row is compared with where its refinement
+stalled: its componentwise scale `s = |A_i| |X| + |B_i|`, and no less than
+an epsilon of the scale of the entries the row reads, `w = ‖A_i‖₁ max_{j:
+A_ij ≠ 0} |X_j| + |B_i|`. A coefficient which is zero in exact
+arithmetic, as the coupling of two modes by a harmonic the pump does not
+have, can be stored as the rounding of the sum which makes it, up to
+about an epsilon of the row's largest. Where such a coefficient is all
+that joins a row to the large entries of the solution, the row's exact
+solution is of rounding size and its componentwise scale below the
+rounding of its own coefficients. `s` is the larger on every row which reads the largest of
+its entries through a coefficient above an epsilon of `‖A_i‖₁`.
 """
-function refinedsolve!(X::AbstractArray{<:Any,3}, F::SparseBlockFactorization,
-    B::AbstractMatrix; transposed::Bool = false,
-    rtol::Real = 4*eps(real(eltype(B))), contraction::Real = 1/2)
-    blocksolve!(X, F, B; transposed)
-    F.refine || return X
-    # the fields held untyped are read behind this call
-    return refinedsolve!(X, F.lu, F.original, B, blockwork(F, size(B, 2)),
-        F.scale, F.backend, F.refinesteps, transposed, rtol, contraction)
-end
-# the refinement of a solution `X` of the batch
-function refinedsolve!(X::AbstractArray{<:Any,3}, lu::BlockLU, original,
-    B::AbstractMatrix, w::NamedTuple, scale, backend, refinesteps::Integer,
-    transposed::Bool, rtol::Real, contraction::Real)
-    R, dX, rnorm, active = w.R, w.dX, w.rnorm, w.active
-    blockresidual!(R, lu, original, X, B, w, backend, transposed)
-    # each system of the batch is judged on its own residual: one which
-    # stagnates stops its own corrections and keeps its best iterate, and
-    # the others go on, so one difficult system neither ends the refinement
-    # of the rest nor keeps converged systems iterating.
-    nb = size(X, 3)
-    floor = rtol*norm(B)
-    for k in 1:nb
-        rnorm[k] = norm(view(R, :, :, k))
-        active[k] = rnorm[k] > floor
+@inline floorscale(s::T, w::T) where {T<:AbstractFloat} = max(s, eps(T)*w)
+"""
+    floorerror(c, A::SparseMatrixCSC, B, transposed; level = ROUNDINGEPS*eps)
+
+The backward error by which the solution whose residual the work `c`
+holds ([`checkresidual!`](@ref)) is judged where the refinement left its
+componentwise error above the acceptance: the largest over the entries
+of the residual `R = B - A X` of the componentwise error
+`|R_ik|/(|A| |X| + |B|)_ik`, its scale no less than the rounding of the
+row's coefficients ([`floorscale`](@ref)), and on a row which reads only
+the rounding of zero, the error by row `|R_ik|/(‖A_i‖₁ ‖X_k‖∞ + |B_ik|)`, with
+`|z| = |re| + |im|`, `‖A_i‖₁` the sum of the magnitudes of row `i` and
+`‖X_k‖∞` the largest magnitude of right-hand side `k`'s solution, both
+of the system with its columns equilibrated: each column divided by its
+largest entry of the rows scaled to a largest entry of one, the unknowns
+an elimination rounds, so that the unknowns of every kind, fluxes and
+currents, are compared on one scale. A row reads only the rounding of
+zero where the entries of the solution it multiplies, each times
+`‖A_i‖₁`, its right-hand side and its residual are within `level` of
+its scale by row: its exact solution reads zero entries, the computed
+one entries of rounding size, and no perturbation of the row on the
+scale of those entries explains its residual, whatever the solve. The
+entries themselves are compared with the solution's largest, not their
+products with the row's coefficients, so a row which reads entries above
+the rounding through small coefficients keeps the componentwise error.
+It is `NaN` where an error cannot be judged. A device sweep judges the
+same rows by row (`rowomega`). Three passes over the stored entries of
+`A`, taken only for a solve whose refinement stalled.
+"""
+function floorerror(c::NamedTuple, A::SparseMatrixCSC, B::AbstractMatrix,
+    transposed::Bool; level::Real = ROUNDINGEPS*eps(eltype(c.scale)))
+    xt, rt, s = c.x, c.r, c.scale
+    W, n = size(s)
+    R = eltype(s)
+    rows, vals = rowvals(A), nonzeros(A)
+    # the row and the column of the solved system an entry of `A` is in
+    position(p, j) = transposed ? (j, rows[p]) : (rows[p], j)
+    rowmax = zeros(R, n)
+    @inbounds for j in axes(A, 2), p in nzrange(A, j)
+        to, _ = position(p, j)
+        rowmax[to] = max(rowmax[to], R(magnitude(vals[p])))
     end
-    for _ in 1:refinesteps
-        any(active) || break
-        blocksolve!(dX, lu, R, w, scale, backend, transposed)
-        for k in 1:nb
-            active[k] || continue
-            view(X, :, :, k) .+= view(dX, :, :, k)
-        end
-        blockresidual!(R, lu, original, X, B, w, backend, transposed)
-        for k in 1:nb
-            active[k] || continue
-            rnew = norm(view(R, :, :, k))
-            if rnew < contraction*rnorm[k]
-                rnorm[k] = rnew
-                rnew <= floor && (active[k] = false)
-            else
-                # no useful progress: keep the previous iterate when the
-                # correction made it worse, and stop correcting this one
-                rnew > rnorm[k] && (view(X, :, :, k) .-= view(dX, :, :, k))
-                active[k] = false
-            end
+    colmax = zeros(R, n)
+    @inbounds for j in axes(A, 2), p in nzrange(A, j)
+        to, from = position(p, j)
+        am = R(magnitude(vals[p]))
+        iszero(am) || (colmax[from] = max(colmax[from], am/rowmax[to]))
+    end
+    xnorm = zeros(R, W)
+    @inbounds for j in 1:n, k in 1:W
+        xnorm[k] = max(xnorm[k], colmax[j]*planemagnitude(xt, W, k, j))
+    end
+    rownorm = zeros(R, n)
+    xread = zeros(R, W, n)
+    @inbounds for j in axes(A, 2), p in nzrange(A, j)
+        to, from = position(p, j)
+        am = R(magnitude(vals[p]))
+        # an entry stored as zero reads nothing
+        iszero(am) && continue
+        rownorm[to] += am/colmax[from]
+        for k in 1:W
+            xread[k, to] = max(xread[k, to], colmax[from]*planemagnitude(xt, W, k, from))
         end
     end
-    return X
+    worst = zero(R)
+    @inbounds for i in 1:n, k in 1:W
+        r = planemagnitude(rt, W, k, i)
+        iszero(r) && continue
+        b = R(magnitude(B[i, k]))
+        v = rownorm[i]*xnorm[k] + b
+        w = rownorm[i]*xread[k, i] + b
+        if isfinite(v)
+            byrow = w <= level*v && r <= level*v
+            worst = max(worst, byrow ? r/v : r/floorscale(s[k, i], w))
+        else
+            worst = max(worst, r/s[k, i])
+        end
+    end
+    return worst
 end
 
-# the host form: one system with matrix right-hand sides, which is what
-# the linearized sweep solves; the direct Newton solvers, which solve
-# against vectors, refuse this factorization
-function myldiv!(X::AbstractMatrix, F::SparseBlockFactorization, B::AbstractMatrix)
-    refinedsolve!(reshape(X, size(X, 1), size(X, 2), 1), F, B)
-    return X
+# the products of the check over the stored entries of `A`: entry `(i, j)`
+# subtracted from row `i` of the residual times row `j` of the solution, and
+# its magnitude added to the scale times the solution's magnitudes
+function residualplanes!(rt, s, xt, A::SparseMatrixCSC, ::Nothing, ::Val{false})
+    W = size(s, 1)
+    rows, vals = rowvals(A), nonzeros(A)
+    P = promote_type(eltype(xt), eltype(vals))
+    @inbounds for j in axes(A, 2), p in nzrange(A, j)
+        a = vals[p]
+        # the magnitude in the residual's precision, as the scale holds it
+        subtractproduct!(rt, s, xt, rows[p], j, a, magnitude(convert(P, a)), W)
+    end
+    return nothing
 end
-# the transposed system against the same factors, what
-# `trysolvetranspose!` solves with
-struct TransposedSparseBlockFactorization{F}
-    parent::F
+# the transposed system's: the entries of column `j` update row `j`, two
+# at a time
+function residualplanes!(rt, s, xt, A::SparseMatrixCSC, ::Nothing, ::Val{true})
+    W = size(s, 1)
+    rows, vals = rowvals(A), nonzeros(A)
+    P = promote_type(eltype(xt), eltype(vals))
+    @inbounds for j in axes(A, 2)
+        r = nzrange(A, j)
+        p = first(r)
+        while p < last(r)
+            a1, a2 = vals[p], vals[p + 1]
+            subtractproducts!(rt, s, xt, j, rows[p], a1, magnitude(convert(P, a1)),
+                rows[p + 1], a2, magnitude(convert(P, a2)), W)
+            p += 2
+        end
+        if p == last(r)
+            a = vals[p]
+            subtractproduct!(rt, s, xt, j, rows[p], a, magnitude(convert(P, a)), W)
+        end
+    end
+    return nothing
 end
-LinearAlgebra.transpose(F::SparseBlockFactorization) =
-    TransposedSparseBlockFactorization(F)
-function myldiv!(X::AbstractMatrix, Ft::TransposedSparseBlockFactorization, B::AbstractMatrix)
-    refinedsolve!(reshape(X, size(X, 1), size(X, 2), 1), Ft.parent, B; transposed = true)
-    return X
+
+# the record of the checked and recovered solves a factorization has made:
+# none for a factorization which checks none
+refinementrecord(F) = RefinementInfo()
+
+"""
+    linearizedfactorization()
+
+The factorization of the linearized solve when none is given, on the host
+and on a device alike: [`StructuredFactorization`](@ref) in double
+precision at every tone count, node blocks which stay diagonal in the
+modes where only linear components fill them and become dense where the
+pump couples the modes. It pivots within a node block only. Every solve
+of a sweep is measured against the assembled matrix and accepted at a
+componentwise backward error of ten epsilons, refined while each step at
+least halves the error, on the host and on a device. On the host a
+singular block or a solve above the acceptance is solved by factors of
+a plan of the frequency's own values, then by KLU, which pivots across
+the whole matrix (`StructuredFactorization(check = false)` leaves the
+solves unchecked); the host's batches run as many at once as hold their
+factors within the memory budget ([`concurrentbatches`](@ref)). On a
+device the systems of a batch of frequencies are factorized together in
+the nested dissection of the node graph, with the matching made once a
+sweep, and a system whose solve misses the acceptance is factorized
+again with a matching of its own values ([`resolvematched!`](@ref)).
+[`CUDSSFactorization`](@ref), with CUDSS.jl loaded, is the device's
+alternative.
+"""
+linearizedfactorization() = StructuredFactorization()
+
+"""
+    sweepfactorbytes(factorization, plan, A, Nmodes, nrhs)
+
+The bytes one worker of a host sweep holds in `factorization` of the
+matrices of the pattern of `A`, of `Nmodes` modes a node: its factors,
+with the work of a solve of `nrhs` right-hand sides and of a check of it,
+and its copy of the matrix, from the analysis `plan` the workers share
+(`factorizationplan`), which is not counted; `nothing` for a factorization
+whose factors are not sized ahead (KLU, UMFPACK).
+"""
+sweepfactorbytes(factorization, plan, A, Nmodes, nrhs) = nothing
+
+"""
+    sweeprecoverybytes(factorization, plan, A, nrhs)
+
+The bytes the recovery of a solve `factorization` fails takes in one
+worker of a host sweep solving `nrhs` right-hand sides, which holds it to
+the end of its batch; zero for a factorization which does not recover.
+For a [`StructuredFactorization`](@ref) it is the structured factors of a
+plan of the frequency's own values, sized as those of the analysis `plan`
+with that plan beside them, and a KLU factorization of `A`
+([`kluarraybytes`](@ref)) whose factors hold as many entries as the
+blocks of `plan` store, and one more a row for the diagonal both factors
+count, without an ordering of its own. That predicts KLU's fill exactly
+when the recovery does not pivot across nodes. A recovery which does,
+the case it exists for, can exceed it: on a 20 by 20 mesh of three modes
+a node whose blocks pivot across nodes in 17 columns, its factors held 8
+per cent more entries, and 21 per cent more under the analysis's own
+order. A plan of its own which delays blocks can store more than the
+analysis's too. The margin of the memory budget ([`memorybudget`](@ref))
+covers those excesses.
+"""
+sweeprecoverybytes(factorization, plan, A, nrhs) = 0
+
+"""
+    sweepbatchbytes(factorization, plan, A, Nmodes, nrhs, Nnoise,
+        sensitivitybytes, recoverybytes)
+
+The bytes one batch of a host sweep holds: those of its factorization
+([`sweepfactorbytes`](@ref)), its solutions of the `nrhs` port sources,
+the noise arrays of `Nnoise` rows, the `sensitivitybytes` of the
+sensitivities it contracts ([`sensitivityworkerbytes`](@ref)) and the
+`recoverybytes` of one recovery of its factorization
+([`sweeprecoverybytes`](@ref)); `nothing` when the factorization's are
+not sized.
+"""
+function sweepbatchbytes(factorization, plan, A::SparseMatrixCSC, Nmodes::Integer,
+    nrhs::Integer, Nnoise::Integer, sensitivitybytes::Integer,
+    recoverybytes::Integer)
+    bytes = sweepfactorbytes(factorization, plan, A, Nmodes, nrhs)
+    isnothing(bytes) && return nothing
+    return bytes + (size(A, 1) + 2Nnoise)*nrhs*sizeof(Complex{Float64}) +
+        sensitivitybytes + recoverybytes
 end
 
 """
-    linearizedfactorization(A::SparseMatrixCSC, Nmodes::Integer,
-        ntones::Integer, backend; nbatches = 1,
-        budget = memorybudget(backend))
+    concurrentbatches(bytes, nbatches; budget = nothing, capacity = nothing)
 
-The factorization of the linearized solve when none is given. One tone
-takes the backend's sparse factorization, [`KLUfactorization`](@ref) on
-the host and [`CUDSSFactorization`](@ref) on a device. Two or more tones
-take [`BlockFactorization`](@ref) in double when the factors of one
-system ([`blocksystembytes`](@ref)), times the `nbatches` host batches,
-which hold one each, fit in `budget`, and the sparse factorization
-otherwise. Several tones make the node blocks large and dense, which the
-block factorization eliminates with dense LAPACK and BLAS-3 kernels where
-a scalar factorization works one entry at a time. It pivots within a
-node block only and stops at a singular one with a `SingularException`,
-where [`hblinsolve`](@ref) solves its sweep again with the sparse
-factorization, which pivots across the whole matrix; KLU also keeps the
-sparsity within the node blocks, which the resonators of a line have,
-and takes less memory.
+The number of batches of a host sweep which run at once, each holding
+`bytes` of its own ([`sweepbatchbytes`](@ref)): `nbatches`, or as many as
+fit in `budget`, by default the free memory less a margin
+([`memorybudget`](@ref)), when fewer do, each then taking more of the
+frequencies, and never fewer than one; `nbatches` when `bytes` is
+`nothing`. A batch larger than `capacity`, by default the host's memory
+([`memorycapacity`](@ref)), is refused with an `ArgumentError` which
+names its bytes, rather than run at the risk of exhausting the memory.
+The budget is read only where it can change the count, when more than one
+batch is asked for, and the capacity only where one batch exceeds the
+budget.
 """
-function linearizedfactorization(A::SparseMatrixCSC, Nmodes::Integer,
-    ntones::Integer, backend; nbatches::Integer = 1,
-    budget::Integer = memorybudget(backend))
-    sparsefactorization = defaultfactorization(backend)
-    ntones < 2 && return sparsefactorization
-    bytes = blocksystembytes(Complex{Float64}, blocksymbolic(A, Nmodes))
-    systems = backend isa CPU ? max(nbatches, 1) : 1
-    return bytes*systems <= budget ? BlockFactorization() : sparsefactorization
+function concurrentbatches(bytes::Union{Nothing,Integer}, nbatches::Integer;
+    budget::Union{Nothing,Integer} = nothing,
+    capacity::Union{Nothing,Integer} = nothing)
+    isnothing(bytes) && return Int(nbatches)
+    fits = nbatches > 1 ?
+        something(budget, memorybudget(CPU())) ÷ max(bytes, 1) : 0
+    if fits < 1
+        capacity = something(capacity, memorycapacity(CPU()))
+        bytes <= capacity || throw(ArgumentError(lazy"one batch of the sweep holds $(bytes) bytes of factors, solutions and workspace, above the $(capacity) bytes of the host's memory; use `factorization = JosephsonCircuits.KLUFactorization()`, whose factors are not sized ahead, or fewer signal modes (`Nmodulationharmonics`). A batch holds one set of factors whatever its frequencies, so `nbatches` does not shrink it: the sweep already runs one batch at a time."))
+    end
+    return Int(min(nbatches, max(fits, 1)))
 end

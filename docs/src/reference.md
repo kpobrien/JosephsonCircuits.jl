@@ -19,4 +19,6 @@ functions.
 - [Network connections](api/connections.md)
 
 The [developer appendix](api/internals.md) contains the remaining internal
-and lower-level interfaces, separate from the public reference.
+and lower-level interfaces, separate from the public reference. It also
+documents the quantum-optics functions and the SPICE helpers the WRspice
+examples call, which are not public.

@@ -468,23 +468,37 @@ ScatteringWorkspace() = ScatteringWorkspace(HybridWorkspace(),
 function preparecoefficients!(work::ScatteringWorkspace,
     ssys::ScatteringStampSystem, nw::Integer)
     nb = length(ssys.blocks)
-    if length(work.Bs) != nb || (nb > 0 && size(work.Bs[1], 3) != nw)
+    if length(work.Bs) != nb
         resize!(work.Bs, nb)
         resize!(work.Cs, nb)
         for bi in 1:nb
-            block = ssys.blocks[bi].block
-            n = (ssys.firstof[bi] == bi && !(block isa LinearizedScattering)) ?
-                block.nports : 0
+            work.Bs[bi] = Array{Complex{Float64},3}(undef, 0, 0, 0)
+            work.Cs[bi] = Array{Complex{Float64},3}(undef, 0, 0, 0)
+        end
+    end
+    # every block's shape, since one workspace serves stamp systems whose
+    # blocks differ in their port counts
+    for bi in 1:nb
+        block = ssys.blocks[bi].block
+        n = (ssys.firstof[bi] == bi && !(block isa LinearizedScattering)) ?
+            block.nports : 0
+        if size(work.Bs[bi]) != (n, n, nw)
             work.Bs[bi] = Array{Complex{Float64},3}(undef, n, n, nw)
             work.Cs[bi] = Array{Complex{Float64},3}(undef, n, n, nw)
         end
     end
     np = length(ssys.pumped)
-    if length(work.Bp) != np || (np > 0 && size(work.Bp[1], 3) != nw)
+    if length(work.Bp) != np
         resize!(work.Bp, np)
         resize!(work.Cp, np)
         for j in 1:np
-            n = ssys.blocks[ssys.pumped[j]].block.nports
+            work.Bp[j] = Array{Complex{Float64},4}(undef, 0, 0, 0, 0)
+            work.Cp[j] = Array{Complex{Float64},4}(undef, 0, 0, 0, 0)
+        end
+    end
+    for j in 1:np
+        n = ssys.blocks[ssys.pumped[j]].block.nports
+        if size(work.Bp[j]) != (n, n, nw, nw)
             work.Bp[j] = Array{Complex{Float64},4}(undef, n, n, nw, nw)
             work.Cp[j] = Array{Complex{Float64},4}(undef, n, n, nw, nw)
         end
@@ -934,58 +948,6 @@ Only the lower triangle is written, which is all
 end
 
 """
-    psdcholesky!(L, off, n)
-
-Overwrite the length `n*n` column major block of `L` at `off`, whose lower
-triangle holds a Hermitian positive semidefinite matrix `V`, with a lower
-triangular factor satisfying `L L' = V`.
-
-The noise covariance of a block which is transparent in some direction, such
-as a series element, is singular, and rounding can make that of a lossless
-block slightly indefinite, so this is not a plain Cholesky factorization: a
-pivot which is not positive is taken as zero, which for a positive
-semidefinite matrix means its whole column is zero and there is nothing to
-divide by. The strict upper triangle held the covariance and is zeroed, so
-the result is the factor and nothing else.
-
-Any factor of the covariance describes the same noise: the channels are
-defined only up to a unitary mixing among them, and the quantum efficiency
-and the commutation relations read only sums over them. A triangular factor
-is chosen over an eigendecomposition because it is a few lines of arithmetic
-with no iteration, so the host and a kernel can share it and agree to the
-last bit.
-"""
-@inline function psdcholesky!(L, off::Integer, n::Integer)
-    @inbounds for c in 1:n
-        d = real(L[off + (c-1)*n + c])
-        for l in 1:c-1
-            d -= abs2(L[off + (l-1)*n + c])
-        end
-        if d > 0
-            r = sqrt(d)
-            L[off + (c-1)*n + c] = r
-            for p in c+1:n
-                acc = L[off + (c-1)*n + p]
-                for l in 1:c-1
-                    acc -= L[off + (l-1)*n + p]*conj(L[off + (l-1)*n + c])
-                end
-                L[off + (c-1)*n + p] = acc/r
-            end
-        else
-            for p in c:n
-                L[off + (c-1)*n + p] = 0
-            end
-        end
-    end
-    @inbounds for c in 2:n
-        for p in 1:c-1
-            L[off + (c-1)*n + p] = 0
-        end
-    end
-    return nothing
-end
-
-"""
     ScatteringNoiseWorkspace()
 
 The scratch of [`scatteringnoisewaves!`](@ref): the scattering parameters
@@ -1307,12 +1269,13 @@ block is completed over a padded ladder (see
 completecovariance(V::AbstractMatrix, K::AbstractMatrix) = V + negativepart(V - K/2) + negativepart(V + K/2)
 
 # a factor `F F' = A` of a Hermitian positive semidefinite matrix by its
-# eigendecomposition: every positive eigenvalue is kept, however small,
+# eigendecomposition, of its Hermitian part, which the contract judged
+# (see commutationmet!): every positive eigenvalue is kept, however small,
 # since a block with little loss emits little noise and not none, and a
 # negative one is roundoff or a violation the check before the solve
 # admitted, and is taken as zero
 function psdfactor(A::AbstractMatrix)
-    e = eigen(Hermitian(Matrix{Complex{Float64}}(A)))
+    e = eigen(Hermitian((A + A')/2))
     return e.vectors*Diagonal([l > 0 ? sqrt(l) : 0.0 for l in e.values])
 end
 
@@ -1324,12 +1287,16 @@ Check the noise model of a pumped block over the signed mode frequencies
 `wmodes` coupled by the harmonics `K`, or over the output modes `rows`
 fed by the input modes `cols` (see [`pumpednoisematrices`](@ref)):
 a declared [`Lossless`](@ref) requires `J - S J S'` to vanish there, to
-the block's `atol`, and a stated [`NoiseCovariance`](@ref) requires
-`V - K/2` and `V + K/2` to be positive semidefinite, to the block's `atol`
-or the covariance's, whichever is larger, relative to the square of the
-largest entry of `S`, and a covariance must have finite, Hermitian
-entries, to the same tolerance of its own largest entry. Throws
-otherwise, naming the block `name` and the frequency `at`.
+the block's `atol` of the scale of the entry's row and column, and a
+stated [`NoiseCovariance`](@ref) requires `V - K/2` and `V + K/2` to be
+positive semidefinite (see [`commutationmet!`](@ref)), and a covariance
+to have finite entries, Hermitian to the same tolerance (see
+[`hermitianskew`](@ref)), the block's `atol` or the covariance's,
+whichever is larger. Each row, a port at a mode, is held at its own
+scale, the terms its diagonal entry is formed from (see
+[`commutationscale`](@ref)), as an ordinary block's port is: a high gain
+path loosens no other row's verdict. Throws otherwise, naming the block
+`name` and the frequency `at`.
 
 The covariance a completed noise model states is held to its entries
 like any other, since the completion repairs a covariance and does not
@@ -1356,28 +1323,28 @@ function checkpumpedblock(block::LinearizedScattering, rows::AbstractVector, col
         return nothing
     end
     S, Kc, V = pumpednoisematrices(block, rows, cols, K)
-    scale = max(1.0, maximum(abs, S))^2
+    r = commutationscales!(Vector{Float64}(undef, size(S, 1)), V, S)
     if isnothing(V)
-        worst = maximum(abs, Kc)
-        tol = block.atol*scale
-        worst <= tol || throw(ArgumentError(lazy"the pumped block at $(name) declares noise = Lossless(), but at $(at) the largest entry of J - S J S' over the modes of the solve, with J the signs of the mode frequencies, is $(worst) against a tolerance of $(tol): a device with loss or gain states its noise with NoiseCovariance, and a fit states the noise its commutator requires."))
+        worst = hermitianskew(Kc, r, false)
+        worst <= block.atol || throw(ArgumentError(lazy"the pumped block at $(name) declares noise = Lossless(), but at $(at) the largest entry of J - S J S' over the modes of the solve, with J the signs of the mode frequencies, is $(worst) of the scale of its row and column, against the block's atol of $(block.atol): a device with loss or gain states its noise with NoiseCovariance, and a fit states the noise its commutator requires."))
         return nothing
     end
-    checkcovarianceentries(block, V, name, at)
-    margin = commutationmargin(V, Kc)
-    tol = max(block.atol, block.noise.atol)*scale
-    margin < -tol && throw(ArgumentError(lazy"the stated covariance of the pumped block at $(name) is less than the commutation relations require at $(at): the smallest eigenvalue of V - K/2 or V + K/2, with K = J - S J S' and J the signs of the mode frequencies, is $(margin) against a tolerance of $(tol); see NoiseCovariance."))
-    return nothing
+    checkcovarianceentries(block, V, name, at, r)
+    tol = declaredtolerance(block)
+    commutationmet!(Vector{Complex{Float64}}(undef, length(r)^2), V, Kc, r, tol) && return nothing
+    throw(ArgumentError(lazy"the stated covariance of the pumped block at $(name) is less than the commutation relations require at $(at): the smallest eigenvalue of V - K/2 or V + K/2, with K = J - S J S', J the signs of the mode frequencies and each row in units of its own scale, is $(commutationmargin(V, Kc, r)) against a tolerance of $(tol); see NoiseCovariance."))
 end
 
 # the entries a covariance must have wherever it is stated, finite and
 # Hermitian, to the block's tolerance or the covariance's, whichever is
-# larger, of its largest entry: what the completion of a covariance
-# assumes of it, and what the channels formed from one assume
-function checkcovarianceentries(block::LinearizedScattering, V::AbstractMatrix, name, at)
+# larger, of the scale of each pair of rows (see hermitianskew): what the
+# completion of a covariance assumes of it, and what the channels formed
+# from one assume
+function checkcovarianceentries(block::LinearizedScattering, V::AbstractMatrix, name, at,
+        r = commutationscales!(Vector{Float64}(undef, size(V, 1)), V, nothing))
     all(isfinite, V) || throw(ArgumentError(lazy"the stated covariance of the pumped block at $(name) is not finite at $(at)."))
-    skew = maximum(abs, V .- V')
-    skew <= max(block.atol, block.noise.atol)*max(1.0, maximum(abs, V)) || throw(ArgumentError(lazy"the stated covariance of the pumped block at $(name) is not Hermitian at $(at): the largest entry of V - V' over those modes is $(skew); a covariance is Hermitian, V_{-k}(nu) = V_k(nu - k wp)'."))
+    skew = hermitianskew(V, r)
+    skew <= declaredtolerance(block) || throw(ArgumentError(lazy"the stated covariance of the pumped block at $(name) is not Hermitian at $(at): the largest entry of V - V' over those modes, relative to the scale of its two rows, is $(skew); a covariance is Hermitian, V_{-k}(nu) = V_k(nu - k wp)'."))
     return nothing
 end
 
@@ -1595,23 +1562,29 @@ function pumpedfamily(block::LinearizedScattering, nus; reach::Bool = true, keep
     return rows, cols, K
 end
 
-# the violation of a pumped block's declaration over the signed output
-# modes `rows` fed by the input modes `cols` through `K` (see
-# pumpedfamily), or over one set of modes coupled by `K`, relative to
-# the square of the largest entry of its multi-mode scattering matrix:
-# the largest entry of `J - S J S'` for a declared lossless block, and
-# how far below zero the smallest eigenvalue of `V - K/2` or `V + K/2`
-# falls for one which states its noise; what checkpumpedblock holds to
-# the tolerance
-pumpedviolation(block::LinearizedScattering, wmodes::AbstractVector, K::AbstractMatrix{Int}) =
-    pumpedviolation(block, wmodes, wmodes, K)
-function pumpedviolation(block::LinearizedScattering, rows::AbstractVector, cols::AbstractVector, K::AbstractMatrix{Int})
-    isempty(rows) && return 0.0
+# whether a pumped block meets its declaration to `atol` over the signed
+# output modes `rows` fed by the input modes `cols` through `K` (see
+# pumpedfamily), or over one set of modes coupled by `K`, as
+# checkpumpedblock holds it: `nothing` where it does, and otherwise the
+# violation in units of the scale of each row, the largest entry of
+# `J - S J S'` for a declared lossless block, and the larger of the
+# Hermitian skew of a stated covariance and how far below zero the
+# smallest eigenvalue of `V - K/2` or `V + K/2` falls
+pumpedviolation(block::LinearizedScattering, wmodes::AbstractVector, K::AbstractMatrix{Int}, atol::Real) =
+    pumpedviolation(block, wmodes, wmodes, K, atol)
+function pumpedviolation(block::LinearizedScattering, rows::AbstractVector, cols::AbstractVector,
+        K::AbstractMatrix{Int}, atol::Real)
+    isempty(rows) && return nothing
     S, Kc, V = pumpednoisematrices(block, rows, cols, K)
-    scale = max(1.0, maximum(abs, S))^2
-    isnothing(V) && return maximum(abs, Kc)/scale
-    margin = commutationmargin(V, Kc)
-    return max(0.0, -margin, maximum(abs, V .- V'))/scale
+    r = commutationscales!(Vector{Float64}(undef, size(S, 1)), V, S)
+    if isnothing(V)
+        worst = hermitianskew(Kc, r, false)
+        return worst <= atol ? nothing : worst
+    end
+    skew = hermitianskew(V, r)
+    skew <= atol && commutationmet!(Vector{Complex{Float64}}(undef, length(r)^2), V, Kc, r, atol) &&
+        return nothing
+    return max(skew, -commutationmargin(V, Kc, r))
 end
 
 """
@@ -1704,29 +1677,39 @@ function blocknoisewaves!(noiseoutputwave::AbstractMatrix,
         evaluatecovariance!(work.V, block, wmodes, work.absws)
         block.noise.completed && completestated!(work.V, work.S)
     end
-    return blockdatanoisewaves!(noiseoutputwave, n, stated, sb, wmodes, phiadj, rowoffset, Nmodes, work)
+    return blockdatanoisewaves!(noiseoutputwave, n, stated, sb, wmodes, phiadj, rowoffset, Nmodes, work, noiseatol(block))
 end
+
+"""
+    noiseatol(block)
+
+The tolerance the noise of `block` was admitted to, which its factors are
+formed at where its data lies below zero within it: the covariance's
+`atol` for a block which states its noise, and the block's own otherwise
+(see [`checkblockcontract`](@ref)).
+"""
+noiseatol(block::ScatteringParameters) = statednoise(block) ? block.noise.atol : block.atol
+noiseatol(block::LinearizedScattering) = declaredtolerance(block)
 
 # the noise output waves of a block of `n` ports from its scattering
 # parameters at the modes, and its stated covariance there where it
 # states one, which `work` holds (see blocknoisewaves!)
 function blockdatanoisewaves!(noiseoutputwave::AbstractMatrix, n::Int, stated::Bool,
     sb::StampedScatteringBlock, wmodes::AbstractVector, phiadj::AbstractMatrix, rowoffset::Integer,
-    Nmodes::Integer, work::ScatteringNoiseWorkspace)
+    Nmodes::Integer, work::ScatteringNoiseWorkspace, atol::Float64)
 
     nrhs = size(phiadj, 2)
     S = work.S
     L = work.L
     M = work.M
     for m in 1:Nmodes
-        # the commutator of the added noise wave and its factor,
-        # `L L' = I - S S'`, in the flat layout the kernel of the device
-        # path uses so that the two compute the same channels
-        noisecovariance!(L, 0, n, S, (m-1)*n*n)
+        # the factors of the channels, in the flat layout the kernel of
+        # the device path uses so that the two compute the same channels
+        soff = (m-1)*n*n
         if stated
-            statednoisefactors!(L, M, work.V, m, n)
+            statednoisefactors!(L, 0, M, 0, n, S, soff, work.V, soff, atol)
         else
-            psdcholesky!(L, 0, n)
+            passivenoisefactor!(L, 0, n, S, soff, atol)
         end
         # the noise wave enters the constitutive equation as the source
         # `2n` of the auxiliary port current rows, in the sqrt(power)
@@ -1770,32 +1753,73 @@ function completestated!(V::AbstractArray{<:Complex,3}, S::AbstractArray{<:Compl
 end
 
 """
-    statednoisefactors!(L, M, V, m, n)
+    passivenoisefactor!(L, off, n, S, soff, atol)
 
-The factors of the channels of a block which states its noise: on entry
-the lower triangle of `L` holds `K = I - S S'` at mode `m` and `V[:,:,m]`
-the stated covariance there; on exit `L` holds the triangular factor of
-`V + K/2` and `M` that of `V - K/2`, both by [`psdcholesky!`](@ref),
-which are positive semidefinite for a covariance
-[`checkblockdeclarations`](@ref) has admitted or which is completed.
+The factor of the commutator `I - S S'` of the noise wave of a block which
+does not state its noise, by [`psdcholesky!`](@ref), into the length
+`n*n` block of `L` at `off`, from the scattering matrix in the same
+layout at `soff` in `S`. A commutator the block's `atol` admitted below
+zero (see [`passivitymet!`](@ref)) is factored as the matrix it was
+admitted on, `atol` added to each row's scale on the diagonal, so that
+the noise of a row errs by at most that and the factor does not divide
+by a raised pivot. Returns whether the commutator was semidefinite to
+rounding.
 """
-function statednoisefactors!(L, M, V, m::Integer, n::Integer)
-    @inbounds for c in 1:n
-        for p in c:n
-            k = L[(c-1)*n + p]
-            v = V[p, c, m]
-            L[(c-1)*n + p] = v + k/2
-            M[(c-1)*n + p] = v - k/2
+@inline function passivenoisefactor!(L, off::Integer, n::Integer, S, soff::Integer, atol)
+    noisecovariance!(L, off, n, S, soff)
+    psdcholesky!(L, off, n) && return true
+    noisecovariance!(L, off, n, S, soff)
+    psdcholesky!(L, off, n, atol)
+    return false
+end
+
+"""
+    statednoisefactors!(L, lo, M, mo, n, S, soff, V, voff, atol)
+
+The factors of the channels of an `n` port block which states its noise,
+from its scattering matrix at `soff` in `S` and its stated covariance at
+`voff` in `V`, each a length `n*n` column major block: the triangular
+factor of `V + K/2` into the block of `L` at `lo` and that of `V - K/2`
+into the block of `M` at `mo`, with `K = I - S S'` and `V` read as its
+Hermitian part, the matrices [`commutationmet!`](@ref) judges, by
+[`psdcholesky!`](@ref) at the scale of each port's terms,
+`|V[c,c]| + (1 + sum_l |S[c,l]|^2)/2` and at least one. `L` and `M` may
+be one array. A covariance the contract admitted below zero is factored
+as the matrices it was admitted on, `atol` of each row's scale added to
+the diagonal, so that what a port emits errs by at most that. Returns
+whether both were semidefinite to rounding.
+"""
+@inline function statednoisefactors!(L, lo::Integer, M, mo::Integer, n::Integer, S, soff::Integer,
+        V, voff::Integer, atol)
+    T = real(eltype(L))
+    # the type is read from the captured array, not captured itself, so
+    # that the closure infers on every Julia the device kernels compile on
+    scale = c -> begin
+        g = one(real(eltype(L)))
+        @inbounds for l in 1:n
+            g += abs2(S[soff + (l-1)*n + c])
         end
+        max(one(g), abs(real(@inbounds V[voff + (c-1)*n + c])) + g/2)
     end
-    psdcholesky!(L, 0, n)
-    psdcholesky!(M, 0, n)
-    return nothing
+    ok = true
+    for pass in 1:2
+        noisecovariance!(L, lo, n, S, soff)
+        @inbounds for c in 1:n, p in c:n
+            k = L[lo + (c-1)*n + p]
+            v = (V[voff + (c-1)*n + p] + conj(V[voff + (p-1)*n + c]))/2
+            L[lo + (c-1)*n + p] = v + k/2
+            M[mo + (c-1)*n + p] = v - k/2
+        end
+        shift = pass == 1 ? zero(T) : T(atol)
+        ok = psdcholesky!(L, lo, n, scale, shift) & psdcholesky!(M, mo, n, scale, shift)
+        ok && break
+    end
+    return ok
 end
 
 """
     checkblockdeclarations(ssys::Union{Nothing,ScatteringStampSystem}, w,
-        wpumpmodes)
+        wpumpmodes; covariances = true)
 
 Hold every block of `ssys` which does not convert to what it declares
 (see [`checkblockcontract`](@ref)), to its own `atol`, at the frequencies
@@ -1812,19 +1836,22 @@ relations require.
 Each definition is checked once, whatever its instances. Runs at every
 solve, whether or not a noise output is asked for: a block is accepted
 or refused on its declaration and not on the outputs. A pumped block is
-checked by [`checkpumpedblockmodels`](@ref).
+checked by [`checkpumpedblockmodels`](@ref). With `covariances = false`, for
+the pump solve, which reads no covariance, a block which states its noise
+is left to the sweep.
 """
 function checkblockdeclarations(ssys::Union{Nothing,ScatteringStampSystem},
-    w, wpumpmodes)
+    w, wpumpmodes; covariances::Bool = true)
 
     isnothing(ssys) && return nothing
     ws = Float64[w[i] + m for i in eachindex(w) for m in wpumpmodes]
-    # the zero frequency rows are i = 0, and the zero frequency model was
-    # checked when the block was built
+    # the zero frequency rows are i = 0 or the direct current relation of
+    # the block, which is checked where it is read (`dcblockdescriptor`)
     filter!(!iszero, ws)
     absws = Float64[]
     for (bi, sb) in enumerate(ssys.blocks)
         (sb.block isa LinearizedScattering || ssys.firstof[bi] != bi) && continue
+        (covariances || !statednoise(sb.block)) || continue
         checkdeclaration(sb.block, sb.name, ws, absws)
     end
     return nothing
@@ -1846,7 +1873,7 @@ Base.@nospecializeinfer function checkdeclaration(@nospecialize(block::Scatterin
     chunk = 64
     S = Array{Complex{Float64},3}(undef, n, n, min(chunk, length(unchecked)))
     V = stated ? similar(S) : nothing
-    M = Matrix{Complex{Float64}}(undef, n, n)
+    W = Vector{Complex{Float64}}(undef, n*n)
     for lo in 1:chunk:length(unchecked)
         wc = view(unchecked, lo:min(lo + chunk - 1, length(unchecked)))
         Sc = view(S, :, :, 1:length(wc))
@@ -1854,33 +1881,13 @@ Base.@nospecializeinfer function checkdeclaration(@nospecialize(block::Scatterin
         stated && evaluatecovariance!(view(V, :, :, 1:length(wc)), block, wc, absws)
         for k in eachindex(wc)
             Sk = view(Sc, :, :, k)
-            (!stated && plainlymet!(M, lossless, atol, Sk)) && continue
+            (!stated && (lossless ? unitaritydeviation(Sk) <= atol :
+                passivitymet!(W, Sk, atol))) && continue
             checkblockcontract(block, Sk, stated ? view(V, :, :, k) : nothing,
-                wc[k]; name = name)
+                wc[k]; name = name, remedy = interpolationremedy(block))
         end
     end
     return nothing
-end
-
-# Whether the scattering matrix `S` of a block which does not state its
-# noise plainly meets what the block declares, by tests which take no
-# eigenvalues: finite, and within the block's `atol` of unitary where it
-# is declared lossless, or with `I - S S' + atol I` positive definite,
-# which its Cholesky factorization into the scratch `M` shows, where it
-# is passive. Where this is not plain, `checkblockcontract` decides, and
-# says why it refuses.
-function plainlymet!(M::Matrix{Complex{Float64}}, lossless::Bool, atol::Float64, S)
-    all(isfinite, S) || return false
-    lossless && return unitaritydeviation(S) <= atol
-    n = size(S, 1)
-    @inbounds for q in 1:n, p in 1:n
-        acc = p == q ? Complex{Float64}(1 + atol) : zero(Complex{Float64})
-        for l in 1:n
-            acc -= S[p, l]*conj(S[q, l])
-        end
-        M[p, q] = acc
-    end
-    return issuccess(cholesky!(Hermitian(M); check = false))
 end
 
 # The signed frequencies of `ws` at which the construction of `block` did
@@ -1888,17 +1895,30 @@ end
 # `checkbeyondsamples`): none for a realization and a line, whose
 # passivity or unitarity holds over the whole axis, and for a stored table
 # declared lossless, which is bounded between and beyond its knots; those
-# beyond the knots of any other stored data, whose samples were checked
-# and whose interpolant is what the data states; and every one for a
-# callable, or for a block which states its noise.
+# beyond the knots of a constant or of a table interpolated linearly,
+# whose samples were checked and whose chords between them are passive,
+# the passive matrices being a convex set; and every one for any other
+# interpolant, which no form keeps passive between passive samples, for a
+# callable, and for a block which states its noise.
 Base.@nospecializeinfer function uncheckedfrequencies(@nospecialize(block::ScatteringParameters), ws)
     statednoise(block) && return collect(Float64, ws)
     p = unrotated(block.provider)
     (p isa RationalScatteringProvider || p isa TransmissionLineProvider) && return Float64[]
     isstored(p) || return collect(Float64, ws)
     block.noise isa Lossless && return Float64[]
+    chordal(p) || return collect(Float64, ws)
     return unheldfrequencies(p, block.negative_frequency isa Native, ws)
 end
+# whether a stored provider takes its values between samples on the chords
+# between them
+chordal(p::ConstantMatrixProvider) = true
+chordal(p::TabulatedMatrixProvider) = p.interpolation == :linear
+chordal(p::PiecewiseTabulatedProvider) = all(chordal, p.tables)
+# what a refusal of the data `block` holds between its samples adds: the
+# forms which keep a table passive there
+interpolationremedy(block::ScatteringParameters) =
+    isstored(block.provider) && !statednoise(block) && !chordal(unrotated(block.provider)) ?
+    " The table is held wherever its interpolant is read, which between passive samples is passive by its form only for interpolation = :linear; give that, or declare noise = Lossless() for a lossless table, whose interpolant is bounded where it is built." : ""
 # the frequencies of `ws` at which the stored provider `p` holds no data,
 # read at the signed frequency for a natively signed block and at its
 # magnitude otherwise
@@ -1989,7 +2009,9 @@ kind, the second half of the channels of a block which states its noise
 sign, since what it emits is the conjugate of a mode; and `2` and `-2`
 for the channels of a pumped block which states its noise, which span
 all its modes at once, so that every row of one counts with the fixed
-sign of its kind (see [`pumpedblocknoisewaves!`](@ref)).
+sign of its kind (see [`pumpedblocknoisewaves!`](@ref)). A lumped channel
+is given the first kind here; its kind at each mode, the conjugate kind
+where it is active there, is decided by [`noiserowkinds!`](@ref).
 """
 function noisechannelsigns(noiseportimpedanceindices, noiseplan, ssys)
     isnothing(noiseplan) && return nothing

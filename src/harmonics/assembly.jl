@@ -67,9 +67,11 @@ are fixed by the topology and the mode grid.
 - `pairptr`, `pairrow`, `pairjunc`, `paircoef`: the incidence triple product
     per ordered node pair, from [`junctionpairtable`](@ref), on the backend;
     `hostpairptr`, `hostpairrow`: the pointer and row of the table on the
-    host, for the node graph of a block factorization.
+    host, for the node graph of a structured factorization.
 - `lmolj`: `Lscale/Lj` per junction, on the backend.
-- `ami`, `amc`: the mode coupling index matrices, on the backend.
+- `ami`, `amc`: the mode coupling index matrices, on the backend, in the
+    storage of the coupling set ([`backendindices`](@ref)) and read with
+    [`pairindex`](@ref).
 - `nodesandsigns`: the (node, sign) pairs of each branch, on the host.
 - `nmodes`, `nfreq`: the mode count and the frequency grid stride into
     `phimatrix`.
@@ -90,8 +92,45 @@ struct JunctionStructure{T<:Real,VI,VT,MI}
 end
 
 """
-    junctionstructure(::Type{T}, Amatrixindices::Matrix,
-        Amatrixconjindices::Matrix, Ljb::SparseVector, Lscale,
+    backendindices(backend, a::AbstractMatrix)
+
+The mode coupling index matrix `a` on `backend`, indexed in `Int32`, in the
+storage of its coupling set: a matrix, and for the mode diagonal held by
+column in a sparse matrix the named tuple `(ptr, row, val)` of its
+columns, which a kernel takes on any backend.
+"""
+backendindices(backend, a::AbstractMatrix) = tobackend(backend, Matrix{Int32}(a))
+backendindices(backend, a::SparseMatrixCSC) = (
+    ptr = tobackend(backend, Int32.(SparseArrays.getcolptr(a))),
+    row = tobackend(backend, Int32.(rowvals(a))),
+    val = tobackend(backend, Int32.(nonzeros(a))))
+
+"""
+    pairindex(a, i, j)
+
+The entry `(i, j)` of the mode coupling index matrix `a` in the storage of
+[`backendindices`](@ref): zero for a pair its coupling set does not hold,
+found in the sorted rows of column `j` by bisection.
+"""
+@inline function pairindex(a::NamedTuple, i, j)
+    @inbounds begin
+        lo = Int(a.ptr[j]); stop = Int(a.ptr[j + 1]); hi = stop
+        while lo < hi
+            mid = lo + ((hi - lo) >>> 1)
+            if a.row[mid] < i
+                lo = mid + 1
+            else
+                hi = mid
+            end
+        end
+        return lo < stop && a.row[lo] == i ? a.val[lo] : Int32(0)
+    end
+end
+Base.@propagate_inbounds pairindex(a::AbstractMatrix, i, j) = a[i, j]
+
+"""
+    junctionstructure(::Type{T}, Amatrixindices::AbstractMatrix,
+        Amatrixconjindices::AbstractMatrix, Ljb::SparseVector, Lscale,
         Rbnm::SparseMatrixCSC, Nmodes::Integer, Nbranches::Integer,
         Nfreq::Integer, backend)
 
@@ -100,8 +139,8 @@ Build the [`JunctionStructure`](@ref) of a system in precision `T` on
 counts never exceed; a plan's own structure keeps whatever index type its
 size needs.
 """
-function junctionstructure(::Type{T}, Amatrixindices::Matrix,
-    Amatrixconjindices::Matrix, Ljb::SparseVector, Lscale,
+function junctionstructure(::Type{T}, Amatrixindices::AbstractMatrix,
+    Amatrixconjindices::AbstractMatrix, Ljb::SparseVector, Lscale,
     Rbnm::SparseMatrixCSC, Nmodes::Integer, Nbranches::Integer,
     Nfreq::Integer, backend) where {T<:Real}
     size(Amatrixindices) == (Nmodes, Nmodes) || throw(DimensionMismatch(
@@ -115,8 +154,8 @@ function junctionstructure(::Type{T}, Amatrixindices::Matrix,
     lmolj = junctioncoefficients(T, Ljb, Lscale)
     d = x -> tobackend(backend, Vector{Int32}(x))
     dt = x -> tobackend(backend, Vector{T}(x))
-    ami = tobackend(backend, Matrix{Int32}(Amatrixindices))
-    amc = tobackend(backend, Matrix{Int32}(Amatrixconjindices))
+    ami = backendindices(backend, Amatrixindices)
+    amc = backendindices(backend, Amatrixconjindices)
     ns = [Tuple{Int,Float64}[(Int(n), Float64(s)) for (n, s) in b] for b in nodesandsigns]
     # each array is moved to the backend once, and the structure's type read
     # from the moved arrays
@@ -178,8 +217,10 @@ per contribution.
     which the assembly of a stored column reads the rows of its entries;
     `nothing` on a device and for a transposed structure, whose kernel
     decodes both sides of each entry.
-- `assemble!`, `backend`: the compiled kernel, sized at plan time, and the
-    KernelAbstractions backend it runs on.
+- `assemble!`, `backend`: the per entry kernel, built with its work group
+    size and given its range at each launch, `nothing` where `slots` is
+    held (the host assembles those columns in a loop), and the
+    KernelAbstractions backend.
 - `n`: the number of stored entries, checked by
     [`assemblerealjacobian!`](@ref).
 """
@@ -204,10 +245,10 @@ end
 
 The Josephson contribution to the stored entry of the real Jacobian at row
 `rri` and column `rci`, both decoded here ([`realslot`](@ref)): what the
-per entry kernel and the block preconditioner's `blockassemblykernel!`
-compute for each entry. The per column assembly of a host decodes its stored
-column once instead, and both sum the contribution with
-[`realjosephsonentry`](@ref).
+per entry kernel and the device structured factors' assembly
+(`blockentry`) compute for each entry. The per column assembly
+of a host decodes its stored column once instead, and both sum the
+contribution with [`realjosephsonentry`](@ref).
 """
 @inline function realstructureentry(::Type{T}, rri, rci, Nmodes, Nfreq, ami,
         amc, pairptr, pairrow, pairjunc, paircoef, lmolj, linv, lptr,
@@ -246,7 +287,8 @@ realslottable(layout::ModeLayout, Nmodes::Integer) =
 The Josephson contribution to the stored entry of the real Jacobian whose row
 and column decode to `rowslot` and `colslot` ([`realslot`](@ref)), which is
 what every real assembly computes: the two kernels and the host loop here and
-the block preconditioner's `blockassemblykernel!`.
+the device structured factors' assembly (`blockentry`); the host's structured
+assembly applies the same rule to a node piece at a time (`josephsontemplate`).
 
 The junctions incident on the node pair of the entry are looked up, and
 their contributions summed. `(r0, c0)` and `(r0+1, c0+1)` are the real part
@@ -259,9 +301,24 @@ contribution can reach it.
     @inbounds begin
         dr, wr, n1, m1 = map(Int, rowslot)
         dc, wc, n2, m2 = map(Int, colslot)
+        return josephsonsum(T, Int(pairindex(ami, m1, m2)),
+            Int(pairindex(amc, m1, m2)), dr, dc, wc, n1, n2, Nfreq, pairptr,
+            pairrow, pairjunc, paircoef, lmolj, phimatrix)
+    end
+end
 
-        acc = zero(T)
-        ind = Int(ami[m1, m2]); indconj = Int(amc[m1, m2])
+# The sum of `realjosephsonentry` over the junctions of the node pair
+# `(n1, n2)`, from the entry's mode pair indices `ind` and `indconj` and its
+# offsets `dr`, `dc` in the real blocks of its modes, of width `wc` for the
+# column's: what a kernel which has these at hand, the device structured
+# factors' assembly from the tables of a node block, computes.
+@inline function josephsonsum(::Type{T}, ind, indconj, dr, dc, wc, n1, n2,
+        Nfreq, pairptr, pairrow, pairjunc, paircoef, lmolj, phimatrix) where {T}
+    @inbounds begin
+        # The preconditioner's storage may be narrower than its coefficients.
+        # Accumulate in their common type, including when this entry is zero.
+        acc = zero(promote_type(T, eltype(paircoef), eltype(lmolj),
+            real(eltype(phimatrix))))
         if !(ind == 0 && indconj == 0)
             lo2 = Int(pairptr[n2]); hi2 = Int(pairptr[n2+1]) - 1
             isre = dr == dc
@@ -327,42 +384,21 @@ point addition is not associative, so that order is part of the result.
 end
 
 """
-    structureassemblerowkernel!(nzval, colptr, rowval, lin, phimatrix, ...)
-
-As [`structureassemblykernel!`](@ref), one work item per stored column
-rather than per stored entry, which is how a host assembles a structure in
-the natural orientation ([`realjacobiancolumnitem!`](@ref)).
-
-The two differ in what they amortize against what they lose. Per entry, the
-column has to be found by a binary search and both sides of the entry are
-decoded; per column, the search is paid once, the column is decoded once,
-and the rows are read from a table, but the entries a work item writes are
-contiguous rather than interleaved with its neighbours', which costs
-coalescing on a device and nothing on a host.
-"""
-@kernel function structureassemblerowkernel!(nzval, @Const(colptr), @Const(rowval),
-        @Const(lin), @Const(phimatrix), @Const(pairptr), @Const(pairrow),
-        @Const(pairjunc), @Const(paircoef), @Const(lmolj), @Const(ami),
-        @Const(amc), @Const(slots), Nfreq)
-    gid = @index(Global)
-    realjacobiancolumnitem!(nzval, gid, colptr, rowval, lin,
-        phimatrix, pairptr, pairrow, pairjunc, paircoef, lmolj, ami, amc,
-        slots, Nfreq)
-end
-
-"""
-    realjacobiancolumnitem!(nzval, rr, colptr, rowval, lin, phimatrix,
-        pairptr, pairrow, pairjunc, paircoef, lmolj, ami, amc, slots, Nfreq)
+    realjacobiancolumnitem!(nzval, colptr, rowval, lin, phimatrix,
+        pairptr, pairrow, pairjunc, paircoef, lmolj, ami, amc, slots, Nfreq, rr)
 
 Assemble the stored column `rr` of a host plan in the natural orientation,
-which the row kernel and the host loop share. The column is decoded once,
-and the row of each entry read from `slots`, the decode of every real index
-(`realslottable`); the entry is then what [`realstructureentry`](@ref)
-gives, plus the linear term.
+one item of the host's loop over the columns. Against the per entry kernel
+of a device ([`structureassemblykernel!`](@ref)) the column is found and
+decoded once rather than by a binary search and a decode per entry, and the
+row of each entry is read from `slots`, the decode of every real index
+(`realslottable`); the entries an item writes are contiguous, which would
+cost coalescing on a device and costs nothing on a host. The entry is then
+what [`realstructureentry`](@ref) gives, plus the linear term.
 """
-@inline function realjacobiancolumnitem!(nzval, rr, colptr, rowval, lin,
+@inline function realjacobiancolumnitem!(nzval, colptr, rowval, lin,
         phimatrix, pairptr, pairrow, pairjunc, paircoef, lmolj, ami, amc,
-        slots, Nfreq)
+        slots, Nfreq, rr)
     T = eltype(nzval)
     @inbounds begin
         column = slots[rr]
@@ -422,7 +458,7 @@ function planstructurerealjacobian(Jt, ::Type{T},
     slots = backend isa CPU && !transposed ?
         realslottable(layout, junctions.nmodes) : nothing
     assemble! = isnothing(slots) ? structureassemblykernel!(backend, 64) :
-        structureassemblerowkernel!(backend, 64)
+        nothing
     return StructureRealJacobianPlan{Ti,T,typeof(dcolptr),typeof(lin),
         typeof(linear),typeof(junctions),typeof(slots),typeof(assemble!),
         typeof(backend)}(dcolptr, drowval, lin, linear, junctions, transposed,
@@ -453,35 +489,17 @@ function assemblerealjacobian!(nzval::AbstractVector,
             js.pairrow, js.pairjunc, js.paircoef, js.lmolj, js.ami, js.amc,
             plan.linv, plan.lptr, js.nmodes, js.nfreq, plan.transposed;
             ndrange = plan.n)
-    elseif hostloop(plan.backend, plan.n)
-        # the per column assembly of the row kernel as a plain loop
-        for rr in 1:length(colptr)-1
-            realjacobiancolumnitem!(nzval, rr, colptr, rowval, lin,
-                phimatrix, js.pairptr, js.pairrow, js.pairjunc, js.paircoef,
-                js.lmolj, js.ami, js.amc, slots, js.nfreq)
-        end
-        return nzval
     else
-        plan.assemble!(nzval, colptr, rowval, lin, phimatrix, js.pairptr,
-            js.pairrow, js.pairjunc, js.paircoef, js.lmolj, js.ami, js.amc,
-            slots, js.nfreq; ndrange = length(colptr) - 1)
+        # a host in the natural orientation: one item per stored column
+        hostitems!(realjacobiancolumnitem!, length(colptr) - 1, nzval, colptr, rowval,
+            lin, phimatrix, js.pairptr, js.pairrow, js.pairjunc, js.paircoef,
+            js.lmolj, js.ami, js.amc, slots, js.nfreq)
+        return nzval
     end
     # a caller assembling many matrices in a row synchronizes once after
     synchronize && KernelAbstractions.synchronize(plan.backend)
     return nzval
 end
-
-# Whether `n` work items on `backend` run as a plain loop rather than as a
-# kernel. Launching a kernel on the CPU backend costs tens of microseconds of
-# task scheduling, more than a small map or assembly costs, and these run once
-# per Krylov product or time step; a large launch with threads to use keeps the
-# threaded kernel.
-hostloop(backend, n) = backend isa CPU &&
-    (Threads.nthreads() == 1 || n <= hostlooplimit)
-
-# the item count below which a CPU launch runs as a plain loop even with
-# threads available: the launch costs more than the items
-const hostlooplimit = 1 << 16
 
 # the stored column of entry `q` of a compressed structure, the last `j`
 # with `colptr[j] <= q`, by binary search: a stored column index per entry
@@ -635,11 +653,9 @@ function lineargather(::Type{Ti}, colptr, rowval, invLnm::SparseMatrixCSC,
     d = x -> tobackend(backend, x)
     drow, dcol, dpart = d(row), d(col), d(part)
     pos = KernelAbstractions.allocate(backend, Ti, n)
-    if hostloop(backend, n)
-        for k in 1:n
-            storedpositionitem!(pos, colptr, rowval, drow, dcol, dpart, lptr,
-                transposed, k)
-        end
+    if backend isa CPU
+        hostitems!(storedpositionitem!, n, pos, colptr, rowval, drow, dcol,
+            dpart, lptr, transposed)
     elseif n > 0
         storedpositionkernel!(backend, 64)(pos, colptr, rowval, drow, dcol,
             dpart, lptr, transposed; ndrange = n)
@@ -731,10 +747,8 @@ function gatherlinear!(lin, g::LinearTermGather, backend)
         x.gcolptr, x.growval, x.gnzval, x.wm, x.ccolptr, x.crowval, x.cnzval,
         x.wm2)
     n = length(g.pos)
-    if hostloop(backend, n)
-        for k in 1:n
-            linearitem!(lin, k, args...)
-        end
+    if backend isa CPU
+        hostitems!(linearitem!, n, lin, args...)
     elseif n > 0
         linearkernel!(backend, 64)(lin, args...; ndrange = n)
         KernelAbstractions.synchronize(backend)
@@ -744,8 +758,8 @@ end
 
 # the reached entry `k` of a gather: the real block entry of its position
 # for a real `lin`, the complex value for a complex one
-@inline function linearitem!(lin, k, pos, row, col, part, lcolptr, lrowval,
-        lnzval, gcolptr, growval, gnzval, wm, ccolptr, crowval, cnzval, wm2)
+@inline function linearitem!(lin, pos, row, col, part, lcolptr, lrowval,
+        lnzval, gcolptr, growval, gnzval, wm, ccolptr, crowval, cnzval, wm2, k)
     @inbounds begin
         q = Int(pos[k])
         iszero(q) && return nothing
@@ -768,8 +782,9 @@ end
         @Const(gcolptr), @Const(growval), @Const(gnzval), @Const(wm),
         @Const(ccolptr), @Const(crowval), @Const(cnzval), @Const(wm2))
     gid = @index(Global)
-    linearitem!(lin, gid, pos, row, col, part, lcolptr, lrowval,
-        lnzval, gcolptr, growval, gnzval, wm, ccolptr, crowval, cnzval, wm2)
+    linearitem!(lin, pos, row, col, part, lcolptr, lrowval,
+        lnzval, gcolptr, growval, gnzval, wm, ccolptr, crowval, cnzval, wm2,
+        gid)
 end
 
 """
@@ -800,11 +815,11 @@ end
 # or not.
 
 """
-    StructureComplexJosephsonPlan{Ti,VI,JS,K,B}
+    StructureComplexJosephsonPlan{Ti,VI,JS}
 
 The Josephson contribution to the complex Jacobian, as a linear map from the
 Fourier coefficients of `cos(phi(t))` to the stored entries of a matrix with a
-given structure.
+given structure, on the host.
 
 Each stored entry is computed from the circuit's structure rather than
 gathered from one entry per contribution. It is used both to assemble the
@@ -813,22 +828,15 @@ the linearized solve, which is why it is a plan for the Josephson term
 rather than for the whole Jacobian.
 
 # Fields
-- `colptr`, `rowval`: the stored structure, the transpose when `transposed`.
+- `colptr`, `rowval`: the stored structure.
 - `junctions`: the [`JunctionStructure`](@ref), of which the pair table,
     the junction coefficients and `ami` are read.
-- `transposed`: as in [`StructureRealJacobianPlan`](@ref).
-- `assemble!`, `backend`: the compiled kernel, one work item per stored
-    column for a host structure in the natural orientation and one per
-    stored entry otherwise, and its backend.
 - `n`: the number of stored entries.
 """
-struct StructureComplexJosephsonPlan{Ti<:Integer,VI,JS<:JunctionStructure,K,B}
+struct StructureComplexJosephsonPlan{Ti<:Integer,VI,JS<:JunctionStructure}
     colptr::VI
     rowval::VI
     junctions::JS
-    transposed::Bool
-    assemble!::K
-    backend::B
     n::Int
 end
 
@@ -841,7 +849,7 @@ end
     @inbounds begin
         n1 = (ci - 1) ÷ Nmodes + 1; m1 = (ci - 1) % Nmodes + 1
         n2 = (cj - 1) ÷ Nmodes + 1; m2 = (cj - 1) % Nmodes + 1
-        ind = Int(ami[m1, m2])
+        ind = Int(pairindex(ami, m1, m2))
         acc = zero(T)
         ind == 0 && return acc
         for k in Int(pairptr[n2]):Int(pairptr[n2+1])-1
@@ -855,43 +863,11 @@ end
     end
 end
 
-# one work item per stored entry of the complex Jacobian, the counterpart of
-# `structureassemblykernel!`
-@kernel function complexjosephsonkernel!(nzval, @Const(colptr), @Const(rowval),
-        @Const(phimatrix), @Const(pairptr), @Const(pairrow), @Const(pairjunc),
-        @Const(paircoef), @Const(lmolj), @Const(ami), Nmodes, Nfreq,
-        transposed)
-    gid = @index(Global)
-    T = eltype(nzval)
-    @inbounds begin
-        q = gid
-        lo = storedcolumn(colptr, q)
-        # a compressed column of the stored structure is a column of the
-        # Jacobian, or a row of it when the transpose is what is stored
-        ri = transposed ? lo : Int(rowval[q])
-        ci = transposed ? Int(rowval[q]) : lo
-        nzval[q] = josephsonentry(T, ri, ci, Nmodes, Nfreq, ami,
-            pairptr, pairrow, pairjunc, paircoef, lmolj, phimatrix)
-    end
-end
-
-# one work item per stored column of the complex Jacobian, the counterpart
-# of `structureassemblerowkernel!`
-@kernel function complexjosephsonrowkernel!(nzval, @Const(colptr), @Const(rowval),
-        @Const(phimatrix), @Const(pairptr), @Const(pairrow), @Const(pairjunc),
-        @Const(paircoef), @Const(lmolj), @Const(ami), Nmodes, Nfreq)
-    gid = @index(Global)
-    complexjosephsoncolumnitem!(nzval, gid, colptr, rowval,
+# the stored column `gid`, one item of the host's loop over the columns: a
+# column of the stored structure is a column of the Jacobian
+@inline function complexjosephsoncolumnitem!(nzval, colptr, rowval,
         phimatrix, pairptr, pairrow, pairjunc, paircoef, lmolj, ami, Nmodes,
-        Nfreq)
-end
-
-# the stored column `gid` of a host plan in the natural orientation, which
-# the row kernel and the host loop share: a column of the stored structure
-# is a column of the Jacobian
-@inline function complexjosephsoncolumnitem!(nzval, gid, colptr, rowval,
-        phimatrix, pairptr, pairrow, pairjunc, paircoef, lmolj, ami, Nmodes,
-        Nfreq)
+        Nfreq, gid)
     T = eltype(nzval)
     @inbounds for q in Int(colptr[gid]):Int(colptr[gid+1])-1
         nzval[q] = josephsonentry(T, Int(rowval[q]), gid, Nmodes, Nfreq, ami,
@@ -902,25 +878,29 @@ end
 
 """
     planstructurecomplexjosephson(Jx::SparseMatrixCSC,
-        junctions::JunctionStructure, backend; transposed = false)
+        junctions::JunctionStructure)
 
-Build a [`StructureComplexJosephsonPlan`](@ref) for the structure of `Jx`.
+Build a [`StructureComplexJosephsonPlan`](@ref) for the structure of `Jx`,
+indexed in `Int32` when the number of stored entries allows it and in `Int`
+otherwise.
 """
 function planstructurecomplexjosephson(Jx::SparseMatrixCSC,
-    junctions::JunctionStructure, backend; transposed::Bool = false)
+    junctions::JunctionStructure)
+    # the index type follows the size at run time, so it is hidden from
+    # inference: the plan is built behind a function barrier, and its
+    # callers are compiled for the plan the size selects rather than for
+    # every index type
+    Ti = nnz(Jx) < typemax(Int32) ? Int32 : Int
+    return planstructurecomplexjosephson(Base.inferencebarrier(Ti), Jx,
+        junctions)
+end
 
-    n = nnz(Jx)
-    Ti = n < typemax(Int32) ? Int32 : Int
-    d = x -> tobackend(backend, convert(Vector{Ti}, x))
-    # one work item per stored column on a host, and per stored entry on a
-    # device and for a transposed structure, as the real plan assembles
-    assemble! = backend isa CPU && !transposed ?
-        complexjosephsonrowkernel!(backend, 64) :
-        complexjosephsonkernel!(backend, 64)
-    colptr = d(SparseArrays.getcolptr(Jx))
-    return StructureComplexJosephsonPlan{Ti,typeof(colptr),typeof(junctions),
-        typeof(assemble!),typeof(backend)}(colptr, d(rowvals(Jx)), junctions,
-        transposed, assemble!, backend, n)
+function planstructurecomplexjosephson(::Type{Ti}, Jx::SparseMatrixCSC,
+    junctions::JunctionStructure) where {Ti<:Integer}
+
+    colptr = convert(Vector{Ti}, SparseArrays.getcolptr(Jx))
+    return StructureComplexJosephsonPlan{Ti,typeof(colptr),typeof(junctions)}(
+        colptr, convert(Vector{Ti}, rowvals(Jx)), junctions, nnz(Jx))
 end
 
 """
@@ -936,75 +916,16 @@ function addjosephsonterm!(nzval::AbstractVector,
     js = plan.junctions
     args = (plan.colptr, plan.rowval, phimatrix, js.pairptr, js.pairrow,
         js.pairjunc, js.paircoef, js.lmolj, js.ami, js.nmodes, js.nfreq)
-    if !(plan.backend isa CPU) || plan.transposed
-        # a device or a transposed structure: one work item per entry
-        plan.assemble!(nzval, args..., plan.transposed; ndrange = plan.n)
-    elseif hostloop(plan.backend, plan.n)
-        # the per column assembly of the row kernel as a plain loop
-        for gid in 1:length(plan.colptr)-1
-            complexjosephsoncolumnitem!(nzval, gid, args...)
-        end
-        return nzval
-    else
-        plan.assemble!(nzval, args...; ndrange = length(plan.colptr) - 1)
-    end
-    KernelAbstractions.synchronize(plan.backend)
+    # one item per stored column
+    hostitems!(complexjosephsoncolumnitem!, length(plan.colptr) - 1, nzval,
+        args...)
     return nzval
-end
-
-"""
-    josephsonadjoint!(P, Q, plan::StructureComplexJosephsonPlan,
-        w::AbstractVector)
-
-Apply the transpose of the Josephson map: accumulate `w`, which is indexed by
-stored entry, back onto the Fourier coefficients it was gathered from.
-
-The plain and conjugated contributions land in `P` and `Q` respectively,
-because the caller treats the two halves differently downstream. Which of the
-two a stored entry belongs to is decided by the sign of its mode coupling
-index, and a stored entry names one mode pair, so an entry contributes to one
-of them and never both.
-
-This runs on the host: it is a scatter with collisions, it is used only by the
-sensitivity calculation, and that calculation is a host loop throughout.
-"""
-function josephsonadjoint!(P, Q, plan::StructureComplexJosephsonPlan,
-    w::AbstractVector)
-
-    length(w) == plan.n || throw(DimensionMismatch(
-        lazy"`w` has length $(length(w)) but the plan has $(plan.n) stored entries."))
-    plan.transposed && throw(ArgumentError(
-        "josephsonadjoint! reads the plan's stored structure as the Jacobian's own, not as its transpose."))
-    colptr, rowval = plan.colptr, plan.rowval
-    js = plan.junctions
-    Nmodes, Nfreq = js.nmodes, js.nfreq
-    @inbounds for cj in 1:(length(colptr)-1)
-        n2 = (cj - 1) ÷ Nmodes + 1
-        m2 = (cj - 1) % Nmodes + 1
-        for q in Int(colptr[cj]):Int(colptr[cj+1])-1
-            ci = Int(rowval[q])
-            n1 = (ci - 1) ÷ Nmodes + 1
-            m1 = (ci - 1) % Nmodes + 1
-            ind = Int(js.ami[m1, m2])
-            ind == 0 && continue
-            dst = ind > 0 ? P : Q
-            wq = w[q]
-            for k in Int(js.pairptr[n2]):Int(js.pairptr[n2+1])-1
-                if Int(js.pairrow[k]) == n1
-                    b = Int(js.pairjunc[k])
-                    dst[abs(ind) + Nfreq * (b - 1)] +=
-                        (js.paircoef[k] * js.lmolj[b]) * wq
-                end
-            end
-        end
-    end
-    return P, Q
 end
 
 """
     StructureComplexJacobianPlan{TJ,VT,LG}
 
-The complex Jacobian on a backend: the Josephson map of
+The complex Jacobian: the Josephson map of
 [`StructureComplexJosephsonPlan`](@ref) and the constant linear term of each
 stored entry, gathered once where it reaches ([`LinearTermGather`](@ref)),
 which is what [`assemblecomplexjacobian!`](@ref) adds to it.
@@ -1017,30 +938,27 @@ end
 
 """
     planstructurecomplexjacobian(Jx::SparseMatrixCSC,
-        junctions::JunctionStructure, invLnm, Gnm, Cnm, wmodesm, wmodes2m,
-        backend; transposed = false, josephson = nothing)
+        junctions::JunctionStructure, invLnm, Gnm, Cnm, wmodesm, wmodes2m;
+        josephson = nothing)
 
-Build a [`StructureComplexJacobianPlan`](@ref) for the structure of `Jx`: the
-Josephson map over `junctions`, built here unless one built for the same
-structure, backend and orientation is handed in as `josephson` (the plan
+Build a [`StructureComplexJacobianPlan`](@ref) for the structure of `Jx`, on
+the host: the Josephson map over `junctions`, built here unless one built
+for the same structure is handed in as `josephson` (the plan
 [`plancomplexjacobian`](@ref) returns), and the constant linear term at the
-mode frequencies `wmodesm`, gathered once on `backend`.
+mode frequencies `wmodesm`, gathered once.
 """
 function planstructurecomplexjacobian(Jx::SparseMatrixCSC,
     junctions::JunctionStructure{T}, invLnm::SparseMatrixCSC,
     Gnm::SparseMatrixCSC, Cnm::SparseMatrixCSC, wmodesm::Diagonal,
-    wmodes2m::Diagonal, backend; transposed::Bool = false,
-    josephson = nothing) where {T<:Real}
+    wmodes2m::Diagonal; josephson = nothing) where {T<:Real}
 
     if isnothing(josephson)
-        josephson = planstructurecomplexjosephson(Jx, junctions, backend;
-            transposed = transposed)
+        josephson = planstructurecomplexjosephson(Jx, junctions)
     end
     linear = lineargather(eltype(josephson.colptr), josephson.colptr,
         josephson.rowval, invLnm, Gnm, Cnm, wmodesm, wmodes2m, nothing,
-        nothing, josephson.transposed, backend)
-    lin = gatherlinear!(fill!(KernelAbstractions.allocate(backend,
-        Complex{T}, nnz(Jx)), zero(Complex{T})), linear, backend)
+        nothing, false, CPU())
+    lin = gatherlinear!(zeros(Complex{T}, nnz(Jx)), linear, CPU())
     return StructureComplexJacobianPlan{typeof(josephson),typeof(lin),
         typeof(linear)}(josephson, lin, linear)
 end
@@ -1055,7 +973,7 @@ plan for new component values under the same structure.
 function refreshvalues!(plan::StructureComplexJacobianPlan, invLnm, Gnm, Cnm,
         wmodesm, wmodes2m, Ljb::SparseVector, Lscale)
     refreshlinear!(plan.lin, plan.linear, invLnm, Gnm, Cnm, wmodesm,
-        wmodes2m, plan.josephson.backend)
+        wmodes2m, CPU())
     refreshvalues!(plan.josephson.junctions, Ljb, Lscale)
     return plan
 end

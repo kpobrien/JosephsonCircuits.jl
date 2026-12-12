@@ -24,116 +24,54 @@
 # subnetwork is fixed to a reference, one node per subnetwork.
 
 """
-    calcstaticfluxcomponents(componenttypes::Vector{Symbol},
-        nodeindices::Matrix{Int}, vvn::Vector, Nnodes::Int)
+    leadingcurrents(psc::CompiledCircuit, vvn, coupledbranches, Lc)
 
-Return the connected components of the static flux-stiffness graph which do
-not contain the ground node, as a vector of vectors of "one indexed" node
-indices (so 1 is the ground node and does not appear in the output). The graph
-has the circuit nodes as vertices and an edge for every linear inductor and
-every Josephson junction whose value provides static (zero frequency) flux
-stiffness: finite numeric values contribute an edge, while a non-finite
-numeric value does not. Symbolic values are assumed to provide finite, nonzero
-static stiffness; a symbolic element whose zero-frequency stiffness vanishes
-or diverges will break this function. Resistors and capacitors contribute no
-edges because they provide no static flux stiffness in the node flux basis.
-Mutual inductances also contribute no edges because they couple branch fluxes
-without providing a galvanic connection. With the coupled branches
-represented by auxiliary branch current variables (see
-[`calcAmnaind`](@ref)), a singular coupling matrix (a perfectly coupled
-pair, `|k| = 1`) does not add flux null directions: the constitutive
-equations constrain the branch fluxes rather than freeing them, so this
-graph classification of the flux gauge freedom remains sound. Any
-degeneracies which exist at perfect coupling live in the branch current
-space (a branch current combination which the surrounding circuit leaves
-physically undetermined) and produce a singular system caught at
-factorization. Mutual coupling between inductors sharing a single branch
-is rejected up front (see [`mnacoupledbranches`](@ref)).
-
-The DC flux of each returned "floating" component is defined only up to a
-common shift (a gauge degree of freedom). The modified nodal analysis
-formulation adds one gauge fixing equation per floating component and
-zero-frequency mode, see [`calcdcgaugeindices`](@ref). A net direct current
-injected into a floating component is carried by the explicit average
-voltage block when the component has a conductive path to somewhere that
-can absorb it; only a component with no such path has no solution, which
-`dcpinning` refuses.
-
-# Examples
-```jldoctest
-julia> JosephsonCircuits.calcstaticfluxcomponents([:P,:R,:C,:Lj,:C],[2 2 2 3 4;1 1 3 4 1],[1,50.0,1e-13,1e-9,1e-12],4)
-2-element Vector{Vector{Int64}}:
- [2]
- [3, 4]
-
-julia> JosephsonCircuits.calcstaticfluxcomponents([:P,:R,:L],[2 2 2;1 1 1],[1,50.0,1e-9],2)
-Vector{Int64}[]
-
-julia> JosephsonCircuits.calcstaticfluxcomponents([:P,:R,:L],[2 2 2;1 1 1],[1,50.0,Inf],2)
-1-element Vector{Vector{Int64}}:
- [2]
-```
+The node blocks of the promoted currents of the coupled inductors which a
+structured factorization eliminates first ([`factorizationlayout`](@ref)),
+in a solve with a zero frequency mode: those of each group of mutually
+coupled inductors, joined by their couplings, which touches a group of
+several nodes the other inductors and the junctions join without a tie to
+ground at zero frequency (the `inductive` groups of [`Subnetworks`](@ref)
+without the coupled inductors). Such a group is tied
+to the rest of the circuit at zero frequency by the coupled inductors
+alone, so its node blocks are singular there until their currents are
+eliminated, a pivot which no order of the nodes avoids; once they are, its
+nodes have the inverse inductances of the nodal formulation. A group
+of one node has a zero diagonal there instead, which the matching of the
+factorization pairs with a current's row, and the currents keep the order
+of the nodes, where the conditioning of the inductance matrix of a nearly
+perfect coupling does not reach the node blocks. `coupledbranches` are the
+branch of each coupled inductor, in the order of the rows of their
+inductance matrix `Lc`.
 """
-function calcstaticfluxcomponents(componenttypes::Vector{Symbol},
-    nodeindices::Matrix{Int}, vvn::Vector, Nnodes::Int)
-
-
-    # an edge for every component which provides static flux stiffness. an
-    # infinite numeric inductance provides none: it is an open circuit at
-    # zero frequency. zero and NaN values are rejected by
-    # checkstaticstiffnessvalues before this function is called. symbolic
-    # values are assumed to provide finite, nonzero static stiffness.
-    stiff(i) = (v = vvn[i];
-        checkissymbolic(v) || !(v isa Number) || isfinite(abs(v)))
-    edges = [(nodeindices[1, i], nodeindices[2, i])
-        for i in eachindex(componenttypes)
-        if (componenttypes[i] == :L || componenttypes[i] == :Lj) && stiff(i)]
-
-    return nodecomponents(Nnodes, edges)
-end
-
-"""
-    checkstaticstiffnessvalues(componenttypes::Vector{Symbol}, vvn::Vector)
-
-Check that every linear inductor and Josephson junction has a finite, nonzero
-numeric value (or a symbolic value), and throw an `ArgumentError` otherwise.
-Symbolic values are accepted under the documented assumption that their
-zero-frequency stiffness is finite and nonzero (the analysis will fail
-otherwise), see [`calcstaticfluxcomponents`](@ref).
-
-# Examples
-```jldoctest
-julia> JosephsonCircuits.checkstaticstiffnessvalues([:P,:R,:L],[1,50.0,1e-9])
-
-```
-"""
-function checkstaticstiffnessvalues(componenttypes::Vector{Symbol},
-    vvn::Vector)
-    for i in eachindex(componenttypes)
-        if componenttypes[i] == :L || componenttypes[i] == :Lj
-            v = vvn[i]
-            if !checkissymbolic(v) && v isa Number
-                if iszero(v)
-                    throw(ArgumentError("A zero value for an inductor or "*
-                        "Josephson junction is not supported: it would "*
-                        "stamp an infinite inverse inductance. An ideal "*
-                        "short is not a supported circuit element; connect "*
-                        "the nodes directly or use a small finite "*
-                        "inductance."))
-                elseif isinf(abs(v))
-                    throw(ArgumentError("An infinite value for an inductor "*
-                        "or Josephson junction is not supported: it would "*
-                        "make the scaling inductance Lscale infinite. An "*
-                        "open circuit is represented by omitting the "*
-                        "branch."))
-                elseif isnan(abs(v))
-                    throw(ArgumentError("An inductor or Josephson junction "*
-                        "has a NaN value."))
-                end
-            end
-        end
+function leadingcurrents(psc::CompiledCircuit, vvn, coupledbranches, Lc)
+    isempty(coupledbranches) && return Int[]
+    types, nodes, Nnodes = psc.componenttypes, psc.nodeindices, psc.Nnodes
+    coupled = falses(length(types))
+    for (_, i, j) in psc.couplings
+        coupled[i] = coupled[j] = true
     end
-    return nothing
+    stiff = [(t === :L || t === :Lj) && !coupled[k] && joins(t, vvn[k], true)
+        for (k, t) in enumerate(types)]
+    apart = nodegroups(Nnodes, nodes[1, :], nodes[2, :], stiff).groups
+    # the nodes, one indexed with ground first, of the components of several
+    # nodes
+    tied = falses(Nnodes)
+    for component in apart
+        length(component) > 1 && (tied[component] .= true)
+    end
+    n = length(coupledbranches)
+    touches = falses(n)
+    Rnb = sparse(transpose(psc.topology.Rbn))
+    for (r, b) in enumerate(coupledbranches)
+        touches[r] = any(p -> tied[p + 1], rowvals(Rnb)[nzrange(Rnb, b)])
+    end
+    # each group of mutually coupled inductors whole, the rows of `Lc`
+    # after a vertex standing for none
+    rows, cols, _ = findnz(Lc)
+    group = nodegroups(n + 1, rows .+ 1, cols .+ 1, trues(length(rows))).groupof
+    chosen = Set(group[r + 1] for r in 1:n if touches[r])
+    return [Nnodes - 1 + r for r in 1:n if group[r + 1] in chosen]
 end
 
 """
@@ -163,13 +101,24 @@ end
 # count, so callers checking many combinations against the same terms (the
 # per signal frequency, per mode validation of hblinsolve) can precompute
 # the scale once instead of materializing a term vector per combination.
-# this is the single definition of the tolerance.
-function isnumericallyzero(value, scale::Real, nterms::Integer)
+# this is the single definition of the tolerance: `margin` times the
+# rounding error bound `gamma_n` of the `n` operations which combine the
+# terms, times their magnitude sum.
+function isnumericallyzero(value, scale::Real, nterms::Integer;
+        margin::Real = 4)
     n = max(1, 2*nterms - 1)
     epsT = eps(one(float(real(scale))))
     gamma = n*epsT/(1 - n*epsT)
-    return abs(value) <= 4*gamma*scale
+    return abs(value) <= margin*gamma*scale
 end
+
+# The largest imaginary part, relative to the real part of a resistor's
+# conductance, to the magnitude of an inductance's inverse, or of a source
+# coefficient or the largest one, which a zero frequency conductance,
+# inverse inductance or source current may carry as roundoff: each is real
+# by construction, and an expression whose imaginary part cancels
+# analytically leaves roundoff when evaluated.
+const DCIMAGTOL = sqrt(eps(Float64))
 
 """
     calcdcgaugeindices(floatingcomponents::Vector{Vector{Int}},
@@ -177,7 +126,7 @@ end
 
 Return the indices of the node flux variables to which a gauge fixing
 equation will be added. For each floating component of the static
-flux-stiffness graph from [`calcstaticfluxcomponents`](@ref) and each mode
+flux-stiffness graph (the `inductive` groups of [`Subnetworks`](@ref)) and each mode
 with zero frequency (DC), one index is returned, corresponding to the
 lowest-numbered node of the component (the reference node). The DC flux of
 a floating component only enters the equations through differences of node
@@ -239,7 +188,7 @@ end
 # with `phitilde` periodic and `v` the average voltages. A finite inductor or
 # a zero voltage Josephson junction requires zero average voltage across its
 # branch, so `v` is constant on each connected component of the finite L/Lj
-# graph, the components `calcstaticfluxcomponents` returns.
+# graph, the `inductive` groups of `Subnetworks`.
 #
 # Summing the DC Kirchhoff equation over the nodes of a component cancels
 # every inductor and junction branch current, because both of its terminals
@@ -269,20 +218,23 @@ end
 # current undetermined whether or not anything drives it, and is refused
 # either way rather than given the zero it happens to start at.
 #
-# The conductance is read from the assembled `Gnm` rather than from the
-# resistors, so that it keeps working when a port environment becomes a
-# boundary stamp with no component behind it.
+# The conductance is stamped from the resistors, the port environments
+# among them, rather than read from the assembled `Gnm`. A resistor whose
+# terminals lie on one static flux component carries no direct current and
+# is left out: summed into the diagonal of `Gnm` beside a small conductance
+# to the rest of the circuit, its conductance rounds that one away, and the
+# reduction to components, which cancels it again, cannot recover it.
 
 """
     DCConductancePlan
 
 The topology of the direct current voltage block.
 
-Built from the circuit and its assembled conductance; holds nothing which
-depends on the sources. It exists whenever there is a zero frequency mode,
-with no components when every node is held at zero by an inductive path to
-ground, so that the block relations and the classification have the nodal
-rows and the conductance to work from.
+Built from the circuit and the conductance of its resistors; holds nothing
+which depends on the sources. It exists whenever there is a zero frequency
+mode, with no components when every node is held at zero by an inductive
+path to ground, so that the block relations and the classification have the
+nodal rows and the conductance to work from.
 
 # Fields
 - `modeindex`: the zero frequency mode.
@@ -291,13 +243,19 @@ rows and the conductance to work from.
     average voltage is fixed at zero by a path to ground through inductance.
 - `lift`: `P`, mapping a component voltage to its nodes.
 - `conductance`: `G0`, the direct current conductance in the solver's scaled
-    units.
+    units, of the resistors which can carry direct current (see
+    [`dcconductance`](@ref)).
 - `reduced`: `Y = P'G0P`, the conductance seen between components.
 - `voltagescale`: `Z0/Lscale`, which puts an average voltage in the units of
     a block current. In the solver's units a voltage is `V/phi0` and a
     current `I Lscale/phi0`, so the voltage across the reference impedance
     `Z0` is `Z0/Lscale` times the current through it. The classification
     scales the average voltages by it (see [`dcpinning`](@ref)).
+- `dcgroup`: the `dc` group of [`Subnetworks`](@ref) of each component,
+    zero for one a resistor ties to ground.
+- `positive`: whether every resistor between the component and another one
+    or ground carries a positive conductance, so that the component's rows
+    are those of a weighted Laplacian, whose null vectors `dcgroup` gives.
 """
 struct DCConductancePlan{Tv,Ti}
     modeindex::Int
@@ -307,12 +265,14 @@ struct DCConductancePlan{Tv,Ti}
     conductance::SparseMatrixCSC{Tv,Ti}
     reduced::SparseMatrixCSC{Tv,Ti}
     voltagescale::Float64
+    dcgroup::Vector{Int}
+    positive::Vector{Bool}
 end
 
 """
     DCConductanceSolution
 
-The solved average voltages and the direct current they carry.
+The solved average voltages.
 
 `nodevoltage` is in volts, indexed by node with ground first and identically
 zero. On a floating island only voltage differences are physical; one
@@ -327,23 +287,133 @@ average voltage to report.
 # Fields
 - `nodevoltage`: volts, indexed by node with ground first and identically
     zero.
-- `scaledcurrent`: `G0 P v`, the direct current each node carries in the
-    solver's scaled units, with ground dropped; what the Kirchhoff current
-    law validation and [`applydcconductance`](@ref) read.
 """
 struct DCConductanceSolution{T}
     nodevoltage::Vector{T}
-    scaledcurrent::Vector{T}
 end
 
 """
-    dcconductanceplan(floatingcomponents, Gnm, wmodes, Nmodes, Nnodes,
-        voltagescale)
+    dcconductance(componenttypes, nodeindices, vvn, componentof, n)
+
+The direct current conductance of the resistors, an `n` by `n` matrix of
+`ComplexF64` over the nodes with ground dropped, stamped as the nodal
+conductance matrix is: the frequency independent resistors in table order,
+then the frequency dependent ones, each at its value at zero frequency.
+
+A resistor whose terminals have one `componentof`, the same static flux
+component or both held at zero, carries no direct current, and its stamp is
+left out. Those are the stamps a conductance between components loses
+precision to: added to a diagonal beside a small conductance to the rest of
+the circuit, a large one rounds the small one away, and the reduction to
+components, which cancels the large one again, cannot recover it.
+
+Throws an `ArgumentError` for an entry which is not finite, or has an
+imaginary part above `DCIMAGTOL` times the sum of the magnitudes of the
+stamps it sums.
+
+# Examples
+```jldoctest
+julia> Matrix(JosephsonCircuits.dcconductance([:R, :R], [2 2; 3 1], Any[1e-6, 1e9], [0, 1, 1], 2))
+2×2 Matrix{ComplexF64}:
+ 1.0e-9+0.0im  0.0+0.0im
+    0.0+0.0im  0.0+0.0im
+```
+"""
+function dcconductance(componenttypes::Vector{Symbol},
+        nodeindices::Matrix{Int}, vvn::AbstractVector,
+        componentof::Vector{Int}, n::Integer)
+    I, J, V = Int[], Int[], ComplexF64[]
+    # the frequency dependent resistors after the others, as `freqsubst`
+    # adds them to the assembled matrix, so that a stamp sums as it does
+    # there
+    for frequencydependent in (false, true), i in eachindex(componenttypes)
+        componenttypes[i] == :R || continue
+        v = vvn[i]
+        (v isa FrequencyDependent) == frequencydependent || continue
+        n1, n2 = nodeindices[1, i], nodeindices[2, i]
+        componentof[n1] == componentof[n2] && continue
+        g, h = dcconductances(v)
+        n1 > 1 && (push!(I, n1-1); push!(J, n1-1); push!(V, g))
+        n2 > 1 && (push!(I, n2-1); push!(J, n2-1); push!(V, g))
+        if n1 > 1 && n2 > 1
+            push!(I, n1-1); push!(J, n2-1); push!(V, h)
+            push!(I, n2-1); push!(J, n1-1); push!(V, h)
+        end
+    end
+    G = sparse(I, J, V, n, n)
+    # each entry is judged against the magnitudes of the stamps it sums, on
+    # the same pattern
+    scale = sparse(I, J, abs.(V), n, n)
+    for k in eachindex(nonzeros(G))
+        checkdcconductance(nonzeros(G)[k], nonzeros(scale)[k])
+    end
+    return G
+end
+
+# A conductance carries direct current only if it is finite and real: a
+# complex one at zero frequency has no steady state meaning, and would come
+# from a frequency dependent law whose limit at DC is not a conductance, so
+# it is refused rather than partly used. An entry `g` of the conductance is
+# held to that, and its imaginary part to a tolerance rather than an exact
+# zero, because one which cancels analytically, between resistors of
+# conjugate values in parallel or within an expression, leaves roundoff;
+# the scale is `scale`, the sum of the magnitudes of the stamps the entry
+# sums, so the decision depends neither on the circuit's units nor on
+# what else it holds.
+function checkdcconductance(g::Number, scale::Real)
+    isfinite(g) ||
+        throw(ArgumentError(lazy"The zero frequency conductance of this circuit has the entry $(g), which is not finite. A component whose conductance at zero frequency is unbounded has no direct current behavior for the solver to use; give it a finite value at DC or remove the direct current drive."))
+    abs(imag(g)) <= DCIMAGTOL*scale ||
+        throw(ArgumentError(lazy"The zero frequency conductance of this circuit has the entry $(g), whose imaginary part is not roundoff. A component whose conductance at zero frequency is complex has no direct current behavior for the solver to use; give it a real value at DC or remove the direct current drive."))
+    return nothing
+end
+
+"""
+    checkdcinductances(componenttypes, componentnames, vvn)
+
+Throw an `ArgumentError`, naming the component, for an inductor whose
+inverse inductance at zero frequency has an imaginary part above
+`DCIMAGTOL` times its magnitude. The flux of a direct current is real, so a
+complex inductance, which stands for a loss at a nonzero frequency, has no
+direct current behavior. An inductor open at zero frequency, of infinite
+inductance there, passes.
+"""
+function checkdcinductances(componenttypes::Vector{Symbol},
+        @nospecialize(componentnames), @nospecialize(vvn))
+    for (i, type) in enumerate(componenttypes)
+        type === :L || continue
+        v = vvn[i]
+        L = ComplexF64(v isa FrequencyDependent ? v.f(0.0) : v)
+        y = inv(L)
+        abs(imag(y)) > DCIMAGTOL*abs(y) && throw(ArgumentError(
+            lazy"The inductor $(componentnames[i]) has the complex inductance $(L) at zero frequency, where an inductance is real. Use a real inductance with its loss in a resistor, across the inductor for a superconductor and in series for a normal metal, or, for an inductor which is not coupled, a `FrequencyDependent` value which is real at zero frequency."))
+    end
+    return nothing
+end
+
+# the diagonal and the off diagonal stamp of a resistor at zero frequency,
+# computed as the nodal assembly and `freqsubst` compute them
+function dcconductances(v::FrequencyDependent)
+    r = ComplexF64(v.f(0.0))
+    return termvalue(TERM_CONDUCTANCE, Int8(1), r),
+        termvalue(TERM_CONDUCTANCE, Int8(-1), r)
+end
+dcconductances(v::Real) = (1/Float64(v), 1/(-Float64(v)))
+dcconductances(v::Complex) = (1/ComplexF64(v), 1/(-ComplexF64(v)))
+
+"""
+    dcconductanceplan(sn::Subnetworks, componenttypes, nodeindices, vvn,
+        Lscale, wmodes, Nnodes, voltagescale)
 
 Build the [`DCConductancePlan`](@ref), or `nothing` when there is no zero
-frequency mode and so no average voltage at all. `voltagescale` is
-`Z0/Lscale`, the reference impedance over the solver scale (see
-[`calcsolverscale`](@ref)).
+frequency mode and so no average voltage at all, on the `inductive` groups
+of `sn`, the components. The conductance is that of
+the resistors (`componenttypes` `:R`) at zero frequency, a frequency
+dependent one evaluated there, in the solver's units, `Lscale` times the
+conductance; a resistor with both terminals on one static flux component, or
+both held at zero, carries no direct current and is left out (see
+[`dcconductance`](@ref)). `voltagescale` is `Z0/Lscale`, the reference
+impedance over the solver scale (see [`calcsolverscale`](@ref)).
 
 Neither an empty conductance nor an empty set of floating components is a
 reason to build none. A circuit whose only direct current devices are
@@ -353,44 +423,31 @@ has no voltage to solve for and still has block currents to classify, and
 gating on either left such a block with the artificial `i = 0` row the
 stamp writes and nothing looking at whether that row is right.
 
-Throws an `ArgumentError` when the zero frequency conductance has a
-non-finite or non-real entry, which has no direct current meaning.
+Throws an `ArgumentError` when an entry of the zero frequency conductance
+is not finite or not real to the scale of its stamps, which has no direct
+current meaning.
 """
-function dcconductanceplan(floatingcomponents::Vector{Vector{Int}},
-        Gnm::SparseMatrixCSC, wmodes::AbstractVector, Nmodes::Integer,
+function dcconductanceplan(sn::Subnetworks,
+        componenttypes::Vector{Symbol}, nodeindices::Matrix{Int},
+        vvn::AbstractVector, Lscale::Real, wmodes::AbstractVector,
         Nnodes::Integer, voltagescale::Real)
+    floatingcomponents = sn.inductive.groups
 
     m0 = findfirst(iszero, wmodes)
     isnothing(m0) && return nothing
 
     n = Nnodes - 1
-    dcrows = collect(Int(m0):Nmodes:n*Nmodes)
-    G0c = Gnm[dcrows, dcrows]
-    # A conductance carries direct current only if it is real: a complex one
-    # at zero frequency has no steady state meaning, and would come from a
-    # frequency dependent law whose limit at DC is not a conductance, so it
-    # is refused rather than partly used. The test is against a tolerance
-    # rather than an exact zero, because an expression whose imaginary part
-    # cancels analytically leaves roundoff when evaluated; the scale is the
-    # largest conductance in the matrix, so the decision does not depend on
-    # the circuit's units.
-    gscale = maximum(abs, nonzeros(G0c); init = 0.0)
-    gtol = sqrt(eps(Float64))
-    for g in nonzeros(G0c)
-        isfinite(g) ||
-            throw(ArgumentError(lazy"The zero frequency conductance of this circuit has the entry $(g), which is not finite. A component whose conductance at zero frequency is unbounded has no direct current behavior for the solver to use; give it a finite value at DC or remove the direct current drive."))
-        abs(imag(g)) <= gtol*max(abs(real(g)), gscale) ||
-            throw(ArgumentError(lazy"The zero frequency conductance of this circuit has the entry $(g), whose imaginary part is not roundoff. A component whose conductance at zero frequency is complex has no direct current behavior for the solver to use; give it a real value at DC or remove the direct current drive."))
-    end
-    G0 = SparseMatrixCSC(size(G0c)..., G0c.colptr, G0c.rowval,
-        real.(nonzeros(G0c)))
-
     # node -> component, zero for ground and for anything held at zero by an
     # inductive path to it
     componentof = zeros(Int, Nnodes)
     for (k, nodes) in enumerate(floatingcomponents), p in nodes
         componentof[p] = k
     end
+    G0c = dcconductance(componenttypes, nodeindices, vvn, componentof, n)
+    rmul!(G0c, Lscale)
+    G0 = SparseMatrixCSC(size(G0c)..., G0c.colptr, G0c.rowval,
+        real.(nonzeros(G0c)))
+
     nc = length(floatingcomponents)
 
     # The conductance seen between components, Y = P'G0P. A conductance to
@@ -420,29 +477,20 @@ function dcconductanceplan(floatingcomponents::Vector{Vector{Int}},
         [k for (k, c) in enumerate(floatingcomponents) for p in c if p > 1],
         ones(eltype(G0), nlift), n, nc)
 
-    return DCConductancePlan(Int(m0), [Int.(c) for c in
-        floatingcomponents], componentof, lift, G0, Y, Float64(voltagescale))
-end
-
-"""
-    applydcconductance(bnm, plan, sol, Nmodes)
-
-Subtract the direct current the resistors and blocks carry from the zero
-frequency rows of the source.
-
-The solve does not use this: it carries the average voltages as unknowns and
-the currents reach the nodes through the coupling. What needs it is the
-Kirchhoff validation, which reconstructs its residual from the system alone
-and so knows nothing of that coupling; correcting the source here, and
-adding the same current back to the residual, hands it a consistent pair.
-"""
-function applydcconductance(bnm::AbstractVector, plan::DCConductancePlan,
-        sol::DCConductanceSolution, Nmodes::Integer)
-    out = copy(bnm)
-    for p in 2:(size(plan.lift, 1) + 1)
-        out[(p-2)*Nmodes + plan.modeindex] -= sol.scaledcurrent[p-1]
+    dcgroup = [sn.dc.groupof[first(c)] for c in floatingcomponents]
+    positive = fill(true, nc)
+    for i in eachindex(componenttypes)
+        componenttypes[i] === :R || continue
+        a, b = componentof[nodeindices[1, i]], componentof[nodeindices[2, i]]
+        a == b && continue
+        g = first(dcconductances(vvn[i]))
+        (iszero(g) || (isreal(g) && real(g) > 0)) && continue
+        iszero(a) || (positive[a] = false)
+        iszero(b) || (positive[b] = false)
     end
-    return out
+    return DCConductancePlan(Int(m0), [Int.(c) for c in
+        floatingcomponents], componentof, lift, G0, Y, Float64(voltagescale),
+        dcgroup, positive)
 end
 
 # =====================================================================
@@ -496,6 +544,10 @@ together with the coupling into the zero frequency nodal rows.
   correct: these rows state the physics and say nothing about where the
   potential is measured from.
 - `j`: the injected current.
+- `jscale`: the magnitude of the injection into each component, the sum of
+  the magnitudes of the zero frequency source coefficients `j` sums, which
+  the solvability of a floating component is judged against (see
+  [`dcpinning`](@ref)).
 - `coupling`: `G0 P`, the resistor current each component's voltage drives
   into the nodes, indexed by node with ground dropped.
 
@@ -505,6 +557,7 @@ struct TransportRows{T}
     plan::DCConductancePlan
     Y::SparseMatrixCSC{T,Int}
     j::Vector{T}
+    jscale::Vector{T}
     coupling::SparseMatrixCSC{T,Int}
 end
 
@@ -528,10 +581,10 @@ from a corrected source would count it twice.
 function transportrows(plan::DCConductancePlan, bnm::AbstractVector,
         Nmodes::Integer)
     T = float(real(eltype(plan.reduced)))
-    j = dcsourcecurrent(plan, bnm, Nmodes)
+    j, jscale = dcsourcecurrent(plan, bnm, Nmodes)
     coupling = SparseMatrixCSC{T,Int}(plan.conductance * plan.lift)
     return TransportRows(plan, SparseMatrixCSC{T,Int}(plan.reduced), j,
-        coupling)
+        jscale, coupling)
 end
 
 """
@@ -573,14 +626,14 @@ function dcsolutionfrom(plan::DCConductancePlan, v::AbstractVector)
     for (k, nodes) in enumerate(plan.components), p in nodes
         p > 1 && (nv[p] = v[k])
     end
-    d = plan.conductance * (plan.lift * v)
-    return DCConductanceSolution(phi0 .* nv, d)
+    return DCConductanceSolution(phi0 .* nv)
 end
 
 """
     dcsourcecurrent(plan::DCConductancePlan, bnm, Nmodes)
 
-The direct current injected into each static flux component, validated.
+The direct current injected into each static flux component, validated,
+and the sum of the magnitudes of the source coefficients it sums.
 
 The zero frequency mode is self conjugate, so its source coefficient is real
 by construction; an imaginary part there is not a small direct current but a
@@ -603,17 +656,18 @@ function dcsourcecurrent(plan::DCConductancePlan, bnm::AbstractVector,
         isfinite(b) || throw(ArgumentError(lazy"The zero frequency source at node $(p) is $(b), which is not finite. A direct current drive has to be a finite real current."))
         scale = max(scale, abs(b))
     end
-    tol = sqrt(eps(T))
     j = zeros(T, nc)
+    jscale = zeros(T, nc)
     for (k, nodes) in enumerate(plan.components), p in nodes
         p > 1 || continue
         b = bnm[(p-2)*Nmodes + plan.modeindex]
-        if abs(imag(b)) > tol*max(abs(real(b)), scale)
+        if abs(imag(b)) > DCIMAGTOL*max(abs(real(b)), scale)
             throw(ArgumentError(lazy"The zero frequency source at node $(p) is $(b), which has an imaginary part. The zero frequency mode is self conjugate, so its source is real; an imaginary part there is a source or mode layout error rather than a current, and is refused rather than discarded."))
         end
         j[k] += real(b)
+        jscale[k] += abs(real(b))
     end
-    return j
+    return j, jscale
 end
 
 """
@@ -635,7 +689,7 @@ question and gets a structural answer. A small but nonzero direct current is
 a direct current, and is solved for.
 """
 dcinjected(plan::DCConductancePlan, bnm::AbstractVector, Nmodes::Integer) =
-    any(!iszero, dcsourcecurrent(plan, bnm, Nmodes))
+    any(!iszero, first(dcsourcecurrent(plan, bnm, Nmodes)))
 
 """
     checkjunctiondc(sintd::AbstractArray, junctionbranches, branchnames,
@@ -676,13 +730,15 @@ function checkjunctiondc(sintd::AbstractArray, junctionbranches,
     # coefficient is the average over all of them
     nt = div(length(sintd), max(size(sintd)[end], 1))
     (iszero(nt) || isempty(junctionbranches)) && return nothing
-    flat = reshape(sintd, nt, :)
+    # the mean of each junction where the samples are, so that a device
+    # reads back one value a junction
+    means = tohost(vec(sum(reshape(sintd, nt, :); dims = 1)))
     for k in eachindex(junctionbranches)
         # the reasoning is about the sinusoidal relation, whose current
         # cannot exceed the critical one; a junction given another relation
         # is the user's to reason about
         isnothing(sinusoidal) || sinusoidal[k] || continue
-        f = sum(view(flat, :, k))/nt
+        f = means[k]/nt
         abs(f) < 1 - atol && continue
         b = junctionbranches[k]
         who = join(get(branchnames, b, ["branch $(b)"]), ", ")
@@ -821,6 +877,9 @@ function dcblockdescriptor(sb::StampedScatteringBlock; atol::Real = 1e-10,
                 throw(ArgumentError(lazy"the scattering block $(sb.name) has a complex S(0); a block with no real zero frequency limit has no direct current behavior to stamp. State the limit with the dcmodel keyword if the block has one."))
             end
         end
+        # held to what the block declares, as at every other frequency
+        blk isa LinearizedScattering || statednoise(blk) ||
+            checkdeclaration(blk, sb.name, [0.0], Float64[])
         S0
     else
         # checked for size and passivity when the block was constructed
@@ -1296,6 +1355,14 @@ function dcsubsystemrhs(work::CanonicalWork)
     return b
 end
 
+# the magnitude of the injections each entry of `dcsubsystemrhs` sums
+function dcsubsystemrhsscale(work::CanonicalWork)
+    t = work.transport
+    b = zeros(Float64, length(dcsubsystemindices(work)))
+    b[1:nvoltages(t)] .= t.jscale
+    return b
+end
+
 # The direct current subsystem mixes volts and amperes, and its rows are
 # Kirchhoff sums in one place and constitutive relations in another, so its
 # entries carry the circuit's impedance scale. A rank decision on the raw
@@ -1307,10 +1374,10 @@ end
 # across the reference impedance is `Z0/Lscale` times the current through
 # it, and the first `nc` columns, the average voltages, are multiplied by
 # `voltagescale = Z0/Lscale`. Scaling the rows and the columns to unit
-# infinity norm (two passes) then removes the circuit's own scale from a
-# question whose answer is a structural fact about the circuit. The passes
-# alone do not balance the units: they stop at the first scaling whose
-# rows and columns all have their largest entry at one, and that is one
+# infinity norm (`sweeps` passes) then removes the circuit's own scale
+# from a question whose answer is a structural fact about the circuit. The
+# passes alone do not balance the units: they stop at the first scaling
+# whose rows and columns all have their largest entry at one, and that is one
 # where a row of conductances alone has set its voltage columns there and a
 # row which mixes average voltages with block currents keeps its voltages
 # at the size of the conductances, far below its currents, which can take
@@ -1320,7 +1387,8 @@ end
 # An entry which the scaling takes to zero is dropped, so the pattern of the
 # result is that of its values. The column scaling returned includes the
 # voltages' factor.
-function equilibrate(A::SparseMatrixCSC, nc::Integer, voltagescale::Real)
+function equilibrate(A::SparseMatrixCSC, nc::Integer, voltagescale::Real;
+        sweeps::Integer = 2)
     dr = ones(Float64, size(A, 1))
     dc = ones(Float64, size(A, 2))
     B = copy(A)
@@ -1332,7 +1400,7 @@ function equilibrate(A::SparseMatrixCSC, nc::Integer, voltagescale::Real)
         end
     end
     rmax = zeros(Float64, size(B, 1))
-    for _ in 1:2
+    for _ in 1:sweeps
         fill!(rmax, 0.0)
         for k in eachindex(nz)
             rmax[rv[k]] = max(rmax[rv[k]], abs(nz[k]))
@@ -1416,7 +1484,7 @@ function dccoordinatenames(work::CanonicalWork)
 end
 
 """
-    dcpinning(work::CanonicalWork; maxdense = 64)
+    dcpinning(work::CanonicalWork; maxdense = 64, visibletol = sqrt(eps()))
 
 Return the [`DCPinning`](@ref) a singular direct current subsystem needs,
 `nothing` when it is nonsingular, or throw when it has no solution or an
@@ -1433,44 +1501,98 @@ The subsystem is decided in the units of the block currents, its average
 voltages scaled by the plan's `voltagescale`, and equilibrated (see
 `equilibrate`). It falls into blocks which share no row or column, an
 island on its own or the islands and block currents a chain of blocks
-joins, and each is decomposed alone, by its singular values, or by sparse
-QR when it has more than `maxdense` rows or columns (see `dcnullblocks`).
+joins, each decided alone. A block of average voltages joined by
+resistors of positive conductance is decided by the topology
+([`Subnetworks`](@ref)): one floating in the `dc` groups has its
+indicator as its null vector, and its injections must sum to zero within
+the rounding of their sum (`isnumericallyzero`); a grounded one is
+refused when a component keeps no more than `length eps` of its diagonal
+as its pivot (`keptparts`), where the matrix does not resolve its tie to
+ground. Any other block, one a scattering block's current or a negative
+conductance enters, is decomposed by its singular values, or by sparse QR
+when it has more than `maxdense` rows or columns, at its own tolerance
+(see `dcnullblocks`). An undetermined direction is visible to the rest of
+the circuit when it moves a current of the rows it couples to by more
+than `visibletol` times the largest entry of the block's coupling (one at
+least) and the larger of its row count and the number of directions; the
+refusal names the blocks whose currents the directions move by more than
+`visibletol`.
 """
-function dcpinning(work::CanonicalWork; maxdense::Integer = 64)
+function dcpinning(work::CanonicalWork; maxdense::Integer = 64,
+        visibletol::Real = sqrt(eps()))
     A = dcsubsystem(work)
     size(A, 1) == 0 && return nothing
-    nc, s = nvoltages(work.transport), work.transport.plan.voltagescale
+    plan = work.transport.plan
+    nc, s = nvoltages(work.transport), plan.voltagescale
     B, dr, dc = equilibrate(A, nc, s)
-    blocks, tol = dcnullblocks(B; maxdense)
+    b, bscale = dcsubsystemrhs(work), dcsubsystemrhsscale(work)
+
+    # The parts the subnetworks decide: average voltages alone, joined by
+    # resistors of positive conductance. Their rows are a weighted
+    # Laplacian of the components, with each one's conductance to ground
+    # on its diagonal, so a part is nonsingular when a resistor ties it to
+    # ground, and otherwise has the one null vector of its indicator, on
+    # the left and on the right: the injections into it must balance, to
+    # the rounding of their sum, and one of its components is the
+    # reference of the others. No rank is decided and no null vector
+    # computed, so neither the spread of the conductances nor another part
+    # of the circuit moves the verdict.
+    rows, cols = Int[], Int[]
+    numeric = Tuple{Vector{Int},Vector{Int}}[]
+    for (R, C) in blockcomponents(B)
+        S = isempty(R) ? C : R
+        decided = all(<=(nc), R) && all(<=(nc), C) &&
+            (R == C || (isempty(R) || isempty(C)) && length(S) == 1) &&
+            all(k -> plan.positive[k], S)
+        if !decided
+            push!(numeric, (R, C))
+        elseif iszero(plan.dcgroup[first(S)])
+            checkdcresolution(A, R, plan)
+        else
+            if !isempty(R)
+                # every node of the part's components adds a coefficient
+                nterms = sum(k -> length(plan.components[k]), R)
+                isnumericallyzero(sum(view(b, R)), sum(view(bscale, R)),
+                    nterms) || throw(ArgumentError(DCUNMET))
+                push!(rows, first(R))
+            end
+            isempty(C) || push!(cols, first(C))
+        end
+    end
+    isempty(numeric) && return isempty(rows) ? nothing :
+        DCPinning(sort!(rows), sort!(cols))
+    blocks = dcnullblocks(B, numeric; maxdense)
     k = sum(blk -> size(blk.right, 2), blocks; init = 0)
-    k == 0 && return nothing
+    k == 0 && return isempty(rows) ? nothing :
+        DCPinning(sort!(rows), sort!(cols))
 
     # the left null space: directions in which the equations say nothing, so
-    # a constant side with a component along one of them cannot be met
-    b = dcsubsystemrhs(work) .* dr
-    along = 0.0
-    for blk in blocks
-        isempty(blk.left) && continue
-        along += sum(abs2, transpose(blk.left) * b[blk.rows])
+    # a constant side with a component along one of them cannot be met. A
+    # block is judged against the injections into it alone, the magnitudes
+    # of the source coefficients its constant side sums, whose rounding is
+    # all that can leave a component along such a direction when the
+    # injections balance; a scale taken from the whole circuit would let an
+    # unrelated drive hide an injection with no path
+    be, bescale = b .* dr, bscale .* abs.(dr)
+    unmet = any(blocks) do blk
+        isempty(blk.left) && return false
+        norm(transpose(blk.left) * be[blk.rows]) >
+            max(blk.tol, eps()) * norm(bescale[blk.rows])
     end
-    if sqrt(along) > max(tol, eps()) * max(1.0, norm(b))
-        throw(ArgumentError(lazy"No direct current solution exists: direct current is injected into a subnetwork which has no path carrying it away. The zero frequency mode is the average voltage, so a subnetwork whose average voltage is unconstrained cannot absorb a net current; give it a path to ground, or drive it differentially."))
-    end
+    unmet && throw(ArgumentError(DCUNMET))
 
     # Which of the undetermined directions are gauges: a direction is one
     # only if the rest of the residual cannot see it, `H N = 0`. Anything
     # else is a physical quantity the circuit leaves undetermined, which is
     # refused rather than pinned to one of infinitely many answers.
     H = dccoupling(work) * Diagonal(dc)
-    hs = maximum(abs, nonzeros(H); init = 0.0)
-    gtol = max(hs, 1.0) * max(size(H, 1), k) * sqrt(eps())
     at = zeros(Int, size(H, 1))
-    if any(blk -> dcvisible(H, blk, at, gtol), blocks)
+    if any(blk -> dcvisible(H, blk, at, visibletol), blocks)
         names = dccoordinatenames(work)
         involved = Int[]
         for blk in blocks, (i, c) in enumerate(blk.cols)
             isempty(names[c]) && continue
-            maximum(abs, view(blk.right, i, :); init = 0.0) <= sqrt(eps()) &&
+            maximum(abs, view(blk.right, i, :); init = 0.0) <= visibletol &&
                 continue
             push!(involved, c)
         end
@@ -1486,7 +1608,6 @@ function dcpinning(work::CanonicalWork; maxdense::Integer = 64)
     # picks coordinates the directions move, so the references are
     # independent. Both are done in the equilibrated coordinates, block by
     # block, since a block's null vectors are its own.
-    rows, cols = Int[], Int[]
     for blk in blocks
         kl, kr = size(blk.left, 2), size(blk.right, 2)
         kl > 0 && append!(rows,
@@ -1499,7 +1620,7 @@ function dcpinning(work::CanonicalWork; maxdense::Integer = 64)
     # the references have to leave a nonsingular system, which the two
     # pivoted choices give but do not guarantee jointly
     Bp, _, _ = equilibrate(dcreferenced(A, pn), nc, s)
-    if dcsingular(Bp; maxdense)
+    if dcsingular(Bp, Set(c for (_, C) in numeric for c in C); maxdense)
         error("the direct current references left a singular subsystem, which they must not: this is a bug in `dcpinning`, not a property of the circuit.")
     end
     return pn
@@ -1513,40 +1634,39 @@ struct DCNullBlock
     cols::Vector{Int}
     left::Matrix{Float64}
     right::Matrix{Float64}
+    tol::Float64
 end
 
-# The null spaces of the equilibrated subsystem `B`, block by block, and
-# the rank tolerance they are decided at. The blocks are the connected
-# components of its pattern (see blockcomponents), each decomposed alone,
-# which is the decomposition of the whole: its singular values are the
-# blocks' together, so each block's are held against `maximum(size(B)) eps`
-# times the largest of them all. A block of more than `maxdense` rows or
-# columns, a cascade of blocks say, is factorized by sparse QR at the same
-# tolerance, whose cost grows with its pattern rather than as the cube of
-# its size: the QR sets last the columns whose remaining norm falls below
-# the tolerance, the largest singular value is bounded there by the norms
-# of the block, and the null vectors are the dependent columns solved
-# through the triangle and the trailing columns of `Q`.
-function dcnullblocks(B::SparseMatrixCSC; maxdense::Integer = 64)
-    parts = blockcomponents(B)
+# The null spaces of the equilibrated subsystem `B` on its blocks
+# `parts`, the connected components of its pattern (see blockcomponents),
+# each decomposed alone and its rank decided against its own largest
+# singular value and its own size, `max(m, n) eps smax`, so that nothing
+# beside a block moves its verdict; the block keeps that tolerance. A
+# block of more than `maxdense` rows or columns, a cascade of blocks say,
+# is factorized by sparse QR at its tolerance, whose cost grows with its
+# pattern rather than as the cube of its size: the QR sets last the
+# columns whose remaining norm falls below the tolerance, the largest
+# singular value is bounded there by the norms of the block, and the null
+# vectors are the dependent columns solved through the triangle and the
+# trailing columns of `Q`.
+function dcnullblocks(B::SparseMatrixCSC, parts = blockcomponents(B);
+        maxdense::Integer = 64)
     empty = ((R, C),) -> isempty(R) || isempty(C)
     large = ((R, C),) -> max(length(R), length(C)) > maxdense
     at = zeros(Int, size(B, 1))
-    F = Any[empty(p) ? nothing : large(p) ? B[p[1], p[2]] :
-        svd(densesub!(at, B, p[1], p[2]); full = true) for p in parts]
-    smax = 0.0
-    for f in F
-        f isa SVD && (smax = max(smax, first(f.S)))
-        f isa SparseMatrixCSC && (smax = max(smax, sqrt(opnorm(f, 1)*opnorm(f, Inf))))
-    end
-    tol = smax*maximum(size(B))*eps()
     blocks = DCNullBlock[]
-    for ((R, C), f) in zip(parts, F)
+    for p in parts
+        R, C = p
         m, n = length(R), length(C)
+        f = empty(p) ? nothing : large(p) ? B[R, C] :
+            svd(densesub!(at, B, R, C); full = true)
+        smax = f isa SVD ? first(f.S) : f isa SparseMatrixCSC ?
+            sqrt(opnorm(f, 1)*opnorm(f, Inf)) : 0.0
+        tol = smax*max(m, n)*eps()
         if isnothing(f)
             # a row or a column without an entry, its own null vector
             push!(blocks, DCNullBlock(R, C, Matrix(1.0I, m, m),
-                Matrix(1.0I, n, n)))
+                Matrix(1.0I, n, n), tol))
         elseif f isa SparseMatrixCSC
             q = qr(f; tol)
             r = rank(q)
@@ -1556,39 +1676,48 @@ function dcnullblocks(B::SparseMatrixCSC; maxdense::Integer = 64)
             N[q.pcol, :] = vcat(-X, Matrix(1.0I, n - r, n - r))
             L = zeros(m, m - r)
             L[q.prow, :] = q.Q*vcat(zeros(r, m - r), Matrix(1.0I, m - r, m - r))
-            push!(blocks, DCNullBlock(R, C, L, r == n ? N : Matrix(qr(N).Q)))
+            push!(blocks, DCNullBlock(R, C, L, r == n ? N : Matrix(qr(N).Q), tol))
         else
             r = count(>(tol), f.S)
-            push!(blocks, DCNullBlock(R, C, f.U[:, r+1:end], f.V[:, r+1:end]))
+            push!(blocks, DCNullBlock(R, C, f.U[:, r+1:end], f.V[:, r+1:end], tol))
         end
     end
-    return blocks, tol
+    return blocks
 end
 
 # Whether the null directions of a block move the current at a node: the
 # largest singular value of `H N` over the nodes its columns reach, held
-# against `gtol`. `at` is the work of `densesub!` over the rows of `H`.
+# against `visibletol` times the largest entry of that coupling (one at
+# least) and the larger of the number of those nodes and of the
+# directions, the block's own. `at` is the work of `densesub!` over the
+# rows of `H`.
 function dcvisible(H::SparseMatrixCSC, blk::DCNullBlock, at::Vector{Int},
-        gtol::Real)
+        visibletol::Real)
     isempty(blk.right) && return false
     nodes = Int[]
+    hs = 0.0
     for c in blk.cols, q in nzrange(H, c)
         push!(nodes, rowvals(H)[q])
+        hs = max(hs, abs(nonzeros(H)[q]))
     end
     isempty(nodes) && return false
-    G = densesub!(at, H, sort!(unique!(nodes)), blk.cols)*blk.right
+    unique!(sort!(nodes))
+    gtol = max(hs, 1.0)*max(length(nodes), size(blk.right, 2))*visibletol
+    G = densesub!(at, H, nodes, blk.cols)*blk.right
     return any(>(gtol), svdvals(G))
 end
 
 # Whether the equilibrated subsystem `B` is singular, block by block: a
 # block with more rows than columns or fewer is, and so is one whose
-# smallest singular value is at most `maximum(size(B)) eps`, or, beyond
+# smallest singular value is at most its size times `eps`, or, beyond
 # `maxdense` rows, one whose sparse QR finds a column below that norm.
-function dcsingular(B::SparseMatrixCSC; maxdense::Integer = 64)
-    tol = maximum(size(B))*eps()
+# With `only`, the blocks without one of its columns are left out.
+function dcsingular(B::SparseMatrixCSC, only = nothing; maxdense::Integer = 64)
     at = zeros(Int, size(B, 1))
     for (R, C) in blockcomponents(B)
+        isnothing(only) || isempty(C) || any(in(only), C) || continue
         length(R) == length(C) || return true
+        tol = length(C)*eps()
         singular = length(C) > maxdense ?
             rank(qr(B[R, C]; tol)) < length(C) :
             minimum(svdvals(densesub!(at, B, R, C))) <= tol
@@ -1596,6 +1725,26 @@ function dcsingular(B::SparseMatrixCSC; maxdense::Integer = 64)
     end
     return false
 end
+
+# Refuses a grounded part of the direct current subsystem, the rows and
+# columns `R` of the conductance between components, whose tie to ground
+# its diagonal does not resolve: the pivot a component keeps in the
+# `L D L'` factorization of the part (`keptparts`) is its conductance to
+# ground with the components before it joined, and where that is within
+# the rounding of the diagonal, `length(R) eps` of it, the matrix is that
+# of a floating part and its voltage is the rounding's. Local to the part.
+function checkdcresolution(A::SparseMatrixCSC, R::Vector{Int}, plan)
+    kept = keptparts(A[R, R])
+    for (i, part) in enumerate(kept)
+        part > length(R)*eps() && continue
+        nodes = sum(k -> count(>(1), plan.components[k]), R)
+        throw(ArgumentError(lazy"The direct current network ties a subnetwork of $(nodes) nodes to ground through a conductance below the rounding of the conductances within it (a node keeps the part $(max(part, 0.0)) of its conductance); its average voltage is not resolved in double precision. Give it a stronger path to ground or none."))
+    end
+    return nothing
+end
+
+# the refusal of a direct current injected where nothing carries it away
+const DCUNMET = "No direct current solution exists: direct current is injected into a subnetwork which has no path carrying it away. The zero frequency mode is the average voltage, so a subnetwork whose average voltage is unconstrained cannot absorb a net current; give it a path to ground, or drive it differentially."
 
 # =====================================================================
 # The direct current block as a matrix.

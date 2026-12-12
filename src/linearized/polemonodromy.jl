@@ -2,8 +2,12 @@
 # linearized dynamics over one pump period, which the transient's tangent
 # carries along one recorded period of the orbit.
 
+# The largest first-order error bound, relative to it, with which a
+# multiplier of the period map is resolved (see Monodromy).
+const MULTIPLIERTOL = 0.03
+
 """
-    Monodromy(; steps = 64, nev = 10, backend = CPU())
+    Monodromy(; steps = 64, nev = 10, backend = CPU(), multipliertol = 0.03)
 
 Find the least damped modes of a periodic operating point with
 [`hbstability`](@ref). The method forms a dense period map, computes all
@@ -13,7 +17,10 @@ selected mode has one frequency representative rather than the aliases
 returned by a harmonic polynomial search.
 
 The HB orbit initializes [`transientsolve`](@ref), which records one pump
-period `T` in `steps` Gauss–Legendre steps. [`transienttangent`](@ref)
+period `T` in `steps` steps of [`LobattoIIIA`](@ref), and the record's junction
+phases are then replaced by the orbit's own at the same stage times, so
+that the linearization is about the orbit even where a free transient
+would leave it, as it does an unstable one. [`transienttangent`](@ref)
 then propagates the constrained circuit perturbations: node fluxes and
 rates, rational-block states, and outgoing-wave histories of transmission
 lines. The map satisfies `δx(T) = M*δx(0)`; its eigenvalues are multipliers
@@ -25,6 +32,42 @@ block whose direct term is such a block, and uniform flux gauge
 directions are removed. This is a circuit state/history map, not a
 scattering matrix. Pumped blocks convert fully on, independent of their
 startup `envelope`, as they do in harmonic balance.
+
+A multiplier is resolved where its error is a small part of it. The
+error of the map as formed is measured, entry by entry, by forming it a
+second time from rescaled directions, whose roundings differ, which
+doubles the propagation; with the eigensolve's own, eps times the norm
+of the balanced map, it gives each multiplier `μ` with right and left
+vectors `x` and `y` the first-order bound
+`(|y|' E |x| + eps*norm(M, 1)*norm(y)*norm(x))/|y' x|`, and the
+multiplier is resolved where the bound is under `multipliertol` of
+`|μ|`, 0.03 by default. The bound is of first order, and the perturbed
+zeros of a defective block, as the history of a line whose waves die
+within a few periods makes, have bounds of their own size, as have
+multipliers which are the map's roundoff: both are counted in
+`infinite`, not returned. A smaller `multipliertol` asks more of a
+multiplier; one is the bound itself.
+
+The unresolved multipliers are modes damped beyond the period's
+precision only where none can reach the unit circle within its bound:
+its magnitude and its bound together for one tested. Those within the
+eigensolve's error of zero have no bound of their own, a cluster of them
+in a map far from normal moving by far more than that error: they are
+held by a circle about zero on which no map within the errors of the
+eigensolve and of the map as formed, by norm, has a multiplier, found on
+the smallest singular values of the shifted map along it (its
+pseudospectrum), and where no such circle is found below the unit circle,
+or below the smallest of `nev` chosen modes, their reach is infinite.
+Beside a multiplier above `1/eps`, whose roundoff hides every multiplier
+below `eps` times it, one can reach the unit circle: it may be a growing
+mode, and the result is converged only where it holds `nev` modes, each
+above every unresolved one, as `nev = 1` holds the dominant mode. The
+largest such reach is recorded in `searches` as `unresolvedreach`. The
+map does not resolve those modes; a polynomial method finds them in a
+circuit without exact delays or [`LaplaceResponse`](@ref) models,
+`DenseSpectrum()` all of them or `ShiftInvert(shifts)` those nearest each
+shift, and in one with them `ContourIntegral(center, radius)` finds those
+inside its circle alone.
 
 For each selected eigenvector, propagation and Fourier analysis of its
 periodic part choose a dominant-frequency representative of `log(μ)/T`
@@ -41,15 +84,29 @@ Refine both the HB orbit's harmonics and `steps`. `rateerrors` estimates
 each rate's timestep error from the selected modes propagated through a
 period of twice the steps: the refined map projected onto them, which
 follows their mixing among themselves, gives each mode's change of rate,
-scaled by 16/15 to the coarse map's error at the rule's fourth order. It
+scaled to the coarse map's error at the rule's fourth order, by 16/15,
+and `frequencyerrors` the same of each frequency, from the change of
+its multiplier's phase. A mode whose phase moves by more than the phase
+itself, as an alias of a frequency the steps do not resolve moves with
+them, or which no one refined mode continues, is not resolved: its
+errors are `Inf` and the result is not converged. The estimate
 is not a certified bound: mixing with modes beyond `nev` is not followed,
-and a map too coarse for its error to fall as the fourth power of the
-step can have more error than its estimate. Compare solves at increasing
+and a map too coarse for its error to fall with the rule's order can
+have more error than its estimate. Compare solves at increasing
 `steps`, and at a larger `nev` where modes crowd, before deciding the
-sign of a small rate. The Gauss–Legendre rule is not L-stable: decay much
-faster than a step can appear as slow discrete decay. Resolve the
-circuit's fast decays as well as its high frequencies. Delay-history
-interpolation also adds error.
+sign of a small rate. The Lobatto IIIA rule is not L-stable: decay much
+faster than a step can appear as slow discrete decay, and growth as slow
+growth, since the rule's multiplier of a step `h` at a rate `s` is its
+multiplier at `12/(h^2*s)`. Resolve
+the circuit's fast decays and growths as well as its high frequencies. Delay-history interpolation
+also adds error. A map past the floating point range, as a mode growing
+by more than `floatmax()` over the period makes it, holds no multipliers
+and is refused; a refined map past it leaves the rate errors `Inf`.
+
+The map is propagated on the circuit's [`transientproblem`](@ref), which
+refuses a group of nodes whose capacitors the equations do not resolve
+in time, as a DC block far larger than the capacitance behind it makes;
+a smaller block or more capacitance at the node is accepted.
 
 `backend` selects propagation and the dense eigensolve:
 
@@ -58,11 +115,27 @@ interpolation also adds error.
   threads.
 - `CUDABackend()` requires CUDA.jl and CUDSS.jl, and a CUDA runtime
   with cuSOLVER 11.7.1 or newer for its `geev`, which CUDA.jl's wrapper
-  checks at the eigensolve. The device computes all right vectors and
-  obtains selected left vectors from their basis, each checked against
-  its residual; a singular or ill-conditioned basis falls back to the
-  CPU's Schur vectors. Balancing, selection, orbit initialization, and
-  constraint setup stay on the host.
+  checks at the eigensolve. The record and the tangents run on the
+  device. The map is assembled on the host from the tangents' final
+  states, copied there a chunk of directions at a time, and its gauge
+  shares, rate constraints and balancing are taken there, always: that
+  work is a small part of a call beside the tangents and the
+  eigensolve, and the eigensolve's selection and the profiles read the
+  map there. The device computes every multiplier and right vector with
+  `geev`, and the chosen modes' left vectors from the inverse of the
+  right ones. Where those fail their backward error, as they do where a
+  defective block, as a line's history makes, leaves the right vectors
+  singular together, a second `geev`, of the
+  transposed map, gives them, each paired with its right vector by
+  their cosine among the multipliers within the eigensolve's error of
+  it. Where those fail too, the map is refused with an error that names
+  `backend = CPU()`. `searches` records which rung gave the vectors
+  (`eigenvectors`, `:inverse` or `:transpose`; `:schur` on the host).
+  The certificate of the multipliers near zero runs on the host, on the
+  Hessenberg form of the balanced map, whenever it runs: its points are
+  many small solves in sequence, which the host takes faster than a
+  device's factorization of the shifted map at each point. Orbit
+  initialization and constraint setup stay on the host.
 
 For map dimension `d`, storage is `O(d^2)` and the dense eigensolve is
 `O(d^3)` even for small `nev`. Reducing `nev` saves selected-vector and
@@ -78,12 +151,109 @@ struct Monodromy{B<:Backend}
     steps::Int
     nev::Int
     backend::B
+    multipliertol::Float64
 end
-function Monodromy(; steps::Integer = 64, nev::Union{Integer,Symbol} = 10, backend::Backend = CPU())
+function Monodromy(; steps::Integer = 64, nev::Union{Integer,Symbol} = 10, backend::Backend = CPU(),
+        multipliertol::Real = MULTIPLIERTOL)
     steps >= 1 || throw(ArgumentError("steps must be positive."))
     count = nev === :all ? typemax(Int) : nev isa Integer ? Int(nev) : 0
     count >= 1 || throw(ArgumentError("nev is a positive integer or :all."))
-    return Monodromy(Int(steps), count, backend)
+    0 < multipliertol <= 1 || throw(ArgumentError("multipliertol lies above zero and at most at one."))
+    return Monodromy(Int(steps), count, backend, Float64(multipliertol))
+end
+
+# The junction phases a record `sol` of one period holds at its steps'
+# stages, overwritten by those of the harmonic balance orbit `nonlinear` at the same times, so that a tangent
+# along the record is linearized about the orbit: the junctions'
+# relations are all the tangent reads of the trajectory. The orbit's node
+# fluxes are its Fourier series, with the direct voltage the solution
+# holds apart, as `orbitstate` takes them at time zero.
+function orbitphases!(sol::TransientSolution, nonlinear::NonlinearHB)
+    p = sol.problem
+    isnothing(sol.phases) && return sol
+    modes = nonlinear.modes
+    F = reshape(initialguess(nonlinear.nodeflux), length(modes), :)
+    w = collect(Float64, nonlinear.w)
+    f = [sum(mode .* w) for mode in modes]
+    weight = [all(iszero, mode) ? 1.0 : 2.0 for mode in modes]
+    dc = isnothing(nonlinear.dcnodevoltage) ? zeros(p.Nnodal) : real.(initialguess(nonlinear.dcnodevoltage)) ./ phi0
+    RJ = p.RJ[:, 1:p.Nnodal]
+    # each junction's phase in every mode, and its direct rate
+    G = weight .* (F*transpose(RJ))
+    gdc = RJ*dc
+    phase(t) = vec(sum(real.(G .* cis.(f .* t)); dims = 1)) .+ gdc .* t
+    c = rulecoefficients(sol.method).c
+    h = sol.dt
+    phases = Array(sol.phases)
+    for k in 1:length(sol.times) - 1, i in eachindex(c)
+        phases[:, i, k + 1] .= phase(sol.times[k] + c[i]*h)
+    end
+    copyto!(sol.phases, phases)
+    return sol
+end
+
+# The completion of a direction of the period map along the left null
+# space of the capacitance at the record's start: the step carries the
+# capacitive current of its start, which the tangent forms from the
+# residual of the start's equations (see `tangentstart!`), so a direction
+# whose auxiliary fluxes and rates do not meet the equations without
+# capacitance would start a current the record never carries. Those
+# equations are the rows the capacitance leaves empty and the sums over
+# its islands (see `capacitiverange`), a row or an island a line reaches
+# left to the step, and with them the perfect couplings' constraints
+# differentiated, `H v = 0`, along the combinations the rates of that
+# null space reach, as the step's pivots read them (see `CoupledPivots`).
+# The auxiliary fluxes and the rates along the null space are solved for,
+# the rates' other part kept, in the least squares of the smallest norm,
+# from the node fluxes, the rates' other part and the blocks' states, the
+# junctions linearized at the record's initial state. The returned function completes the
+# columns of `W`, `(d + history, ncol)`, in place.
+function algebraiccompletion(sys::TransientSystem, sol, n::Int, nn::Int, nz::Int)
+    p = sys.problem
+    C, G, L = hostsparse(sys.C), hostsparse(sys.G), hostsparse(sys.L)
+    cr = capacitiverange(p)
+    lined = isempty(p.lines) ? falses(n) : vec(sum(abs, hostsparse(sys.lineinjection); dims = 2)) .> 0
+    # the left null space of the capacitance, orthonormal columns
+    zero = filter(i -> !lined[i], cr.zero)
+    islands = filter(island -> !any(lined[island]), cr.islands)
+    isempty(zero) && isempty(islands) && return W -> W
+    N = hcat(sparse(zero, eachindex(zero), ones(length(zero)), n, length(zero)),
+        sparse([i for island in islands for i in island], [k for (k, island) in enumerate(islands) for _ in island],
+            [1/sqrt(length(island)) for island in islands for _ in island], n, length(islands)))
+    x0 = vec(Array(sol.initialflux))[1:n]
+    RJ = hostsparse(sys.RJ)
+    K = L + transpose(RJ)*Diagonal(Array(sys.lmolj) .* derivativeat(hostrelations(sys.relations), RJ*x0))*RJ
+    blocks = zeros(n, nz)
+    cp = sys.collocation.coupling
+    if nz > 0 && !isnothing(cp)
+        w = modulationweights!(ones(length(cp.terms)), p, cp, first(sol.times))
+        blocks = Matrix(hostsparse(sys.blockscatter)*sum(w[j] .* cp.Cblk[j] for j in eachindex(cp.terms)))
+    end
+    Nt = sparse(transpose(N))
+    A = hcat(Matrix(Nt*K), Matrix(Nt*G), -(Nt*blocks))
+    # the constraints differentiated, along the range of `H N`: those
+    # whose combination the null space does not reach hold the rates
+    # with capacitance, which the map's rate constraints deflate
+    H = Matrix(couplingconstraints(p, L))
+    if size(H, 1) > 0
+        F = svd(H*N; full = true)
+        H = transpose(F.U[:, 1:count(>(sqrt(eps())*maximum(F.S; init = 0.0)), F.S)])*H
+    end
+    A = vcat(A, hcat(zeros(size(H, 1), n), H, zeros(size(H, 1), nz)))
+    aux = nn + 1:n
+    rates = n .+ (1:n)
+    Fu = qr(hcat(A[:, aux], A[:, rates]*N), ColumnNorm())
+    known = vcat(1:nn, rates, 2n .+ (1:nz))
+    Aknown = A[:, known]
+    na = length(aux)
+    return function (W)
+        V = view(W, rates, :)
+        V .-= N*(Nt*V)
+        u = -(Fu \ (Aknown*view(W, known, :)))
+        W[aux, :] .= view(u, 1:na, :)
+        V .+= N*view(u, na + 1:size(u, 1), :)
+        return W
+    end
 end
 
 # The poles of a pumped circuit from its period map (see Monodromy). `sys`
@@ -102,10 +272,12 @@ end
 # error biases the estimate where it nears the step's own error in a
 # rate, which in a weakly damped mode is far below the step's error in
 # its frequency, and twice the six of the lines' own read keep it below
-# that in a mode the steps resolve.
+# that in a mode the steps resolve; `rescale` is the factor of the
+# directions the map is formed from a second time, no power of two, so
+# that its roundings are others than the first's.
 function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, nonlinear,
         sys::HBPoleSystem, H::Int, factorization; chunk::Int = 16, devicechunk::Int = 1024,
-        tracking::Float64 = 0.5, ruleorder::Int = 4, points::Int = 12)
+        tracking::Float64 = 0.5, ruleorder::Int = orderof(LobattoIIIA()), points::Int = 12, rescale::Float64 = 3.0)
     omega, scale = sys.pumpfrequency, sys.scale
     T = 2pi/omega
     N = method.steps
@@ -115,7 +287,7 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
         lazy"the profiles' $(2H + 1) harmonics, Nmodulationharmonics = ($(H),), need as many samples of the period, and Monodromy(steps = $(N)) takes $(N); give steps >= $(2H + 1) or fewer harmonics."))
     # the transient of the operating point, its pumped blocks converting
     # as harmonic balance and the polynomial take them, always on
-    p = alwayson(transientproblem(psc, circuitdefs; sources = isnothing(nonlinear) ? TransientSource[] : orbitsources(psc, nonlinear)))
+    p = alwayson(transientproblem(psc, circuitdefs; sources = isnothing(nonlinear) ? TransientSource[] : orbitsources(nonlinear)))
     # a step reads a line's accepted history only
     for line in p.lines
         line.delay >= T/N || throw(ArgumentError(
@@ -131,14 +303,17 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     # their factorization: the host's, or on a device the device's.
     function record(steps)
         shared = TransientReuse()
-        stepped = transientsystem(shared, p, T/steps, GaussLegendre(), CPU(), factorization)
+        stepped = transientsystem(shared, p, T/steps, LobattoIIIA(), CPU(), factorization)
         state = isnothing(nonlinear) ? transientstate(p) :
             projectedstate(orbitstate(p, nonlinear; dt = T/steps), stepped, 0.0)
         fact = host ? factorization : transientfactorization(backend)
         recorded = host ? shared : TransientReuse()
-        solved = transientsolve(p, (0.0, T); dt = T/steps, method = GaussLegendre(), record = :phases,
+        solved = transientsolve(p, (0.0, T); dt = T/steps, method = LobattoIIIA(), record = :phases,
             initialstate = state, factorization = fact, backend, reuse = recorded)
-        return (; constraints = stepped, system = host ? stepped : transientsystem(recorded, p, T/steps, GaussLegendre(), backend, fact),
+        # the tangent is taken about the orbit itself, which a free
+        # transient leaves along an unstable direction within the period
+        isnothing(nonlinear) || orbitphases!(solved, nonlinear)
+        return (; constraints = stepped, system = host ? stepped : transientsystem(recorded, p, T/steps, LobattoIIIA(), backend, fact),
             sol = solved, factorization = fact)
     end
     rec = record(N)
@@ -162,17 +337,10 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     # one; the map on the quotient by those directions sets them aside:
     # each subnetwork's first node is not propagated, and its share is
     # taken out of every image.
-    floating = [component .- 1 for component in
-        calcstaticfluxcomponents(psc.componenttypes, psc.nodeindices, p.matrices.vvn, psc.Nnodes)]
+    floating = stategroups(p.subnetworks.inductive)
     dynamic = vcat(setdiff(1:nn, first.(floating)), n .+ (1:nn), 2n .+ (1:nz), d .+ (1:nw))
     nq = length(p.portimpedances)
-    # Along a linear algebraic direction which no junction and no source
-    # touches, the rule keeps the constraint's residual `Zc L x` as it is
-    # (see `InvariantRate`), so a starting flux off the constraint would
-    # come back as a multiplier of one, a pole at zero of roundoff's sign.
-    # The orbit and every mode about it meet the constraint, and the
-    # starting fluxes are projected onto it; those directions map to zero.
-    # So too the rule keeps, or nearly, the residual of a constraint on the
+    # The rule keeps, or nearly, the residual of a constraint on the
     # rates of nodes with capacitance and the blocks' states, which an
     # ideal block, or a rational or a pumped block whose direct term is
     # one, ties (see `rateconstraints`): its multiplier is deflated from
@@ -180,15 +348,22 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     # pivot, from the others, whose directions then map to zero, and every
     # direction carried after that, a mode's, has its pivots read so first
     # (see `deflaterates!`).
+    # The perfect couplings' constraints on the node fluxes, `h phi = 0`
+    # (see `couplingconstraints`), the rule keeps as it keeps an algebraic
+    # direction's, and a starting flux off them would come back as
+    # multipliers near one: the starting fluxes are projected onto them
+    # first, before the algebraic directions are read from them, and
+    # those directions map to zero; their rates are deflated with the
+    # other rate constraints.
     pivots = Ref((; piv = Int[], X = zeros(0, 0)))
+    coupled = orthonormalcolumns(Matrix(transpose(couplingconstraints(p, p.L)[:, 1:nn])))
+    complete! = algebraiccompletion(rec.constraints, rec.sol, n, nn, nz)
     function constrained!(W, rec)
-        ir = rec.constraints.invariant
-        if !isnothing(ir)
-            X = W[1:n, :]
-            readinvariantrate!(X, X, ir, invariantratework(ir, CPU(), n, size(W, 2)))
-            W[1:n, :] .= X
+        if size(coupled, 2) > 0
+            X = view(W, 1:nn, :)
+            X .-= coupled*(transpose(coupled)*X)
         end
-        return readpivots!(W, dynamic, pivots[])
+        return complete!(readpivots!(W, dynamic, pivots[]))
     end
     # the tangent of the directions `W` along the record `rec`, its final
     # states stacked on the host, on the record's system, which each
@@ -203,7 +378,7 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
         waves = nw == 0 ? nothing : reshape(history.into*W[d+1:D, :], nl2, history.npre, ncol)
         t = transienttangent(rec.sol, zeros(nq, length(rec.sol.times), ncol);
             initialstate = (W[1:n, :], W[n+1:2n, :], waves, W[2n+1:d, :]), factorization = rec.factorization,
-            reuse, outputsink = discard, statesink)
+            reuse, outputsink = discard, statesink, stephistory = true)
         return vcat(Array(t.finalflux), Array(t.finalrate),
             isnothing(t.finalstates) ? zeros(0, ncol) : Array(t.finalstates),
             nw == 0 ? zeros(0, ncol) : history.from*reshape(Array(t.finalwaves), :, ncol))
@@ -217,7 +392,7 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     function images!(out, columns, rec, history)
         slices = chunkranges(size(out, 2), width)
         runchunks(batchchunks(backend, length(slices))) do _, range
-            reuse = TransientReuse(rec.system, nothing, nothing, nothing, nothing, nothing)
+            reuse = TransientReuse(rec.system, nothing, nothing, nothing, nothing)
             for ch in view(slices, range)
                 E = zeros(D, length(ch))
                 E[dynamic, :] .= columns(ch)
@@ -245,6 +420,18 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
         return E
     end
     M = images!(zeros(nd, nd), unit, rec, history)
+    # The error of the map as formed, entry by entry: its difference from
+    # the map of the same directions rescaled, which is the same map but
+    # for the rounding of every step. In coordinates of very different
+    # scales, as the lines' history beside the fluxes, it is many orders
+    # above the eigensolve's own error, which the multipliers' bounds
+    # count with it (see `mapchoose`).
+    formed = abs.(images!(zeros(nd, nd), ch -> rescale .* unit(ch), rec, history) ./ rescale .- M)
+    # A map past the floating point range, as a mode growing by more than
+    # floatmax() over the period carries a unit direction, holds no
+    # multipliers to find.
+    all(isfinite, M) && all(isfinite, formed) || throw(ArgumentError(
+        lazy"the period map of Monodromy(steps = $(N)) overflows: a perturbation grows past floatmax() within the period of $(T) s, as a mode growing at more than log(floatmax())/T = $(log(floatmax(Float64))/T) s⁻¹ makes it. Find the poles with DenseSpectrum() or ShiftInvert(shifts), or, with exact delays or LaplaceResponse models, those inside a circle with ContourIntegral(center, radius)."))
     place = zeros(Int, D)
     place[dynamic] .= 1:nd
     # The rate of a node without capacitance, whose column of the
@@ -256,18 +443,24 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     # column toward the end of the floating point range and carry the
     # roundoff of a vector's component there into the whole vector.
     for i in 1:nn
-        all(iszero, view(nonzeros(p.C), nzrange(p.C, i))) && (M[:, place[n + i]] .= 0.0)
+        all(iszero, view(nonzeros(p.C), nzrange(p.C, i))) || continue
+        M[:, place[n + i]] .= 0.0
+        formed[:, place[n + i]] .= 0.0
     end
     # the constraints on the rates and the states at the record's start,
     # over their places among the dynamic coordinates
     deflation = deflaterates!(M, rateconstraints(p, first(rec.sol.times)), place[vcat(n .+ (1:nn), 2n .+ (1:nz))])
     pivots[] = deflation.pivots
+    # the deflated map's error: each pivot's column spread as the
+    # deflation spreads the column itself
+    isempty(deflation.pivots.piv) || (formed .+= formed[:, deflation.pivots.piv]*abs.(deflation.pivots.X))
     # Every multiplier, and the right and left vectors of the `nev`
     # largest the eigensolve resolves, with their conditions, on the
-    # backend (see `mapeigen!`): a multiplier is resolved where it exceeds
-    # its error bound, and the others are the algebraic node rates and the
-    # modes damped beyond a period's precision.
-    eig = mapeigen!(M, method.nev, backend)
+    # backend (see `mapeigen!`): a multiplier is resolved where its error
+    # bound is a small part of it, and the others are the algebraic node
+    # rates, the modes damped beyond a period's precision and the zeros
+    # of the map which its error has moved.
+    eig = mapeigen!(M, method.nev, backend, formed, method.multipliertol)
     values, selected, VR, VL, column = eig.values, eig.selected, eig.right, eig.left, eig.column
     wi = imag.(values)
     count = length(selected)
@@ -279,15 +472,17 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     end
     # each multiplier's error bound relative to it, which bounds the error
     # of the pole's real part by itself over the period
-    residuals = eps() .* eig.norm1 ./ eig.conditions ./ abs.(values[selected])
+    residuals = eig.bounds
     # the error of the steps in each selected rate, from the selected modes
     # carried through the period in twice the steps (see `rateerrors`):
     # the real and imaginary parts are carried, the columns of `VR`, a
     # complex pair's once, a line's history resampled at the finer step and
     # read back at the coarser one's columns
-    errors = count == 0 ? zeros(0) : rateerrors(values, selected, VR, VL, column, eig.scale,
-        projectrates!(images!(zeros(nd, size(VR, 2)), ch -> VR[:, ch], record(2N), maps(2)), deflation.projector),
-        residuals, T; tracking, order = ruleorder)
+    refinement = count == 0 ? (; rates = zeros(0), frequencies = zeros(0), continued = falses(0)) :
+        rateerrors(values, selected, VR, VL, column, eig.scale,
+            projectrates!(images!(zeros(nd, size(VR, 2)), ch -> VR[:, ch], record(2N), maps(2)), deflation.projector),
+            residuals, T; tracking, order = ruleorder)
+    errors = refinement.rates
     # Each mode over the period, the modes in chunks of at most `chunk`
     # directions, their real and imaginary parts, whose samples hold no
     # more than the map does, the same whatever the threads, which share
@@ -298,7 +493,7 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     jb = sys.junctionbranches
     Rj = p.matrices.Rbnm[jb, :]
     nj = length(jb)
-    modechunk = max(1, min(count, width ÷ 2, D^2 ÷ max(1, 2N*(nn + nj + nz + nl2))))
+    modechunk = max(1, min(count, width ÷ 2, D^2 ÷ max(1, 2N*(2nn + nj + nz + nl2))))
     groups = chunkranges(count, modechunk)
     # the profiles' harmonics, in the order the other methods give them
     modes = calcfreqsdft((H,)).modes
@@ -306,20 +501,19 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     voltage, flux = zeros(ComplexF64, m, nn, count), zeros(ComplexF64, m, nj, count)
     poles, edges, stateedges = zeros(ComplexF64, count), zeros(count), zeros(count)
     # The block states in the units the polynomial gives them, balanced
-    # as `polebalanced` balances each one's inputs over the frequency scale
-    # against its outputs, every output of a pumped block counted, and
-    # scaled by `Lscale`, and the waves leaving the line ports in the
-    # voltage they carry, `sqrt(Z) a`, over the frequency scale: a mode's
-    # states and waves then compare with its node voltages and junction
-    # fluxes as in the polynomial, whatever the scale of a block's
-    # realization, and a mode is internal to its blocks and lines where
-    # those are the eigensolve's roundoff beside its states and waves over
-    # the period (see `INTERNALFRACTION`).
+    # as `polebalanced` balances each one's terms, every output of a
+    # pumped block counted, and scaled by `Lscale`, and the waves leaving
+    # the line ports in the voltage they carry, `sqrt(Z) a`, over the
+    # frequency scale: a mode's states and waves then compare with its
+    # node voltages and junction fluxes as in the polynomial, whatever the
+    # scale of a block's realization, and a mode is internal to its blocks
+    # and lines where those are the eigensolve's roundoff beside its states
+    # and waves over the period (see `INTERNALFRACTION`).
     statescale = ones(nz)
     for b in p.blocks
         isempty(b.A) && continue
         outputs = vcat(b.C, (m.C for m in b.modulations)...)
-        statescale[b.zbase .+ (1:size(b.A, 1))] .= p.Lscale ./ statebalance(b.B, outputs, scale)
+        statescale[b.zbase .+ (1:size(b.A, 1))] .= p.Lscale ./ statebalance(b.A, b.B, outputs, scale)
     end
     wavescale = [sqrt(line.Z) for line in p.lines for _ in 1:2]
     internal = zeros(Bool, count)
@@ -327,7 +521,7 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     # a device's samples, copied to the host
     onhost(a) = host ? a : Array(a)
     runchunks(batchchunks(backend, length(groups))) do _, range
-        reuse = TransientReuse(rec.system, nothing, nothing, nothing, nothing, nothing)
+        reuse = TransientReuse(rec.system, nothing, nothing, nothing, nothing)
         for js in view(groups, range)
             nc = length(js)
             # the real and imaginary parts of each mode, side by side
@@ -335,10 +529,12 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
             Wc[:, 1:2:end] .= real.(W[:, js])
             Wc[:, 2:2:end] .= imag.(W[:, js])
             rates, fluxes, states, waves = zeros(nn, 2nc, N), zeros(nj, 2nc, N), zeros(nz, 2nc, N), zeros(nl2, 2nc, N)
+            nodefluxes = zeros(nn, 2nc, N)
             function sink(k, x, v, z, a)
                 k <= N || return nothing
                 rates[:, :, k] .= onhost(view(v, 1:nn, :))
-                fluxes[:, :, k] .= Rj*onhost(view(x, 1:nn, :))
+                nodefluxes[:, :, k] .= onhost(view(x, 1:nn, :))
+                fluxes[:, :, k] .= Rj*view(nodefluxes, :, :, k)
                 isnothing(z) || (states[:, :, k] .= onhost(z))
                 isnothing(a) || (waves[:, :, k] .= wavescale .* onhost(a))
                 return nothing
@@ -356,11 +552,17 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
                 content = vec(sum(abs2, V ./ scale; dims = 1)) .+ vec(sum(abs2, J; dims = 1))
                 statecontent = vec(sum(abs2, Z .* statescale; dims = 1)) .+ vec(sum(abs2, coefficients(waves) ./ scale; dims = 1))
                 internal[j] = sqrt(sum(content)) <= INTERNALFRACTION*sqrt(sum(statecontent))
+                # a flux held in a loop of inductors, constant, whose node
+                # voltages and junction fluxes are the eigensolve's roundoff
+                # beside its node fluxes: placed by those, at zero frequency,
+                # its profile zero
+                nodecontent = vec(sum(abs2, phi0 .* coefficients(nodefluxes); dims = 1))
+                held = !internal[j] && sqrt(sum(content)) <= INTERNALFRACTION*sqrt(sum(nodecontent))
                 # a real multiplier's mode is real, its content the same at
                 # a harmonic and at that harmonic's mirror across zero
                 # frequency, and its pole is placed at the nonnegative
                 # frequency of the two, whatever the roundoff between them
-                weight = internal[j] ? statecontent : content
+                weight = internal[j] ? statecontent : held ? nodecontent : content
                 harmonic(i) = i - 1 <= N ÷ 2 ? i - 1 : i - 1 - N
                 candidates = filter(i -> !realmode[j] || imag(lambda[j]) + harmonic(i)*omega >= 0, 1:N)
                 nstar = harmonic(candidates[argmax(view(weight, candidates))])
@@ -368,7 +570,7 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
                 window = [mod(nstar + only(mode), N) + 1 for mode in modes]
                 edge = [abs(only(mode)) == H for mode in modes]
                 total = sum(content[window])
-                if !internal[j] && total > 0
+                if !internal[j] && !held && total > 0
                     voltage[:, :, j] .= transpose(V[:, window]) ./ sqrt(total)
                     flux[:, :, j] .= transpose(J[:, window]) ./ sqrt(total)
                     edges[j] = H > 0 ? sum(content[window[edge]])/total : 0.0
@@ -380,10 +582,21 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
         return nothing
     end
     order = poleorder(poles)
+    # The unresolved multipliers are modes damped beyond the period's
+    # precision where none can reach the unit circle within its bound.
+    # Where one can, it may be a growing mode, as beside a multiplier
+    # above 1/eps, whose roundoff hides every one below eps times it: the
+    # result is converged only where it holds `nev` modes, every one above
+    # the unresolved. A selected mode the finer map does not continue (see
+    # `rateerrors`) is not resolved either.
+    least = minimum(k -> abs(values[k]), selected; init = Inf)
+    uncontinued = sum(!, refinement.continued; init = 0)
+    converged = (eig.reach < 1 || (count == method.nev && eig.reach < least)) && uncontinued == 0
     searches = NamedTuple[(; steps = N, period = T, multipliers = nd - eig.unresolved, tested = eig.tested,
-        gauge = length(floating), history = nw)]
-    return HBStabilityResult(poles[order], residuals[order], errors[order], edges[order], voltage[:, :, order], flux[:, :, order],
-        modes, String.(psc.nodenames[2:end]), copy(jb), zeros(Int, count), searches, true,
+        gauge = length(floating), history = nw, unresolvedreach = eig.reach, eigenvectors = eig.rung, uncontinued)]
+    return HBStabilityResult(poles[order], residuals[order], errors[order], refinement.frequencies[order], edges[order],
+        voltage[:, :, order], flux[:, :, order],
+        modes, String.(psc.nodenames[2:end]), copy(jb), zeros(Int, count), searches, converged,
         eig.unresolved, 0, omega, scale, stateedges[order], BitVector(internal[order]), zeros(Int, count), method)
 end
 
@@ -476,11 +689,20 @@ end
 # the balanced coordinates the conditions are taken in, and the change of
 # its rate, scaled to the coarser map's error at the rule's `order`, with
 # the eigensolve's bound on it, `residuals` over the period `T`, estimates
-# its error; a mode which no eigenvector carries so, or more than one
-# does, has no estimate.
+# its error, and the change of its multiplier's phase so scaled, with the
+# same bound, its frequency's. A mode is continued where one eigenvector
+# alone carries it so, and where the phase moves by less than the phase
+# itself and the bound: a phase which more than doubles, as that of a
+# mode above the step's resolution, which the rule places at an alias
+# that moves with the step, does, is no approximation of the finer one.
+# Returns the rate and frequency errors, `Inf` for a mode not continued,
+# and whether each is.
 function rateerrors(values::Vector{ComplexF64}, selected::Vector{Int}, VR::Matrix{Float64}, VL::Matrix{Float64},
         column::Vector{Int}, scale::Vector{Float64}, Y2::Matrix{Float64}, residuals::Vector{Float64}, T::Float64;
         tracking::Float64, order::Int)
+    # a refined map past the floating point range continues no mode
+    all(isfinite, Y2) || return (; rates = fill(Inf, length(selected)), frequencies = fill(Inf, length(selected)),
+        continued = falses(length(selected)))
     wi = imag.(values)
     refined = eigen((VL'*VR) \ (VL'*Y2))
     # the modes the columns hold, a pair's two, and their lengths
@@ -492,6 +714,7 @@ function rateerrors(values::Vector{ComplexF64}, selected::Vector{Int}, VR::Matri
     position = zeros(Int, length(values))
     position[selected] .= eachindex(selected)
     errors, claims = fill(Inf, length(selected)), zeros(Int, length(selected))
+    frequencies, continued = fill(Inf, length(selected)), falses(length(selected))
     richardson = 2.0^order/(2.0^order - 1)
     for c in eachindex(refined.values)
         w = view(refined.vectors, :, c)
@@ -500,10 +723,15 @@ function rateerrors(values::Vector{ComplexF64}, selected::Vector{Int}, VR::Matri
         j = position[held[i]]
         j > 0 && shares[i] > tracking*sum(shares) || continue
         claims[j] += 1
-        errors[j] = (richardson*abs(log(abs(refined.values[c])/abs(values[selected[j]]))) + residuals[j])/T
+        mu, mu2 = values[selected[j]], refined.values[c]
+        errors[j] = (richardson*abs(log(abs(mu2)/abs(mu))) + residuals[j])/T
+        frequencies[j] = (richardson*abs(angle(mu2/mu)) + residuals[j])/T
+        continued[j] = abs(angle(mu2/mu)) <= abs(angle(mu)) + residuals[j]
     end
-    errors[claims .!= 1] .= Inf
-    return errors
+    continued .&= claims .== 1
+    errors[.!continued] .= Inf
+    frequencies[.!continued] .= Inf
+    return (; rates = errors, frequencies, continued)
 end
 
 # The history the period map holds, as the line port and the column at
@@ -591,87 +819,254 @@ end
 
 # The multipliers of the period map `M`, which it overwrites, every one,
 # and the right and left vectors of the `nev` largest the eigensolve
-# resolves, with their conditions, on `backend` (see `mapspectrum!`), or
-# on the host where a device's vectors fail their residuals. `M` is
+# resolves, with their conditions, on `backend` (see `mapspectrum!`),
+# which refuses the map where a device's vectors fail their backward
+# error; `rung` records how the vectors were formed. `M` is
 # balanced as LAPACK's geevx balances it, by a diagonal scaling, and a
-# multiplier is resolved where it exceeds its error bound, eps times the
-# balanced map's 1-norm `norm1` over its condition, the cosine of the
-# angle between its left and right vectors: the largest are tested so in
+# multiplier is resolved where its first-order error bound is under `tol`
+# of it: the eigensolve's error, eps times the balanced map's 1-norm
+# `norm1`, over the multiplier's condition, the cosine of the angle
+# between its left and right vectors, and with `formed`, the error of the
+# map's entries as it was formed, that error between the vectors' sizes
+# over their product (see `mapchoose`). The largest are tested so in
 # turn, and the others, whose vectors are not formed, as a well
-# conditioned multiplier is, against eps times `norm1`. `unresolved`
-# counts the multipliers which fail, and `tested` those tested against
-# their own condition. The vectors are held as LAPACK holds
+# conditioned multiplier of an exact map is, against eps times `norm1`.
+# `unresolved` counts the multipliers which fail, `reach` is the largest
+# magnitude one of them can have: one tested, within its bound; those
+# within eps times `norm1` of zero, which no bound of their own places,
+# where every map within the error of the eigensolve and of `formed`, by
+# norm, keeps them, which `certifiedradius` finds on the circles it can
+# take up to the largest the convergence test reads, `max(1, least)` for
+# the smallest chosen `least` where `nev` are chosen and one otherwise,
+# and infinite where it finds none. `tested` counts those tested against
+# their own bound, and `bounds` holds the bounds of the chosen, relative
+# to them. The vectors are held as LAPACK holds
 # them (see `eigenvector`), in the map's coordinates: `right` and `left`
 # hold the columns of the chosen ones, both of a complex pair's, at
 # `column[k]` for the multiplier `k`; `scale` is the balancing's.
-function mapeigen!(M::Matrix{Float64}, nev::Int, backend::Backend)
+function mapeigen!(M::Matrix{Float64}, nev::Int, backend::Backend,
+        formed::Union{Nothing,Matrix{Float64}}, tol::Float64)
     ilo, ihi, scale = LAPACK.gebal!('S', M)
     norm1 = opnorm(M, 1)
-    chosen = mapchoose(mapspectrum!(M, ilo, ihi, backend)..., norm1, nev)
-    # a device's vectors short of their residuals, which leaves the map as
-    # it was: the host's in their place
-    isnothing(chosen) && (chosen = mapchoose(mapspectrum!(M, ilo, ihi, CPU())..., norm1, nev))
-    values, selected, column, right, left = chosen.values, chosen.selected, chosen.column, chosen.right, chosen.left
+    # the formed map's error in the balanced coordinates
+    balanced = isnothing(formed) ? nothing : formed .* transpose(scale) ./ scale
+    values, vectors, form, rung = mapspectrum!(M, ilo, ihi, backend)
+    chosen = mapchoose(values, vectors, norm1, nev, balanced, tol)
+    # a device's left vectors short of their backward error are refused
+    isnothing(chosen) && throw(ArgumentError(
+        lazy"the device's eigensolve of the period map gives left vectors short of their backward error, $(size(M, 1)) eps; find the poles with Monodromy(backend = CPU()), whose Schur form gives every vector."))
+    selected, column, right, left = chosen.selected, chosen.column, chosen.right, chosen.left
     wi = imag.(values)
+    # the multipliers within the eigensolve's error of zero, and the circle
+    # which holds them in every map within the errors of the eigensolve and
+    # of the map as formed, on the host's Hessenberg form of the balanced
+    # map, formed here where a device's eigensolve gives none, on either
+    # backend: the certificate takes O(d^2) Hessenberg solves at each of up
+    # to `points` points in sequence (see `certifiedradius`), which the
+    # host takes faster than a device's O(d^3) factorization of the
+    # shifted map at each
+    zerobound = eps()*norm1
+    small = -1.0
+    for z in values
+        abs(z) <= zerobound && (small = max(small, abs(z)))
+    end
+    reach = chosen.reach
+    if small >= 0
+        isnothing(form) && (form = hessenbergform!(M, ilo, ihi))
+        error = zerobound + (isnothing(balanced) ? 0.0 : sqrt(opnorm(balanced, 1)*opnorm(balanced, Inf)))
+        least = Inf
+        for k in selected
+            least = min(least, abs(values[k]))
+        end
+        stop = length(selected) == nev ? max(1.0, least) : 1.0
+        reach = max(reach, certifiedradius(form, abs.(values), small, error, stop))
+    end
     # the chosen ones' columns alone, in the map's coordinates
     keep = sort!(unique!(Int[c for k in selected for c in (wi[k] > 0 ? (column[k], column[k] + 1) :
         wi[k] < 0 ? (column[k] - 1, column[k]) : (column[k],))]))
     at = zeros(Int, size(right, 2))
     at[keep] .= eachindex(keep)
     column .= [c == 0 ? 0 : at[c] for c in column]
-    return (; values, norm1, scale, selected, conditions = chosen.conditions, unresolved = chosen.unresolved,
-        tested = chosen.tested, column,
+    return (; values, norm1, scale, selected, conditions = chosen.conditions, bounds = chosen.bounds,
+        unresolved = chosen.unresolved, reach, tested = chosen.tested, column, rung = rung[],
         right = right[:, keep] .* scale, left = left[:, keep] ./ scale)
+end
+
+# The upper Hessenberg form of the balanced map `M`, which it overwrites,
+# a unitary similarity of it, as the host's eigensolve reduces it first.
+function hessenbergform!(M::Matrix{Float64}, ilo::Int, ihi::Int)
+    LAPACK.gehrd!(ilo, ihi, M)
+    return triu!(M, -1)
+end
+
+# The radius of a circle about zero which holds every multiplier of the
+# map `H`, an upper Hessenberg form of it, of magnitude at most `small`,
+# in every map within `error` of it by the 2-norm, from those with the
+# magnitudes `magnitudes`, or infinity where no circle below `stop` is
+# found to. The eigenvalues of a matrix move continuously with it, and
+# one of `H + E`, `norm(E) <= error`, on the circle at `r` would make the
+# smallest singular value of `z*I - H` at most `error` there, so a circle
+# on which every such value exceeds `error` holds as many of every such
+# map as of `H` within it (the pseudospectra of Trefethen and Embree,
+# Spectra and Pseudospectra, 2005): the error of a non-normal map's
+# multipliers is held by this, where a first-order bound, of the norm of
+# the error over a multiplier's condition, does not hold a defective one,
+# or a cluster of them. The singular value on the circle at `r` is at
+# most `r - small`, its distance from a multiplier of magnitude `small`,
+# so no circle within `small + safety*error` can be taken: the radii
+# tried, in increasing order, are those doubling from twice that, on
+# whose circle the margin below is positive for a normal map, and the
+# geometric means of successive magnitudes above `small`, each farther
+# than `safety*error` from every magnitude, at whose circle the singular
+# value is at most that distance. The smallest singular value at a point is
+# estimated by `iterations` steps of inverse iteration on `z*I - H`,
+# continued from the previous point's vector, an estimate from above,
+# which is taken over `safety` and less `error`: the singular value
+# changes by at most the distance between points, so that the circle is
+# held by points that far apart, its upper half alone, a real map's
+# singular values being the same at conjugate points. A circle with a
+# point whose value does not exceed `error` is not taken, nor one which
+# needs more than `points` points, and the search goes on to the next.
+function certifiedradius(H::Matrix{Float64}, magnitudes::Vector{Float64}, small::Float64, error::Float64,
+        stop::Float64; safety::Real = 2, iterations::Integer = 2, points::Integer = 512)
+    n = size(H, 1)
+    iszero(error) && return small
+    lower = 2*(small + safety*error)
+    above = sort!(unique!(filter(>(small), magnitudes)))
+    radii = Float64[]
+    r = lower
+    while r < stop
+        push!(radii, r)
+        r *= 2
+    end
+    for (a, b) in zip(vcat(small, above), above)
+        r = a > 0 ? sqrt(a*b) : b/2
+        lower <= r < stop && push!(radii, r)
+    end
+    filter!(r -> all(m -> abs(m - r) > safety*error, magnitudes), sort!(unique!(radii)))
+    F = UpperHessenberg(H)
+    x = fill(complex(1/sqrt(n)), n)
+    row = zeros(ComplexF64, 1, n)
+    for r in radii
+        theta, held, taken = 0.0, true, 0
+        while theta <= pi
+            taken += 1
+            if taken > points
+                held = false
+                break
+            end
+            z = r*cis(theta)
+            # inverse iteration on inv(z I - H) inv(z I - H)': the norm of
+            # its image of a unit vector is at most the inverse square of
+            # the smallest singular value
+            growth = 0.0
+            for _ in 1:iterations
+                row .= transpose(conj.(x))
+                rdiv!(row, F; shift = -z)
+                x .= conj.(vec(row))
+                ldiv!(F, x; shift = -z)
+                growth = norm(x)
+                x ./= growth
+            end
+            # (H - z I) has the singular values of z I - H
+            margin = 1/(safety*sqrt(growth)) - error
+            if !(margin > 0)
+                held = false
+                break
+            end
+            theta += margin >= 2r ? 2pi : 2*asin(margin/(2r))
+        end
+        held && return r
+    end
+    return Inf
 end
 
 # The choice of `mapeigen!` from the multipliers `values` of the balanced
 # map and the function `vectors` giving the vectors of some (see
 # `mapspectrum!`), in the balanced coordinates; nothing where `vectors`
-# gives none.
-function mapchoose(values::Vector{ComplexF64}, vectors, norm1::Float64, nev::Int)
+# gives none. A multiplier with right and left vectors `v` and `u` has the
+# first-order error `u' E v/(u' v)` under an error `E` of the map: the
+# eigensolve's is bounded by its norm, `eps*norm1`, over the condition,
+# and the formed map's, `formed`, known entry by entry, by
+# `|u|' formed |v|/|u' v|`, which weighs each entry by the vectors'
+# parts there, so that an error in coordinates a mode does not reach
+# does not count against it. The multiplier is resolved where the two
+# together are under `tol` of it.
+function mapchoose(values::Vector{ComplexF64}, vectors, norm1::Float64, nev::Int,
+        formed::Union{Nothing,Matrix{Float64}}, tol::Float64)
     n = length(values)
     wi = imag.(values)
     zerobound = eps()*norm1
     order = sortperm(abs.(values); rev = true)
     unresolved = sum(z -> abs(z) <= zerobound, values; init = 0)
+    # the largest magnitude a tested unresolved multiplier can have within
+    # its bound (those within the eigensolve's error of zero are held by
+    # `mapeigen!`)
+    reach = 0.0
     right, left, column = zeros(n, 0), zeros(n, 0), zeros(Int, n)
-    selected, conditions = Int[], Float64[]
-    next, tested = 1, 0
+    selected, conditions, bounds = Int[], Float64[], Float64[]
+    next, tested, chunk = 1, 0, 0
     while length(selected) < nev && next <= n && abs(values[order[next]]) > zerobound
-        stop, need = next, min(nev - length(selected), n)
-        while stop < min(n, next + need - 1) && abs(values[order[stop + 1]]) > zerobound
+        # The vectors of the next multipliers, as many as are still
+        # wanted, and twice the last chunk's where that held too few: a
+        # map most of whose multipliers fail forms them in a few calls,
+        # and one whose largest pass forms no more than it returns.
+        chunk = max(min(nev - length(selected), n), 2chunk)
+        stop = next
+        while stop < min(n, next + chunk - 1) && abs(values[order[stop + 1]]) > zerobound
             stop += 1
         end
         batch = order[next:stop]
-        next = stop + 1
         # the vectors not yet formed: a pair's two share theirs
         new = filter(k -> column[k] == 0, batch)
         if !isempty(new)
-            formed = vectors(new)
-            isnothing(formed) && return nothing
-            R, L, at = formed
+            formedvectors = vectors(new)
+            isnothing(formedvectors) && return nothing
+            R, L, at = formedvectors
             for (k, c) in at
                 column[k] = size(right, 2) + c
             end
             right, left = hcat(right, R), hcat(left, L)
         end
-        tested += length(batch)
-        for k in batch
+        # the chunk's inner products, conditions and the formed map's
+        # part of their bounds, `|u|' formed |v|` of each, at once
+        m = length(batch)
+        inner, condition = zeros(m), zeros(m)
+        sizesright, sizesleft = zeros(n, m), zeros(n, m)
+        for (i, k) in enumerate(batch)
             v, u = eigenvector(right, k, column, wi), eigenvector(left, k, column, wi)
-            s = abs(innerproduct(u, v))/(norm(u)*norm(v))
-            abs(values[k]) > zerobound/s ? (push!(selected, k); push!(conditions, s)) : (unresolved += 1)
+            inner[i] = abs(innerproduct(u, v))
+            condition[i] = inner[i]/(norm(u)*norm(v))
+            sizesright[:, i] .= abs.(v)
+            sizesleft[:, i] .= abs.(u)
+        end
+        entries = isnothing(formed) ? zeros(m) : vec(sum(sizesleft .* (formed*sizesright); dims = 1))
+        # tested in turn, until as many as are wanted pass
+        for (i, k) in enumerate(batch)
+            length(selected) < nev || break
+            next += 1
+            tested += 1
+            bound = (zerobound/condition[i] + entries[i]/inner[i])/abs(values[k])
+            if bound < tol
+                push!(selected, k); push!(conditions, condition[i]); push!(bounds, bound)
+            else
+                unresolved += 1
+                reach = max(reach, abs(values[k])*(1 + bound))
+            end
         end
     end
-    return (; values, selected, conditions, unresolved, tested, column, right, left)
+    return (; values, selected, conditions, bounds, unresolved, reach, tested, column, right, left)
 end
 
-# The multipliers of the balanced map `M`, which it overwrites, and a
+# The multipliers of the balanced map `M`, which it overwrites, a
 # function giving the right and left vectors of chosen ones, as `vectors`
-# below does, on the host: the Schur form, as geevx forms it, and the
-# vectors of the chosen ones alone, of the Schur form by back
-# substitution and carried back through its vectors, where geevx forms
-# every one. A device's (CUDA extension) takes every right vector and
-# the left ones from their inverse, and gives nothing where those fail.
+# below does, and an upper Hessenberg form of the map, on the host: the
+# Schur form, as geevx forms it, and the vectors of the chosen ones alone,
+# of the Schur form by back substitution and carried back through its
+# vectors, where geevx forms every one, and `Ref(:schur)`, the rung. A
+# device's (CUDA extension) takes every right vector, the left ones from
+# their inverse or from the transposed map's, gives nothing where those
+# fail, and no form.
 function mapspectrum!(M::Matrix{Float64}, ilo::Int, ihi::Int, ::Backend)
     n = size(M, 1)
     _, tau = LAPACK.gehrd!(ilo, ihi, M)
@@ -695,7 +1090,7 @@ function mapspectrum!(M::Matrix{Float64}, ilo::Int, ihi::Int, ::Backend)
         end
         return Z*yr, Z*yl, at
     end
-    return values, vectors
+    return values, vectors, T, Ref(:schur)
 end
 
 # the vector of the eigenvalue `k` from the columns of `X` at `c[k]`, as

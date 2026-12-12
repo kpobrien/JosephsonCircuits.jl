@@ -7,7 +7,7 @@ using Test
 # Josephson amplifier's gain and quantum efficiency, alone and on a
 # batch, a traveling wave amplifier's, and the convergence of a pulsed lossy line
 # where no stationary reference exists. The passive and the warm
-# circuits, under every rule, are in transient/noise.jl; this file is
+# circuits are in transient/noise.jl; this file is
 # separate so that the two run on different workers.
 @testset "the quantum noise of a pumped transient" begin
     JC = JosephsonCircuits
@@ -21,11 +21,11 @@ using Test
         pump(t) = 2ip*ramp(t)*cospi(2fp*t)
         prob = transientproblem(circuit; sources = [TransientSource(1, pump)])
         hb = hbsolve([2pi*fs], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (10,),
-            circuit, Dict(); atol = 5e-17)
+            circuit, Dict(); rtol = 5e-17)
         s = hb.linearized.S((0,), 1, (0,), 1, 1)
         qe = hb.linearized.QE((0,), 1, (0,), 1, 1)
         @test abs2(s) > 1.1
-        # the Gauss-Legendre rule at 84 samples per period, the pumped
+        # the rule at 84 samples per period, the pumped
         # resonator ringing for the whole settle: the measurement on the
         # settled window of the record, the baths driven from the
         # equilibrium start through the settling, the bath the stationary
@@ -33,7 +33,7 @@ using Test
         # quantum efficiency to a part in ten thousand
         settle, record, dt = 200e-9, 100e-9, 2.5e-12
         frequencies = sort!(abs.([2pi*(fs + 2k*fp) for k in -2:2]))
-        gsol = transientsolve(prob, (0.0, settle + record - dt); dt, record = :phases, method = GaussLegendre())
+        gsol = transientsolve(prob, (0.0, settle + record - dt); dt, record = :phases)
         first = round(Int, settle/dt) + 1
         @test length(gsol.times[first:end]) == round(Int, record/dt)
         gmeasurement = transientquantumplan(gsol, gsol.times[first:end], [2pi*fs])
@@ -43,7 +43,9 @@ using Test
         @test gnoise.diagnostics.passed
         @test gmetrics.gain ≈ abs2(s) rtol=1e-4
         @test gmetrics.QE ≈ qe rtol=1e-4
-        @test gmetrics.normalizedQE ≈ 1 rtol=3e-3
+        @test gmetrics.QEideal ≈ hb.linearized.QEideal((0,), 1, (0,), 1, 1) rtol=1e-4
+        # a lossless amplifier at the quantum limit
+        @test gmetrics.QE ≈ gmetrics.QEideal rtol=3e-3
         # the noise of three pump amplitudes on one pass, equal to each
         # member's, with the gain rising with the pump. The checks from
         # here are of equivalences, the batch to its members, the tiled
@@ -75,13 +77,10 @@ using Test
         # the contraction tiled over the conditions and then over the
         # frequencies, within a budget too small for more than one of
         # either, is the same contraction in more passes
-        JC.noisememorybudget[] = 1
-        tnoise = try
-            transientnoise(batch, gmeasurement; frequencies, weights = fill(2pi/record, 5),
-                inputs = gmeasurement, commutationrtol = 5e-2)
-        finally
-            JC.noisememorybudget[] = 0
-        end
+        least = JC.noisetiling(1, length(transientnoisebaths(batch.problems[1])), 2, length(batch.times), 5, 1, true,
+            c -> 1, false).least
+        tnoise = transientnoise(batch, gmeasurement; frequencies, weights = fill(2pi/record, 5),
+            inputs = gmeasurement, commutationrtol = 5e-2, memorybudget = least)
         @test tnoise.covariance ≈ bnoise.covariance rtol=1e-9
         @test tnoise.commutator ≈ bnoise.commutator rtol=1e-9
         @test tnoise.gain ≈ bnoise.gain rtol=1e-9
@@ -127,14 +126,14 @@ using Test
         push!(circuit, ("P2", "$(cells+1)", "0", Port(2; Z0 = 50.0)))
         circuit = Circuit(circuit)
         fp, fs, ip = 7e9, 7.3e9, 1.5e-6
-        hb = hbsolve([2pi*fs], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (10,), circuit, Dict(); atol = 1e-14)
+        hb = hbsolve([2pi*fs], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (10,), circuit, Dict(); rtol = 1e-14)
         s21 = hb.linearized.S((0,), 2, (0,), 1, 1)
         qe = hb.linearized.QE((0,), 2, (0,), 1, 1)
         @test maximum(abs.(hb.nonlinear.nodeflux)) > 2
         ramp(t) = t <= 0 ? 0.0 : t >= 2e-9 ? 1.0 : (1 - cospi(t/2e-9))/2
         prob = transientproblem(circuit; sources = [TransientSource(1, t -> 2ip*ramp(t)*cospi(2fp*t))])
         settle, record, dt = 10e-9, 10e-9, 2.5e-12
-        sol = transientsolve(prob, (0.0, settle + record - dt); dt, method = GaussLegendre(), record = :checkpoints)
+        sol = transientsolve(prob, (0.0, settle + record - dt); dt, record = :checkpoints)
         first = round(Int, settle/dt) + 1
         measurement = transientquantumplan(sol, sol.times[first:end], [2pi*fs]; ports = [2])
         inputs = transientquantumplan(sol, sol.times[first:end], [2pi*fs]; ports = [1])
@@ -176,7 +175,7 @@ using Test
         # the covariance in each window, and with `gain` the pulsed gain,
         # which neither the bath's spacing nor its cutoff enters
         function study(dt, spacing, fmax; gain = false)
-            sol = get!(() -> transientsolve(prob, (0.0, 10e-9 - dt); dt, method = GaussLegendre(), record = :checkpoints), solutions, dt)
+            sol = get!(() -> transientsolve(prob, (0.0, 10e-9 - dt); dt, record = :checkpoints), solutions, dt)
             map((0.5e-9, 3.5e-9, 6e-9)) do start
                 first = round(Int, start/dt) + 1
                 nm, shift = round(Int, T/dt), round(Int, delay/dt)

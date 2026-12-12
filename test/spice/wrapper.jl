@@ -42,6 +42,16 @@ using XicTools_jll
             @test occursin("cos($(w*1e-9)g*x", input)
         end
 
+        @testset "nodes of a pair of either type" begin
+            # ground as the integer 0 beside a net named by a word, as one
+            # pair and as a vector of pairs
+            for nodes in ((0, "in"), [(0, "in")])
+                input = JosephsonCircuits.wrspice_input_transient("* SPICE Simulation",
+                    [1e-6], [2pi*5e9], [0.0], nodes, 1e-12, 1e-9, 1e-10)
+                @test occursin("isrc1 0 in ", input)
+            end
+        end
+
 
     end
 
@@ -76,6 +86,13 @@ using XicTools_jll
         # frequency to the last, so frequencies which are not uniformly
         # spaced are refused
         @test_throws ArgumentError ac(2pi*[4.0e9, 4.1e9, 5.0e9])
+        # the steps are judged on their own scale, so a carrier far above
+        # them hides neither a frequency off the grid nor one on it
+        for carrier in (0.0, 5e9)
+            @test_throws ArgumentError ac(2pi .* (carrier .+ [0, 75, 450, 600]))
+            @test ac(2pi .* (carrier .+ [0, 200, 400, 600])) ==
+                ac(2pi .* range(carrier, carrier + 600; length = 4))
+        end
     end
 
     @testset "wrspice_cmd" begin

@@ -43,7 +43,7 @@ T = 24e-9
 function trajectory(dt)
     # N samples cover the half-open Fourier record [0,T).
     transientsolve(problem, (0.0, T - dt); dt,
-        method = GaussLegendre(), record = :phases)
+        record = :phases)
 end
 solution = trajectory(5e-12)
 @assert all(isfinite, solution.voltage)
@@ -111,6 +111,17 @@ bath mode that mixes into this output. There are no internal dissipative
 baths, so `addedcovariance` is zero even though the total noise is amplified.
 `addedcovariance` therefore differs from the added noise referred to a
 selected signal mode in amplifier theory.
+
+With the pump off the circuit is passive and at zero temperature, so the
+same output window holds the vacuum `I/2`:
+
+```@example pumpednoise
+passive = transientsolve(transientproblem(circuit; sources = [TransientSource(1, t -> 0.0)]),
+    (0.0, T - 5e-12); dt = 5e-12, record = :phases)
+vacuum = transientnoise(passive, windowplan(passive, 8e-9, 20e-9); cutoff = 2pi*20e9)
+@assert isapprox(vacuum.covariance, I/2; atol = 1e-5)
+vacuum.covariance
+```
 
 The optional `inputs` gain in `transientnoise` requires input and output
 plans on exactly the same window and drives periodically extended modes

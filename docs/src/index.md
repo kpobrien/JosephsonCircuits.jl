@@ -61,7 +61,19 @@ Pkg.add("JosephsonCircuits")
 
 Then follow the [first calculation](quickstart.md). The plotting examples
 also need `Plots`; examples using external solvers or WRspice list their
-additional dependencies.
+additional dependencies. Optional features load with their packages:
+Symbolics for [`symbolicmatrices`](@ref), ForwardDiff for
+[`designsensitivities`](@ref) of a values function, CUDA for the GPU and
+CUDSS for its sparse factorizations, Krylov for `JosephsonCircuits.KrylovJL`,
+SciMLBase for NonlinearSolve, and XicTools_jll to find WRSPICE.
+
+The CUDA extensions precompile the device paths when a GPU is present;
+on a cluster, precompile inside a GPU job, see
+[Precompiling the device paths](performance.md#Precompiling-the-device-paths).
+
+The package requires Julia 1.11 or later. Its device kernels are written
+with KernelAbstractions 0.9 or 0.10, see
+[KernelAbstractions versions](performance.md#KernelAbstractions-versions).
 
 The version selector distinguishes the released manual from development
 versions. Development documentation can describe APIs that are not yet in
@@ -97,6 +109,7 @@ the same pump in time, including the Fourier-amplitude convention.
 | Calculate fluctuations in temporal modes | [Quantum noise in time](transientnoise.md) |
 | Reuse work or run on a GPU | [Performance](performance.md) |
 | Supply another numerical solver | [Using other solvers](interop.md) |
+| Cascade networks or convert network parameters | [Network connections](api/connections.md), [network parameters](api/networkparameters.md) |
 | Understand the equations and algorithms | [HB theory](harmonicbalancetheory.md), [transient theory](transienttheory.md) |
 
 ## Supported calculations

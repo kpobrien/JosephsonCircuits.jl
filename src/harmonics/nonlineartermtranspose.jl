@@ -8,7 +8,9 @@
 # This builds the transposed *gather* maps once, at plan time, so the
 # transposed products keep the same one-item-per-output structure. The
 # build is a counting sort over the same index arrays and costs nothing at
-# run time.
+# run time. It reads the forward plan's arrays element by element, so it
+# runs on the host, of a host plan: the entry points which build it refuse
+# a device backend, and its kernels serve the threaded launch on `CPU()`.
 #
 # The transposes of the two transforms need no new kernel at all. Writing
 # F = applyfft! and G = applyifft! (which is the unnormalized inverse, so
@@ -30,7 +32,7 @@
 # so the vjp needs only the existing forward transform plans, one division
 # by s folded into the first kernel and one multiplication by s folded
 # into the coefficients of the second. It does not need the host only
-# `applyffttranspose!` of harmonics/system.jl, which the reverse sensitivity
+# `plan_ffttranspose` of harmonics/system.jl, which the reverse sensitivity
 # contraction uses.
 
 """
@@ -131,7 +133,8 @@ end
     plannonlineartermtranspose(plan, modelayout, fd, td)
 
 Build the [`NonlinearTermTransposePlan`](@ref) of a
-[`NonlinearTermPlan`](@ref), on the plan's backend.
+[`NonlinearTermPlan`](@ref) on the host, whose arrays it reads element by
+element; the plan is a host one.
 """
 function plannonlineartermtranspose(plan::NonlinearTermPlan, modelayout,
         fd::AbstractArray, td::AbstractArray)
@@ -311,11 +314,9 @@ function applybackwardjosephsontranspose!(P::AbstractArray,
     tbptr, tbnode, tbcoef, lptr, lwide, gtscale, n = tplan.tbptr,
         tplan.tbnode, tplan.tbcoef, plan.lptr, plan.lwide, tplan.gtscale,
         tplan.nslots
-    if hostloop(tplan.backend, n)
-        for q in 1:n
-            backwardjosephsontransposeitem!(P, tbptr, tbnode, tbcoef, w, lptr,
-                lwide, gtscale, q)
-        end
+    if tplan.backend isa CPU
+        hostitems!(backwardjosephsontransposeitem!, n, P, tbptr, tbnode, tbcoef,
+            w, lptr, lwide, gtscale)
     else
         tplan.backwardtranspose!(P, tbptr, tbnode, tbcoef, w, lptr, lwide,
             gtscale; ndrange = n)
@@ -336,11 +337,9 @@ function applyforwardtranspose!(out::AbstractVector,
     tfptr, tfslot, tfcoef, tfimag, ktptr, ktrow, ktcoef, n = tplan.tfptr,
         tplan.tfslot, tplan.tfcoef, tplan.tfimag, tplan.ktptr, tplan.ktrow,
         tplan.ktcoef, tplan.rdim
-    if hostloop(tplan.backend, n)
-        for p in 1:n
-            forwardtransposeitem!(out, tfptr, tfslot, tfcoef, tfimag, Q, ktptr,
-                ktrow, ktcoef, w, p)
-        end
+    if tplan.backend isa CPU
+        hostitems!(forwardtransposeitem!, n, out, tfptr, tfslot, tfcoef, tfimag,
+            Q, ktptr, ktrow, ktcoef, w)
     else
         tplan.forwardtranspose!(out, tfptr, tfslot, tfcoef, tfimag, Q, ktptr,
             ktrow, ktcoef, w; ndrange = n)

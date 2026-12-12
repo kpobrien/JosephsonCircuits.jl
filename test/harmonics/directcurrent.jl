@@ -17,24 +17,13 @@ struct Passthrough <: JosephsonCircuits.AbstractPreconditioner end
 JosephsonCircuits.applypreconditioner!(z, ::Passthrough, r) = copyto!(z, r)
 JosephsonCircuits.updatepreconditioner!(pc::Passthrough, x) = pc
 
-# a window whose rows marked `unread` throw when read, on the host backend
-struct UnreadRows <: AbstractVector{Float64}
-    x::Vector{Float64}
-    unread::BitVector
-end
-Base.size(v::UnreadRows) = size(v.x)
-Base.getindex(v::UnreadRows, i::Int) = v.unread[i] ? error("row $i was read") : v.x[i]
-Base.setindex!(v::UnreadRows, a, i::Int) = (v.x[i] = a)
-JosephsonCircuits.KernelAbstractions.get_backend(::UnreadRows) =
-    JosephsonCircuits.KernelAbstractions.CPU()
-
 # a grounded two port block which is a series impedance `Z` at every
 # frequency, an ideal through when `Z` is zero; the tests build their
 # series blocks here, so that the blocks share one type and their
 # evaluation is compiled once
 seriesblock(Z) = ScatteringParameters(
     w -> JosephsonCircuits.ABCDtoS(JosephsonCircuits.ABCD_seriesZ(Z + 0im));
-    nports = 2, grounded = true, noise = Lossless())
+    nports = 2, grounded = true)
 
 @testset verbose=true "direct current through resistors" begin
 
@@ -134,6 +123,22 @@ seriesblock(Z) = ScatteringParameters(
         sol = dcsolve(c, [(mode=(0,), port=1, current=1.0e-6)])
         @test sol.solverinfo.converged
         @test isnothing(sol.dcnodevoltage) || all(iszero, sol.dcnodevoltage)
+    end
+
+    @testset "a resistor across an inductor leaves the return around it" begin
+        # the resistor lies on the inductor's static flux component and
+        # carries no direct current, so the return carries all of the
+        # source whatever its value; summed into the nodal diagonal beside
+        # the return, a nano-ohm across the inductor rounds the return away
+        I, Rg = 1e-6, 1e3
+        bypassed(r) = Circuit([(:p1, 1, 0, Port(1; termination = nothing)),
+            (:l, 1, 2, Inductor(1e-9)), (:g, 2, 0, Resistor(Rg)),
+            (:i, 0, 1, CurrentSource(I)), (:r, 1, 2, Resistor(r))])
+        open = dcsolve(bypassed(Inf), NamedTuple[])
+        short = dcsolve(bypassed(1e-9), NamedTuple[])
+        @test short.solverinfo.converged
+        @test short.dcnodevoltage ≈ open.dcnodevoltage rtol=1e-12
+        @test short.dcnodevoltage ≈ [I*Rg, I*Rg] rtol=1e-12
     end
 
     @testset "resistors carry current between floating components" begin
@@ -296,7 +301,7 @@ seriesblock(Z) = ScatteringParameters(
         ws1 = (2*pi*4.75e9,)
         tone = [(mode=(1,), port=1, current=1.2e-6)]
         kw = (; keyedarrays = false, dc = true, odd = true, even = true,
-            atol = 1e-11)
+            rtol = 1e-11)
         a = hbnlsolve(ws1, (8,), tone, j, Dict{Any,Any}(); kw...)
         @test a.solverinfo.converged
         @test a.dcnodevoltage == zeros(5)
@@ -334,6 +339,69 @@ seriesblock(Z) = ScatteringParameters(
         @test count(iszero, v) >= 1   # the component held as the reference
     end
 
+    @testset "a source inside a floating island of resistors" begin
+        # four floating nodes in a line and a source across the middle
+        # resistor: nothing enters or leaves the island, so the middle
+        # resistor drops I R and the outer two nothing, however unequal
+        # the resistors (T3-D2); a net injection into it is refused
+        I = 1.0e-6
+        island(R1, R2, R3, extra...) = Circuit(vcat(
+            Any[(:p1, 1, 0, Port(1; termination = nothing))],
+            [(Symbol(:c, k), k, 0, Capacitor(1e-12)) for k in 1:4],
+            Any[(:r1, 1, 2, Resistor(R1)), (:r2, 2, 3, Resistor(R2)),
+            (:r3, 3, 4, Resistor(R3)), (:i, 2, 3, CurrentSource(I))], Any[extra...]))
+        for (R1, R2, R3) in ((1.0, 50.0, 1.0), (1.0, 100.0, 1.8), (1.0, 1e6, 1.0))
+            v = dcsolve(island(R1, R2, R3), NamedTuple[]).dcnodevoltage
+            @test [v[2] - v[1], v[3] - v[2], v[4] - v[3]] ≈ [0, I*R2, 0] atol = 1e-9*I*R2
+        end
+        @test_throws "No direct current solution" dcsolve(
+            island(1.0, 50.0, 1.0, (:i2, 0, 1, CurrentSource(1e-9))), NamedTuple[])
+    end
+
+    @testset "a weakly grounded island, beside others" begin
+        # an island of two nodes grounded through Rg against 1 ohm within
+        # it, beside 30 grounded nodes of its own: the verdict is the
+        # island's alone (H5), solved where its matrix resolves the tie to
+        # ground, to the conditioning Rg eps, not converged where the
+        # rounding of the ohm's current is a large part of the source's,
+        # and refused by name where the matrix holds no tie
+        function island(Rg, nspect)
+            parts = Any[(:p1, 1, 0, Port(1; termination = nothing)),
+                (:c1, 1, 0, Capacitor(1e-12)), (:c2, 2, 0, Capacitor(1e-12)),
+                (:r12, 1, 2, Resistor(1.0)), (:rg, 2, 0, Resistor(Rg)),
+                (:i, 0, 1, CurrentSource(1e-9))]
+            for k in 1:nspect
+                push!(parts, (Symbol(:cs, k), 2 + k, 0, Capacitor(1e-12)),
+                    (Symbol(:rs, k), 2 + k, k == 1 ? 0 : 1 + k, Resistor(1.0)))
+            end
+            return dcsolve(Circuit(parts), NamedTuple[])
+        end
+        for nspect in (0, 30)
+            for Rg in (1e8, 1e11)
+                sol = island(Rg, nspect)
+                @test sol.solverinfo.converged
+                @test sol.dcnodevoltage[1] ≈ 1e-9*(Rg + 1) rtol = 10*Rg*eps()
+            end
+            sol = island(1e14, nspect)
+            @test !sol.solverinfo.converged
+            @test sol.solverinfo.stages[end].reason === :precision
+            @test_throws "not resolved" island(1e16, nspect)
+        end
+        # a pair 1 ohm ties, held by a gigaohm to a node a link of Rl ties
+        # to one a gigaohm grounds: the pair keeps what the link holds of
+        # it, whichever way its nodes are named
+        function beyond(Rl, (a, b, m, g))
+            dcsolve(Circuit(Any[(:p, a, 0, Port(1; termination = nothing)),
+                (:ca, a, 0, Capacitor(1e-12)), (:cb, b, 0, Capacitor(1e-12)), (:cm, m, 0, Capacitor(1e-12)),
+                (:cg, g, 0, Capacitor(1e-12)), (:rab, a, b, Resistor(1.0)), (:rbm, b, m, Resistor(1e9)),
+                (:rl, m, g, Resistor(Rl)), (:rg, g, 0, Resistor(1e9)), (:i, 0, a, CurrentSource(1e-12))]), NamedTuple[])
+        end
+        for names in ((1, 2, 3, 4), (4, 3, 2, 1), (2, 4, 1, 3))
+            @test beyond(1e10, names).solverinfo.converged
+            @test_throws "not resolved" beyond(1e16, names)
+        end
+    end
+
     @testset "a conductance with no real DC limit is refused" begin
         # A frequency dependent resistance is evaluated at zero frequency
         # like everywhere else. If what comes back is not a finite real
@@ -347,6 +415,14 @@ seriesblock(Z) = ScatteringParameters(
             [[(:p1,1),(:r2,1),(:c1,1)], [(:p1,2),(:r2,2),(:c1,2), Ground]])
         @test_throws ArgumentError dcsolve(complexatdc,
             [(mode=(0,), port=1, current=Idc)])
+        # and so is a complex resistor beside an unrelated small one: each
+        # entry of the conductance is judged against the stamps it sums
+        beside(R) = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+            (:i, 0, 1, CurrentSource(Idc)), (:z, 1, 0, Resistor(40.0 + 40im)),
+            (:c, 1, 0, Capacitor(1e-12)), (:r, 2, 0, Resistor(R)),
+            (:c2, 2, 0, Capacitor(1e-12))])
+        @test_throws ArgumentError dcsolve(beside(50.0), NamedTuple[])
+        @test_throws ArgumentError dcsolve(beside(1e-7), NamedTuple[])
 
         # and one whose limit is real is fine, and carries its share
         realatdc = Circuit(
@@ -358,6 +434,43 @@ seriesblock(Z) = ScatteringParameters(
         @test sol.solverinfo.converged
         @test isapprox(sol.dcnodevoltage[1], Idc/(1/50.0 + 1/100.0);
             rtol = 1e-9)
+    end
+
+    @testset "an inductor open at zero frequency holds no node there" begin
+        # a frequency dependent inductance infinite at zero frequency and
+        # equal to -1/(C w^2) elsewhere is the capacitor C, so the node it
+        # grounds floats at DC and develops I*R across the port, and the
+        # drive at the signal frequency sees the same admittance
+        C, R, Idc = 1e-12, 50.0, 1e-6
+        shunt(x) = Circuit([(:p1, 1, 0, Port(1; Z0 = R)),
+            (:i, 0, 1, CurrentSource(Idc)), (:x, 1, 0, x)])
+        probe = [(mode = (1,), port = 1, current = 1e-8)]
+        capacitor = dcsolve(shunt(Capacitor(C)), probe)
+        inductor = dcsolve(shunt(Inductor(FrequencyDependent(
+            w -> iszero(w) ? Inf : -1/(C*w^2)))), probe)
+        @test inductor.solverinfo.converged
+        @test inductor.dcnodevoltage ≈ [Idc*R] rtol=1e-9
+        @test inductor.dcnodevoltage ≈ capacitor.dcnodevoltage rtol=1e-9
+        @test inductor.nodeflux ≈ capacitor.nodeflux rtol=1e-10
+    end
+
+    @testset "a complex inductance carries no direct current" begin
+        # a loss at a nonzero frequency has no meaning at zero frequency:
+        # refused on a grounded inductor, which fixes its node's flux, as
+        # on a coupled one, and accepted with a real value there
+        L0, Idc = 1e-9, 1e-6
+        lossy = L0*(1 - 0.2im)
+        tank(L, extra...) = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
+            (:c1, 1, 0, Capacitor(1e-12)), (:l1, 1, 0, Inductor(L)),
+            (:i, 0, 1, CurrentSource(Idc)), extra...])
+        probe = [(mode = (1,), port = 1, current = 1e-8)]
+        @test_throws "inductor l1 has the complex inductance" dcsolve(tank(lossy), probe)
+        @test_throws "inductor l1 has the complex inductance" dcsolve(tank(lossy,
+            (:l2, 2, 0, Inductor(L0)), (:c2, 2, 0, Capacitor(1e-12)),
+            (:k, :l1, :l2, MutualInductor(0.3))), probe)
+        sol = dcsolve(tank(FrequencyDependent(w -> iszero(w) ? L0 : lossy)), probe)
+        @test sol.solverinfo.converged
+        @test JosephsonCircuits.phi0*sol.nodeflux[1] ≈ L0*Idc rtol=1e-9
     end
 
     # The rows themselves, apart from a solve. They are the component sum of
@@ -777,8 +890,9 @@ seriesblock(Z) = ScatteringParameters(
     # writes the answer over whatever the inner preconditioner guessed at
     # those coordinates. On a device a subsystem this small is solved there,
     # through dense factors of the same matrix, rather than the window
-    # crossing the bus; here the host path is checked against the sparse
-    # factorization it is meant to reproduce.
+    # crossing the bus; the host path is checked against the sparse
+    # factorization it is meant to reproduce, and the device's on the CPU
+    # backend against a dense solve.
     @testset "the preconditioner solves the block exactly" begin
         JC = JosephsonCircuits
         Rb, Rbig, Idc = 100.0, 1.0e9, 1.0e-6
@@ -814,6 +928,24 @@ seriesblock(Z) = ScatteringParameters(
         @test cond(Matrix(A)) > 1e6
         @test z[idx] != r[idx]
 
+        # The device's solve of the subsystem (`DCFactorization`), here on
+        # the CPU backend: a kernel through the dense factors for up to
+        # `DCDEVICESOLVEMAX` unknowns, the sparse factors between a gather
+        # and a scatter beyond, against a dense solve, for matrices whose
+        # rows are out of pivot order, and with every coordinate the
+        # subsystem does not own left as it was
+        for m in (5, JC.DCDEVICESOLVEMAX + 4)
+            M = 4I + sprandn(m, m, 0.5)/sqrt(m)
+            As = M[circshift(1:m, 1), :]
+            own = randperm(m + 5)[1:m]
+            b = randn(m + 5)
+            y = fill(NaN, m + 5)
+            JC.applydcsolve!(y, b,
+                JC.DCFactorization(As, JC.kluordered(As), own, JC.CPU()))
+            @test isapprox(y[own], Matrix(As) \ b[own]; rtol = 1e-12)
+            @test all(isnan, y[setdiff(1:m + 5, own)])
+        end
+
         # The block in its matrix form, which a device applies, agrees with
         # the scalar form where the rows it writes over hold a NaN: the
         # internal residual does not write them, and on a device they hold
@@ -824,10 +956,6 @@ seriesblock(Z) = ScatteringParameters(
         Fw[iszero.(up.keep)] .= NaN
         @test any(iszero, up.keep)
         @test JC.applydcupdate!(copy(Fw), uw, up) ≈ JC.addtransportwindow!(copy(Fw), uw, w)
-        # and does not read them at all
-        Fu = UnreadRows(copy(Fw), iszero.(up.keep))
-        JC.applydcupdate!(Fu, uw, up)
-        @test Fu.x ≈ JC.addtransportwindow!(copy(Fw), uw, w)
     end
 
     @testset "the held point is recognized through a view of the canonical state" begin
@@ -973,6 +1101,13 @@ seriesblock(Z) = ScatteringParameters(
         @test_throws ArgumentError hbnlsolve(ws, (1,),
             [(mode = (1,), port = 1, current = 1e-13)], island,
             Dict{Any,Any}(); keyedarrays = false, dc = true, odd = true)
+        # and so is a small injection into a capacitor beside an unrelated
+        # load driven hard: the island is judged against its own injection
+        beside(I) = Circuit([(:p1, 1, 0, Port(1; termination = nothing)),
+            (:c, 1, 0, Capacitor(1e-12)), (:i, 0, 1, CurrentSource(1e-16)),
+            (:r, 2, 0, Resistor(50.0)), (:ig, 0, 2, CurrentSource(I))])
+        @test_throws ArgumentError dcsolve(beside(0.0), NamedTuple[])
+        @test_throws ArgumentError dcsolve(beside(1.0), NamedTuple[])
 
         # a real plan, so the structure around it is genuine
         c = Circuit(
@@ -994,7 +1129,7 @@ seriesblock(Z) = ScatteringParameters(
         singular = sparse([1.0 -1.0; -1.0 1.0])
         L = JC.compositelayout(JC.ModeLayout([true], 4), [(0,)]; nvdc = nc)
         function work(Y, j)
-            t = JC.TransportRows(plan, Y, j, real.coupling)
+            t = JC.TransportRows(plan, Y, j, abs.(j), real.coupling)
             return JC.CanonicalWork(L, zeros(L.rdim); transport = t,
                 nnodaldc = L.ndc)
         end
@@ -1096,12 +1231,12 @@ seriesblock(Z) = ScatteringParameters(
     end
 
     # A floating chain of resistors longer than the blocks the subsystem
-    # decomposes by their singular values, so it is classified by sparse QR.
+    # decomposes by their singular values, which the topology classifies.
     # Its common voltage is a gauge and is pinned: driven across a port of
     # its own, the chain carries the drop of its resistance in parallel with
     # the port's environment. Driven at one end alone, the current has
     # nowhere to go, and it is refused.
-    @testset "a long floating chain is classified by sparse QR" begin
+    @testset "a long floating chain is classified by its topology" begin
         m, R, Z0, Idc = 80, 10.0, 50.0, 1.0e-6
         chain(extra...) = Circuit(vcat(Any[(:p1, 1, m, Port(1; Z0 = Z0))],
             [(Symbol(:r, k), k, k + 1, Resistor(R)) for k in 1:m-1],

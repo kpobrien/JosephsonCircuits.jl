@@ -20,20 +20,15 @@ harmonic-balance texts and the published device comparisons.
   Algorithm for Solving Nonsymmetric Linear Systems,” *SIAM Journal on
   Scientific and Statistical Computing* 7(3), 856–869 (1986).
   [DOI](https://doi.org/10.1137/0907058).
-- D. G. Anderson, “Iterative Procedures for Nonlinear Integral Equations,”
-  *Journal of the ACM* 12(4), 547–560 (1965).
-  [DOI](https://doi.org/10.1145/321296.321305).
-- H. F. Walker and P. Ni, “Anderson Acceleration for Fixed-Point
-  Iterations,” *SIAM Journal on Numerical Analysis* 49(4), 1715–1735
-  (2011). [DOI](https://doi.org/10.1137/10078356X).
-- J. M. Tang, R. Nabben, C. Vuik, and Y. A. Erlangga, “Comparison of
-  Two-Level Preconditioners Derived from Deflation, Domain Decomposition
-  and Multigrid Methods,” *Journal of Scientific Computing* 39(3), 340–370
-  (2009). [DOI](https://doi.org/10.1007/s10915-009-9272-6).
+- J. Nocedal and S. J. Wright, *Numerical Optimization*, 2nd ed.
+  (Springer, 2006), chapter 3, section 5.
+- P. Deuflhard, *Newton Methods for Nonlinear Problems: Affine Invariance
+  and Adaptive Algorithms* (Springer, 2004).
 
 These cover the forcing terms by which Newton–Krylov sets the accuracy of
-each linear solve, the GMRES that solves it, the Anderson acceleration of
-`QuasiNewton`, and the A-DEF1 form of the optional Floquet deflation.
+each linear solve, the GMRES that solves it, the interpolating steps of
+`Backtracking()`, and the model of the residual along an inexact Newton
+step its first backtrack follows.
 
 ## Stability
 
@@ -44,6 +39,11 @@ Problems,” *Linear Algebra and its Applications* 436(10), 3839–3863
 `ContourIntegral` reduces the moments of the inverse of the perturbation
 operator around its circle to the poles inside, as in this paper; see the
 [stability guide](stability.md).
+
+H.-Y. Fan, W.-W. Lin, and P. Van Dooren, “Normwise Scaling of Second
+Order Polynomial Matrices,” *SIAM Journal on Matrix Analysis and
+Applications* 26(1), 252–256 (2004). The polynomial eigenproblem of the
+polynomial methods is scaled as in this paper.
 
 ## Quantum noise
 
@@ -65,13 +65,15 @@ the noise of a passive block and of `calcCnoise`, is Bosma's theorem:
 H. Bosma, *On the Theory of Linear Noisy Systems*, Ph.D. thesis,
 Technische Hogeschool Eindhoven (1967).
 
-## Gauss collocation
+## Lobatto collocation
 
-E. Hairer, *Geometric Numerical Integration*, Lecture 2: Symplectic
-integrators (2010), discusses Gauss collocation and preservation of
-quadratic invariants. [Lecture notes](https://www.unige.ch/~hairer/poly_geoint/week2.pdf).
-These results concern the underlying integration method; algebraic
-projection and history interpolation require their own analysis.
+E. Hairer and G. Wanner, *Solving Ordinary Differential Equations II:
+Stiff and Differential-Algebraic Problems*, 2nd ed., Springer (1996),
+Sections IV.5 and IV.8, derives the Lobatto IIIA methods as collocation,
+their stiff accuracy and A-stability with the diagonal Padé approximant
+as stability function, and the transformation of the stage system by
+the eigenvalues of the inverse tableau, here one complex pair. These results concern the underlying integration method;
+history interpolation requires its own analysis.
 
 ## Rational fitting
 
@@ -97,6 +99,11 @@ projection and history interpolation require their own analysis.
 - J. R. Rice and K. H. Usow, “The Lawson Algorithm and Extensions,”
   *Mathematics of Computation* 22(101), 118–127 (1968).
   [Paper](https://doi.org/10.1090/S0025-5718-1968-0232137-6).
+- N. Halko, P.-G. Martinsson, and J. A. Tropp, “Finding Structure with
+  Randomness: Probabilistic Algorithms for Constructing Approximate Matrix
+  Decompositions,” *SIAM Review* 53(2), 217–288 (2011).
+- C. L. Lawson and R. J. Hanson, *Solving Least Squares Problems*
+  (Prentice-Hall, 1974).
 
 These cover the relocation of common poles, the relaxed normalization,
 the per-entry reduction that accelerates a multiport fit, and the
@@ -130,5 +137,5 @@ and Systems* PAS-88(4), 388–399 (1969).
 
 This is a historical circuit-transient reference for transmission-line
 models based on traveling-wave delay relations. The package's centered
-history interpolation, Gauss stages, and discrete adjoint are described
+history interpolation, collocation stages, and discrete adjoint are described
 separately in the [transient theory](transienttheory.md#Transmission-lines).

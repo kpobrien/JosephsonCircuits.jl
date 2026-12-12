@@ -35,9 +35,7 @@ SparseArrays.nnz(p::DeviceSparsePattern) = length(p.rowval)
 
 # the number of real entries one complex index contributes to each of its real
 # columns: the sum of the widths of the complex indices in its list
-@kernel function outerwidthsumkernel!(widthsum, @Const(outerptr),
-        @Const(outerrowval), @Const(innerptr))
-    o = @index(Global)
+@inline function outerwidthsumitem!(widthsum, outerptr, outerrowval, innerptr, o)
     @inbounds begin
         s = 0
         for k in outerptr[o]:outerptr[o+1]-1
@@ -46,13 +44,17 @@ SparseArrays.nnz(p::DeviceSparsePattern) = length(p.rowval)
         end
         widthsum[o] = s
     end
+    return nothing
+end
+@kernel function outerwidthsumkernel!(widthsum, @Const(outerptr),
+        @Const(outerrowval), @Const(innerptr))
+    outerwidthsumitem!(widthsum, outerptr, outerrowval, innerptr, @index(Global))
 end
 
 # one work item per real column, writing that column's run of row indices in
 # ascending order
-@kernel function expandpatternkernel!(rowval, @Const(colptr), @Const(outerinv),
-        @Const(outerptr), @Const(outerrowval), @Const(innerptr))
-    c = @index(Global)
+@inline function expandpatternitem!(rowval, colptr, outerinv, outerptr,
+        outerrowval, innerptr, c)
     @inbounds begin
         o = Int(outerinv[c])
         p = Int(colptr[c])
@@ -65,6 +67,12 @@ end
             end
         end
     end
+    return nothing
+end
+@kernel function expandpatternkernel!(rowval, @Const(colptr), @Const(outerinv),
+        @Const(outerptr), @Const(outerrowval), @Const(innerptr))
+    expandpatternitem!(rowval, colptr, outerinv, outerptr, outerrowval,
+        innerptr, @index(Global))
 end
 
 """
@@ -92,9 +100,8 @@ function deviceexpandrealpattern(outerptr, outerrowval, layout::ModeLayout,
     dinv = d(collect(layout.inv))
 
     widthsum = KernelAbstractions.allocate(backend, Int, n)
-    outerwidthsumkernel!(backend, 64)(widthsum, douterptr, douterrowval,
-        dptr; ndrange = n)
-    KernelAbstractions.synchronize(backend)
+    foreachitem!(outerwidthsumitem!, outerwidthsumkernel!, backend, n,
+        widthsum, douterptr, douterrowval, dptr)
 
     # every real column of complex index `o` holds `widthsum[o]` entries
     rdim = layout.rdim
@@ -109,9 +116,8 @@ function deviceexpandrealpattern(outerptr, outerrowval, layout::ModeLayout,
     Ti = nz < typemax(Int32) ? Int32 : Int
     colptr = Ti === Int ? wide : convert(typeof(similar(wide, Ti)), wide)
     rowval = KernelAbstractions.allocate(backend, Ti, nz)
-    expandpatternkernel!(backend, 64)(rowval, colptr, dinv, douterptr,
-        douterrowval, dptr; ndrange = rdim)
-    KernelAbstractions.synchronize(backend)
+    foreachitem!(expandpatternitem!, expandpatternkernel!, backend, rdim,
+        rowval, colptr, dinv, douterptr, douterrowval, dptr)
     return DeviceSparsePattern{Ti,typeof(rowval)}(colptr, rowval, rdim, rdim)
 end
 
@@ -127,26 +133,14 @@ end
 # column), so a column is a four way merge with deduplication, which needs
 # four cursors and nothing else.
 
-# the `t`th entry of the Josephson product for a column, or `typemax` past its
-# end, enumerated so that the sequence ascends
-@inline function jjcandidate(t, na, nm, adjval, a0, amval, m0, Nmodes)
-    t >= na * nm && return typemax(Int)
-    @inbounds n1 = Int(adjval[a0 + t ÷ nm])
-    @inbounds m1 = Int(amval[m0 + t % nm])
-    return (n1 - 1) * Nmodes + m1
-end
-
-# the candidate position of a row in a sorted column, for the insertion
-# search of the pattern builders
-@inline function sortedcandidate(t, ptr, rowval, j)
-    @inbounds lo = Int(ptr[j]); hi = Int(ptr[j+1]) - 1
-    lo + t > hi && return typemax(Int)
-    @inbounds return Int(rowval[lo+t])
-end
+# the entry `p` of a sorted column `lo:hi`, or `typemax` past its end
+@inline sortedentry(rowval, p, hi) = p > hi ? typemax(Int) : @inbounds Int(rowval[p])
 
 # the merge itself, shared by the counting and the filling pass so the two
 # cannot describe different patterns. `out === nothing` counts only, and the
-# branch on it is resolved when the kernel is compiled.
+# branch on it is resolved when the kernel is compiled. The Josephson
+# product is walked by its node `ia` and its mode `im`, the modes of a node
+# in turn, which is the order its entries ascend in.
 @inline function mergecolumn!(out, p0, cj, Nmodes, adjptr, adjval, amptr,
         amval, lptr, lrow, gptr, grow, cptr, crow)
     @inbounds begin
@@ -154,20 +148,28 @@ end
         m2 = (cj - 1) % Nmodes + 1
         a0 = Int(adjptr[n2]); na = Int(adjptr[n2+1]) - a0
         m0 = Int(amptr[m2]); nm = Int(amptr[m2+1]) - m0
-        t0 = 0; t1 = 0; t2 = 0; t3 = 0
+        ia = nm > 0 ? 0 : na
+        im = 0
+        p1 = Int(lptr[cj]); h1 = Int(lptr[cj+1]) - 1
+        p2 = Int(gptr[cj]); h2 = Int(gptr[cj+1]) - 1
+        p3 = Int(cptr[cj]); h3 = Int(cptr[cj+1]) - 1
         count = 0
         prev = 0
         while true
-            v0 = jjcandidate(t0, na, nm, adjval, a0, amval, m0, Nmodes)
-            v1 = sortedcandidate(t1, lptr, lrow, cj)
-            v2 = sortedcandidate(t2, gptr, grow, cj)
-            v3 = sortedcandidate(t3, cptr, crow, cj)
+            v0 = ia < na ? (Int(adjval[a0 + ia]) - 1)*Nmodes + Int(amval[m0 + im]) :
+                typemax(Int)
+            v1 = sortedentry(lrow, p1, h1)
+            v2 = sortedentry(grow, p2, h2)
+            v3 = sortedentry(crow, p3, h3)
             v = min(min(v0, v1), min(v2, v3))
             v == typemax(Int) && break
-            v0 == v && (t0 += 1)
-            v1 == v && (t1 += 1)
-            v2 == v && (t2 += 1)
-            v3 == v && (t3 += 1)
+            if v0 == v
+                im += 1
+                im == nm && (im = 0; ia += 1)
+            end
+            v1 == v && (p1 += 1)
+            v2 == v && (p2 += 1)
+            v3 == v && (p3 += 1)
             if v != prev
                 if !isnothing(out)
                     out[p0+count] = v
@@ -182,23 +184,33 @@ end
 
 # one work item per column of the complex Jacobian: the count of its stored
 # entries, from the node adjacency and the mode coupling
+@inline function complexpatterncountitem!(counts, Nmodes, adjptr, adjval,
+        amptr, amval, lptr, lrow, gptr, grow, cptr, crow, cj)
+    @inbounds counts[cj] = mergecolumn!(nothing, 1, cj, Nmodes, adjptr, adjval,
+        amptr, amval, lptr, lrow, gptr, grow, cptr, crow)
+    return nothing
+end
 @kernel function complexpatterncountkernel!(counts, Nmodes, @Const(adjptr),
         @Const(adjval), @Const(amptr), @Const(amval), @Const(lptr),
         @Const(lrow), @Const(gptr), @Const(grow), @Const(cptr), @Const(crow))
-    cj = @index(Global)
-    @inbounds counts[cj] = mergecolumn!(nothing, 1, cj, Nmodes, adjptr, adjval,
-        amptr, amval, lptr, lrow, gptr, grow, cptr, crow)
+    complexpatterncountitem!(counts, Nmodes, adjptr, adjval, amptr, amval,
+        lptr, lrow, gptr, grow, cptr, crow, @index(Global))
 end
 
 # one work item per column: its row indices, in order, at the positions the
 # counts reserved
+@inline function complexpatternfillitem!(rowval, colptr, Nmodes, adjptr,
+        adjval, amptr, amval, lptr, lrow, gptr, grow, cptr, crow, cj)
+    @inbounds mergecolumn!(rowval, Int(colptr[cj]), cj, Nmodes, adjptr, adjval,
+        amptr, amval, lptr, lrow, gptr, grow, cptr, crow)
+    return nothing
+end
 @kernel function complexpatternfillkernel!(rowval, @Const(colptr), Nmodes,
         @Const(adjptr), @Const(adjval), @Const(amptr), @Const(amval),
         @Const(lptr), @Const(lrow), @Const(gptr), @Const(grow), @Const(cptr),
         @Const(crow))
-    cj = @index(Global)
-    @inbounds mergecolumn!(rowval, Int(colptr[cj]), cj, Nmodes, adjptr, adjval,
-        amptr, amval, lptr, lrow, gptr, grow, cptr, crow)
+    complexpatternfillitem!(rowval, colptr, Nmodes, adjptr, adjval, amptr,
+        amval, lptr, lrow, gptr, grow, cptr, crow, @index(Global))
 end
 
 # a vector of vectors as a pointer and a value array
@@ -234,18 +246,48 @@ function devicecomplexjacobianpattern(n::Integer, Nmodes::Integer, adjacency,
         d(SparseArrays.getcolptr(G)), d(rowvals(G)),
         d(SparseArrays.getcolptr(C)), d(rowvals(C)))
 
+    # the host's items run on the calling task alone (`hostitems!`) merge
+    # each column once
+    backend isa CPU && (Threads.nthreads() == 1 || n <= hostlooplimit) &&
+        return serialcomplexjacobianpattern(Ti, n, Nmodes, args...)
     colptr = KernelAbstractions.allocate(backend, Ti, n + 1)
-    complexpatterncountkernel!(backend, 64)(view(colptr, 2:n+1), Int(Nmodes),
-        args...; ndrange = n)
-    KernelAbstractions.synchronize(backend)
+    foreachitem!(complexpatterncountitem!, complexpatterncountkernel!, backend,
+        n, view(colptr, 2:n+1), Int(Nmodes), args...)
     copyto!(view(colptr, 1:1), [one(Ti)])
     cumsum!(colptr, colptr)
     nz = Int(Array(view(colptr, n+1:n+1))[1]) - 1
 
     rowval = KernelAbstractions.allocate(backend, Ti, nz)
-    complexpatternfillkernel!(backend, 64)(rowval, colptr, Int(Nmodes),
-        args...; ndrange = n)
-    KernelAbstractions.synchronize(backend)
+    foreachitem!(complexpatternfillitem!, complexpatternfillkernel!, backend, n,
+        rowval, colptr, Int(Nmodes), args...)
+    return DeviceSparsePattern{Ti,typeof(rowval)}(colptr, rowval, Int(n), Int(n))
+end
+
+# The columns merged once, in order, each at the end of the last, into a
+# row array of their bound, the Josephson product and the three linear
+# columns of each, which is cut to the entries written and its storage
+# with it.
+function serialcomplexjacobianpattern(::Type{Ti}, n, Nmodes, adjptr, adjval,
+        amptr, amval, lptr, lrow, gptr, grow, cptr, crow) where {Ti}
+    bound = 0
+    @inbounds for cj in 1:n
+        n2 = (cj - 1) ÷ Nmodes + 1
+        m2 = (cj - 1) % Nmodes + 1
+        bound += (Int(adjptr[n2+1]) - Int(adjptr[n2]))*(Int(amptr[m2+1]) - Int(amptr[m2])) +
+            Int(lptr[cj+1]) - Int(lptr[cj]) + Int(gptr[cj+1]) - Int(gptr[cj]) +
+            Int(cptr[cj+1]) - Int(cptr[cj])
+    end
+    colptr = Vector{Ti}(undef, n + 1)
+    rowval = Vector{Ti}(undef, bound)
+    colptr[1] = one(Ti)
+    @inbounds for cj in 1:n
+        colptr[cj+1] = colptr[cj] + mergecolumn!(rowval, Int(colptr[cj]), cj, Nmodes,
+            adjptr, adjval, amptr, amval, lptr, lrow, gptr, grow, cptr, crow)
+    end
+    # the entries written, the rest of the bound given back where it is a
+    # sizable part of it (`sizehint!` keeps a slack of an eighth)
+    resize!(rowval, Int(colptr[n+1]) - 1)
+    sizehint!(rowval, length(rowval))
     return DeviceSparsePattern{Ti,typeof(rowval)}(colptr, rowval, Int(n), Int(n))
 end
 
@@ -268,21 +310,23 @@ function transposepattern(p::DeviceSparsePattern{Ti}, backend) where {Ti}
     # the row of the transpose is the column of the original, which is the
     # column each stored entry sits in
     colof = KernelAbstractions.allocate(backend, Ti, nz)
-    columnofkernel!(backend, 64)(colof, p.colptr; ndrange = p.n)
-    KernelAbstractions.synchronize(backend)
+    foreachitem!(columnofitem!, columnofkernel!, backend, p.n, colof, p.colptr)
     return DeviceSparsePattern{Ti,typeof(colof)}(colptr, colof[perm], p.n, p.m)
 end
 
 # the column each stored entry belongs to, one work item per column
-@kernel function columnofkernel!(colof, @Const(colptr))
-    c = @index(Global)
+@inline function columnofitem!(colof, colptr, c)
     @inbounds for k in Int(colptr[c]):Int(colptr[c+1])-1
         colof[k] = c
     end
+    return nothing
+end
+@kernel function columnofkernel!(colof, @Const(colptr))
+    columnofitem!(colof, colptr, @index(Global))
 end
 
 """
-    realjacobianstructure(Amatrixindices::Matrix, Amatrixconjindices::Matrix,
+    realjacobianstructure(Amatrixindices::AbstractMatrix, Amatrixconjindices::AbstractMatrix,
         Ljb::SparseVector, Rbnm::SparseMatrixCSC, Nmodes::Integer,
         Nbranches::Integer, invLnm, Gnm, Cnm, layout::ModeLayout,
         ::Type{T} = Float64; transposed = false, backend = CPU())
@@ -300,8 +344,8 @@ Nothing sized by the circuit is built on the host on a backend: the complex
 pattern is built and transposed there and expanded there, and the only host
 inputs are the node adjacency and the active mode rows.
 """
-function realjacobianstructure(Amatrixindices::Matrix,
-    Amatrixconjindices::Matrix, Ljb::SparseVector, Rbnm::SparseMatrixCSC,
+function realjacobianstructure(Amatrixindices::AbstractMatrix,
+    Amatrixconjindices::AbstractMatrix, Ljb::SparseVector, Rbnm::SparseMatrixCSC,
     Nmodes::Integer, Nbranches::Integer, invLnm, Gnm, Cnm, layout::ModeLayout,
     ::Type{T} = Float64; transposed::Bool = false,
     backend = CPU()) where {T<:Real}
@@ -315,8 +359,8 @@ function realjacobianstructure(Amatrixindices::Matrix,
     Cx = transposed ? transposepattern(C, backend) : C
     Pd = deviceexpandrealpattern(Cx.colptr, Cx.rowval, layout, n, backend)
     return backend isa CPU ?
-        SparseMatrixCSC(Pd.m, Pd.n, Array(Pd.colptr), Array(Pd.rowval),
-            zeros(T, nnz(Pd))) : Pd
+        SparseMatrixCSC(Pd.m, Pd.n, Pd.colptr, Pd.rowval, zeros(T, nnz(Pd))) :
+        Pd
 end
 
 """
@@ -331,11 +375,12 @@ travel with the destinations.
 
 The grouping is stable, which is what leaves the column indices of a
 transposed structure ascending within each row ([`transposepattern`](@ref)).
-A histogram with an atomic cursor is not stable, so the order the positions
+The host does a serial counting sort, stable as it is. On a device a
+histogram with an atomic cursor is not stable, so the order the positions
 were emitted in is restored afterwards by sorting each segment. A segment is
 a row of the structure being transposed, and the sort costs its length
-times the displacement the cursor introduced, which is none on the CPU
-backend and depends on the scheduling on a device.
+times the displacement the cursor introduced, which depends on the
+scheduling.
 """
 function segmentbydest!(seg::AbstractVector, perm::AbstractVector,
     dest::AbstractVector, backend)
@@ -346,6 +391,26 @@ function segmentbydest!(seg::AbstractVector, perm::AbstractVector,
 
     # count, then turn the counts into the segment pointer
     fill!(seg, zero(eltype(seg)))
+    if backend isa CPU
+        # on the host a serial counting sort, stable by construction
+        @inbounds for k in eachindex(dest)
+            seg[dest[k]+1] += one(eltype(seg))
+        end
+        exclusiveprefix!(seg)
+        cursor = copy(seg)
+        @inbounds for k in eachindex(dest)
+            d = dest[k]
+            perm[cursor[d]] = k
+            cursor[d] += one(eltype(cursor))
+        end
+        return seg, perm
+    end
+    # (a dynamic call, so that a caller whose backend is not inferred keeps no
+    # edge to the CPU backend's kernels)
+    return Base.invokelatest(devicesegmentbydest!, seg, perm, dest, backend)
+end
+function devicesegmentbydest!(seg, perm, dest, backend)
+    nbins = length(seg) - 1
     counthistogram!(backend)(seg, dest; ndrange = length(dest))
     KernelAbstractions.synchronize(backend)
     exclusiveprefix!(seg)

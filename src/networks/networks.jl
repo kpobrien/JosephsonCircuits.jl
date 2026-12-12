@@ -826,7 +826,10 @@ Maxwell inductance (per unit length) matrix `L`, a symmetric mxm Maxwell
 capacitance matrix (per unit length) `Cmaxwell`, a physical length `l`, and an
 angular frequency `omega`. For an array of angular frequencies `omega`, of
 any length, it returns a 2mx2mxn array of the chain matrices along its
-third dimension, as the other per frequency networks do.
+third dimension, as the other per frequency networks do. The modes are
+those of [`ZC_basis_coupled_tlines`](@ref), which uses the symmetric parts
+of real `L` and `Cmaxwell`, so lines in a homogeneous dielectric, whose
+modes share one velocity, have the chain matrix of their closed form.
 ```
 V_1, I_1 -->  ======== <-- I_{m+1}, V_{m+1}
 V_2, I_2 -->  ======== <-- I_{m+2}, V_{m+2}
@@ -876,12 +879,10 @@ function A_coupled_tlines(L,Cmaxwell,l,omega)
     # compute the basis for the coupled lines
     b = ZC_basis_coupled_tlines(L,Cmaxwell)
     TI = b.TI
-    TV = b.TV
     ZC = b.ZC
     lambda = b.lambda
 
     TIinv = inv(TI)
-    TVinv = inv(TV)
     YC = inv(ZC)
 
     # pre-compute these matrix products. they are the same for every frequency
@@ -925,6 +926,17 @@ function A_coupled_tlines(L,Cmaxwell,l,omega)
 end
 
 
+"""
+    A_coupled_tlines!(phi11, phi12, phi21, phi22, phi_tmp, TI, TIinv,
+        ZC_TI, TIinv_YC, coshgammal, sinhgammal)
+
+Write the four blocks of the chain (ABCD) matrix of coupled transmission
+lines at one frequency into `phi11`, `phi12`, `phi21` and `phi22`, from
+the current eigenbasis `TI` and its inverse `TIinv`, the products
+`ZC_TI = ZC*TI` and `TIinv_YC = TIinv*YC`, and `cosh(gamma*l)` and
+`sinh(gamma*l)` of the modes; `phi_tmp` is workspace of the same size.
+[`A_coupled_tlines`](@ref) calls it at each frequency.
+"""
 function A_coupled_tlines!(phi11, phi12, phi21, phi22, phi_tmp, TI, TIinv,
     ZC_TI, TIinv_YC, coshgammal, sinhgammal)
 
@@ -953,7 +965,12 @@ end
 
 Return the characteristic impedance matrix `ZC` and eigenbasis for current
 `TI` and voltage `TV` from the inductance per unit length matrix `L` and
-Maxwell capacitance per unit length matrix `Cmaxwell`.
+Maxwell capacitance per unit length matrix `Cmaxwell`. Both are symmetric.
+Of real matrices the symmetric parts are decomposed, so that the
+eigenvectors `U` and `S` are orthonormal also where eigenvalues repeat, as
+the modal velocities of lines in a homogeneous dielectric all do. Complex
+matrices, of lines with loss, are decomposed as they are: their
+eigenvectors are not orthonormal, and are used through their inverses.
 
 # Arguments
 - `L`: inductance per unit length matrix.
@@ -964,14 +981,15 @@ Maxwell capacitance per unit length matrix `Cmaxwell`.
 - `TI`: matrix which transforms mode currents to currents, I = TI*Im. Computed
         from TI = U*theta*S.
 - `TV`: matrix which transforms mode voltages to voltages, V = TV*Vm. Computed
-        from TV = U*inv(theta)*S.
+        from TV = inv(U)ᵀ*inv(theta)*inv(S)ᵀ, the inverse of the transpose
+        of `TI`, which is U*inv(theta)*S for orthonormal `U` and `S`.
 - `theta`: Diagonal matrix with the square roots of the eigenvalues of
         Cmaxwell along the diagonals.
-- `U`: eigenvectors of Cmaxwell.
+- `U`: eigenvectors of Cmaxwell, orthonormal for a real one.
 - `lambda`: Diagonal matrix with the square roots of the eigenvalues of
-        theta*Ut*L*U*theta along the diagonals. `lambda` is related
+        theta*inv(U)*L*U*theta along the diagonals. `lambda` is related
         to the propagation constant, gamma, as gamma^2 = -omega^2*lambda^2.
-- `S`: eigenvectors of theta*Ut*L*U*theta.
+- `S`: eigenvectors of theta*inv(U)*L*U*theta, orthonormal for a real one.
 
 # Examples
 ```jldoctest
@@ -984,12 +1002,11 @@ c = JosephsonCircuits.speed_of_light
 L, C = JosephsonCircuits.even_odd_to_maxwell(Zeven, Zodd, neven, nodd)
 b = JosephsonCircuits.ZC_basis_coupled_tlines(L,C)
 @show b.ZC
-@show b.TI
-@show b.TV
+println(isapprox(b.TV*b.TI', [1 0; 0 1]))
 @show Matrix(b.theta)
 @show b.U
 @show Matrix(b.lambda)
-@show b.S
+println(isapprox(b.S'*b.S, [1 0; 0 1]))
 println(isapprox(Zeven,b.ZC[1,1]+b.ZC[1,2]))
 println(isapprox(Zodd,b.ZC[1,1]-b.ZC[1,2]))
 println(isapprox(neven,b.lambda[2,2]*c))
@@ -997,12 +1014,11 @@ println(isapprox(nodd,b.lambda[1,1]*c))
 
 # output
 b.ZC = [49.999999999999986 0.9999999999999929; 0.9999999999999929 49.999999999999986]
-b.TI = [-6.063012846509498e-6 -5.997716107132906e-6; 6.063012846509498e-6 -5.997716107132906e-6]
-b.TV = [-82467.25063230767 -83365.06614665617; 82467.25063230767 -83365.06614665617]
+true
 Matrix(b.theta) = [8.48205146197092e-6 0.0; 0.0 8.574394996376037e-6]
 b.U = [-0.7071067811865475 -0.7071067811865475; -0.7071067811865475 0.7071067811865475]
 Matrix(b.lambda) = [3.6024922281400425e-9 0.0; 0.0 3.669205047179673e-9]
-b.S = [0.0 1.0; 1.0 0.0]
+true
 true
 true
 true
@@ -1015,24 +1031,43 @@ Edition. Wiley, 2008.
 """
 function ZC_basis_coupled_tlines(L,Cmaxwell)
 
+    # the eigenvalues, the eigenvectors and their inverse of each matrix
+    # (see `basiseigen`)
+
     # compute U and theta
-    vals, vecs = eigen(Cmaxwell)
-    U = vecs
+    vals, U, Uinv = basiseigen(Cmaxwell)
     theta = Diagonal(sqrt.(vals))
 
     # compute S and lambda
-    vals, vecs = eigen(theta*U'*L*U*theta)
+    vals, S, Sinv = basiseigen(theta*Uinv*L*U*theta)
     lambda = Diagonal(sqrt.(vals))
-    S = vecs
 
     # compute TI and TV
     TI = U*theta*S
-    TV = U*inv(theta)*S
+    TV = transpose(Uinv)*inv(theta)*transpose(Sinv)
 
     # compute ZC and YC
-    ZC = U*inv(theta)*S*lambda*S'*inv(theta)*U'
+    ZC = U*inv(theta)*S*lambda*Sinv*inv(theta)*Uinv
 
     return CoupledLinesBasis(ZC, TI, TV, theta, U, lambda,S)
+end
+
+# The eigenvalues and eigenvectors of a matrix of the coupled line basis,
+# and the inverse of the eigenvectors. A real one, symmetric or a product
+# symmetric only to rounding, has those of its symmetric part from the
+# symmetric eigensolver, orthonormal also where eigenvalues repeat, where
+# the general eigensolver's are not orthogonal, and their inverse is their
+# transpose. A complex one has the general eigensolver's, of the matrix as
+# it is, and their computed inverse: a complex symmetric matrix is not
+# Hermitian, its eigenvectors are not orthonormal, and the product formed
+# with them is not symmetric.
+function basiseigen(M::AbstractMatrix{<:Real})
+    vals, vecs = eigen(Symmetric((M + transpose(M))/2))
+    return vals, vecs, transpose(vecs)
+end
+function basiseigen(M::AbstractMatrix)
+    vals, vecs = eigen(Matrix(M))
+    return vals, vecs, inv(vecs)
 end
 
 """
@@ -1952,7 +1987,8 @@ o-------------o
 An attenuator between unequal impedances has a minimum attenuation,
 `20*log10(sqrt(rho-1)+sqrt(rho))` dB with `rho` the ratio of the larger
 impedance to the smaller, below which it would need negative resistances; a
-smaller `attenuationdB` throws an `ArgumentError`. A T and a Pi attenuator
+smaller `attenuationdB` throws an `ArgumentError`, and so do impedances
+other than positive real ones. A T and a Pi attenuator
 between the same impedances are the same two-port, so this is also the
 matrix of [`ABCD_attenuator_Pi`](@ref). With `A` the voltage attenuation
 `10^(-attenuationdB/20)`, `c = (1+A^2)/(2A)` and `s = (1-A^2)/(2A)`, it is
@@ -2037,9 +2073,14 @@ function ABCD_attenuator_Pi!(ABCD, Zsource::Number,Zload::Number,attenuationdB::
     return ABCD_attenuator!(ABCD, Zsource, Zload, attenuationdB)
 end
 
-# refuse an attenuation below the minimum of a resistive attenuator between
-# the impedances Zsource and Zload
+# refuse impedances other than positive real ones, between which a
+# resistive attenuator is, and an attenuation below the minimum of one
+# between the impedances Zsource and Zload
 function checkattenuation(Zsource::Number,Zload::Number,attenuationdB::Number)
+    if !(isreal(Zsource) && isreal(Zload) && real(Zsource) > 0 && real(Zload) > 0)
+        throw(ArgumentError(lazy"A resistive attenuator is between positive real impedances, not the source and load impedances of $(Zsource) and $(Zload) Ohms."))
+    end
+    Zsource, Zload = real(Zsource), real(Zload)
     rho = max(Zsource,Zload)/min(Zsource,Zload)
     attenuationdBmin = 20*log10(sqrt(rho-1)+sqrt(rho))
     if attenuationdB < attenuationdBmin

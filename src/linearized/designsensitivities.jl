@@ -254,9 +254,12 @@ Carrying the direction, rather than scaling a relative derivative, is
 what makes the result exact for complex component values: a parameter
 which rotates a value in the complex plane, a loss tangent, say, has
 `dv/dp` not parallel to `v`, which no single relative derivative can
-represent. All the components a parameter touches merge into one
-contraction, so a design variable shared across a long line costs one
-contraction rather than one per cell.
+represent. The direction is carried as the complex rescale
+`(dv_k/dp_j)/v_k` of the component's stamp, so a component which a
+parameter moves must have a nonzero value at `p`; one whose value is zero
+there is an `ArgumentError`. All the components a parameter touches merge
+into one contraction, so a design variable shared across a long line costs
+one contraction rather than one per cell.
 
 Returns `(out, dSdp)`: the full [`hbsolve`](@ref) output, and a keyed
 array `dS/dp` with the axes of the scattering sensitivity and a

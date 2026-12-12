@@ -39,7 +39,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         mnadc = hbnlsolve(wp, (16,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true)
+            rtol = 1e-12, dc = true, odd = true)
         @test mnadc.solverinfo.converged
 
         # the DC node flux of the gauge fixed node should be zero
@@ -49,7 +49,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         # with no DC source, including the DC mode should not change the
         # nonzero frequency modes
         mnanodc = hbnlsolve(wp, (16,), sources, circuit, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test mnanodc.solverinfo.converged
         for m in mnanodc.modes
             for node in ["1", "2"]
@@ -87,7 +87,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         mnadc = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true)
+            rtol = 1e-12, dc = true, odd = true)
         @test mnadc.solverinfo.converged
 
         # the DC flux of the reference node of the floating component is
@@ -98,7 +98,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         # with no DC source, the nonzero frequency modes are unchanged by
         # including the DC mode
         mnanodc = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test mnanodc.solverinfo.converged
         for m in mnanodc.modes
             for node in ["1", "2", "3"]
@@ -133,7 +133,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         mnadc = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true)
+            rtol = 1e-12, dc = true, odd = true)
         @test mnadc.solverinfo.converged
 
         # both floating components are gauge fixed at their reference nodes
@@ -143,7 +143,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
             atol = 1e-12)
 
         mnanodc = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test mnanodc.solverinfo.converged
         for m in mnanodc.modes
             for node in ["1", "2", "3"]
@@ -185,7 +185,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         ]
 
         mnadc = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true)
+            rtol = 1e-12, dc = true, odd = true)
         @test mnadc.solverinfo.converged
 
         # the DC branch flux of the island inductor equals L1*Idc. the
@@ -210,7 +210,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         ]
 
         sol = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true, keyedarrays = false)
+            rtol = 1e-12, dc = true, odd = true, keyedarrays = false)
         @test sol.solverinfo.converged
         @test isapprox(maximum(sol.dcnodevoltage), Idc*50.0; rtol = 1e-9)
         @test count(!iszero, sol.dcnodevoltage) == 1
@@ -232,16 +232,16 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         out = hbnlsolve(wp, (16,), sources, circuit, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test out.solverinfo.converged
         # the result must match the real-typed definitions
         ref = hbnlsolve(wp, (16,), sources, circuit, jpacircuit()[2];
-            atol = 1e-12)
+            rtol = 1e-12)
         @test isapprox(Array(out.nodeflux), Array(ref.nodeflux), atol = 1e-10)
 
         # and the DC gauge case with complex-typed definitions
         outdc = hbnlsolve(wp, (16,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true)
+            rtol = 1e-12, dc = true, odd = true)
         @test outdc.solverinfo.converged
     end
 
@@ -268,7 +268,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         out = hbnlsolve(wp, (16,), sources, circuit, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test out.solverinfo.converged
         # the node fluxes at the pump frequency, as reference values
         @test isapprox(Vector(out.nodeflux(outputmode=(1,))),
@@ -283,24 +283,24 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         out = hbnlsolve(wp, (16,), sources, circuit, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test out.solverinfo.converged
 
         # the converged node fluxes supplied as a plain vector, and as a
         # keyed array; the auxiliary currents are initialized from the
-        # constitutive relations, so the start is converged and takes no
-        # step
+        # constitutive relations, so the start meets the tolerance and
+        # the one step from it shows it a root
         for x0 in (Vector(out.nodeflux[:]), out.nodeflux)
             warm = hbnlsolve(wp, (16,), sources, circuit, circuitdefs;
-                atol = 1e-12, x0 = x0)
+                rtol = 1e-12, x0 = x0)
             @test warm.solverinfo.initialresidual < 1e-12
-            @test warm.solverinfo.stages[end].iterations == 0
+            @test warm.solverinfo.stages[end].iterations == 1
             @test isapprox(out.nodeflux, warm.nodeflux, atol = 1e-9)
         end
 
         # an initial value with an invalid length throws
         @test_throws DimensionMismatch hbnlsolve(wp, (16,), sources,
-            circuit, circuitdefs; atol = 1e-12,
+            circuit, circuitdefs; rtol = 1e-12,
             x0 = zeros(Complex{Float64}, 3))
     end
 
@@ -316,7 +316,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         ref = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true)
+            rtol = 1e-12, dc = true, odd = true)
         @test ref.solverinfo.converged
         Nmodes = length(ref.modes)
         dcindex = findfirst(==((0,)), collect(ref.modes))
@@ -326,9 +326,9 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         x0 = Vector(ref.nodeflux[:])
         x0[dcindex] += 5.0
         shifted = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true, x0 = x0)
+            rtol = 1e-12, dc = true, odd = true, x0 = x0)
         @test shifted.solverinfo.initialresidual < 1e-12
-        @test shifted.solverinfo.stages[end].iterations == 0
+        @test shifted.solverinfo.stages[end].iterations == 1
         @test isapprox(Vector(ref.nodeflux[:]),
             Vector(shifted.nodeflux[:]), atol = 1e-9)
         # the gauge fixed flux is zero in the returned solution
@@ -365,7 +365,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         # having nowhere to go, so this has a bounded solution: a net
         # Idc*1e-10 into a pair of 50 ohm paths to ground.
         solnb = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true, keyedarrays = false)
+            rtol = 1e-12, dc = true, odd = true, keyedarrays = false)
         @test solnb.solverinfo.converged
         @test isapprox(maximum(solnb.dcnodevoltage), Idc*1e-10/(2/50.0);
             rtol = 1e-6)
@@ -377,7 +377,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
             (mode=(0,),port=3,current=-Idc),
         ]
         out = hbnlsolve(wp, (8,), sources2, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true)
+            rtol = 1e-12, dc = true, odd = true)
         @test out.solverinfo.converged
     end
 
@@ -398,7 +398,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         wp = (2*pi*4.75001*1e9,)
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
         out = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, dc = true, odd = true)
+            rtol = 1e-12, dc = true, odd = true)
         @test out.solverinfo.converged
         @test isapprox(abs(out.nodeflux(outputmode=(0,),node="1")), 0.0,
             atol = 1e-12)
@@ -429,9 +429,9 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
         many = hbnlsolve(wp, (16,), sources,
             circuitwith([30000.0, 30000.0, 30000.0]), circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         one_ = hbnlsolve(wp, (16,), sources, circuitwith([10000.0]),
-            circuitdefs; atol = 1e-12)
+            circuitdefs; rtol = 1e-12)
         @test many.solverinfo.converged
         @test one_.solverinfo.converged
         @test isapprox(Vector(many.nodeflux[:]), Vector(one_.nodeflux[:]),
@@ -450,11 +450,11 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         push!(cmix,("C3", "3", "0", Capacitor(:Cj)))
         cmix = Circuit(cmix)
         mix = hbnlsolve(wp, (8,), sources, cmix, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test mix.solverinfo.converged
     end
 
-    @testset "mnagaugenormalize! and mnaungaugedkcl" begin
+    @testset "mnagaugenormalize!" begin
         # normalization subtracts the reference node DC flux from every
         # node of the component and leaves other modes untouched
         Nmodes = 2
@@ -462,58 +462,6 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         x = Complex{Float64}[1+2im, 3, 4+2im, 5, 9, 9]
         JosephsonCircuits.mnagaugenormalize!(x, [[2,3]], wmodes, Nmodes)
         @test x == Complex{Float64}[0, 3, 3, 5, 9, 9]
-
-        # the reconstruction removes exactly the gauge contribution x[g]
-        # from the gauge rows of the node block and nothing else
-        F = Complex{Float64}[0.5, 2.0, 0.0, 7.0, 9.0]
-        xs = Complex{Float64}[0.5, 1.0, 0.25, 1.0, 1.0]
-        Fkcl = JosephsonCircuits.mnaungaugedkcl(F, xs, [1, 3], 4)
-        @test Fkcl == Complex{Float64}[0.0, 2.0, -0.25, 7.0]
-        # a case a bare gauge-coordinate surrogate would wrongly accept:
-        # the gauge flux is tiny but the augmented residual at the gauge
-        # row is large, so the physical KCL residual F[g] - x[g] is large
-        F2 = Complex{Float64}[0.3, 0.0]
-        x2 = Complex{Float64}[1e-14, 0.0]
-        @test abs(JosephsonCircuits.mnaungaugedkcl(F2, x2, [1], 2)[1]) > 0.29
-
-        # the acceptance policy: block-relative infinity norms on both
-        # sides, independent of the auxiliary state and of the number of
-        # driven rows, and rejecting non-finite residuals
-        b = Complex{Float64}[1.0, 1.0, 0.0]
-        atol = 1e-10
-        # a compatible residual well inside the tolerance is accepted
-        Fok = Complex{Float64}[1e-11, 0.0, 0.0]
-        xok = Complex{Float64}[0.0, 0.0, 0.0, 1e9]
-        ok, nk, tol = JosephsonCircuits.mnavalidatekcl(Fok, xok, [1], 3,
-            b, atol)
-        @test ok
-        @test nk == 1e-11
-        # the applied tolerance is returned for diagnostics
-        @test tol == 10*atol*(1 + 1.0)
-        # the surrogate-defeating case is rejected by the policy
-        okbad, nkbad = JosephsonCircuits.mnavalidatekcl(
-            Complex{Float64}[0.3, 0.0, 0.0], Complex{Float64}[1e-14, 0, 0, 0],
-            [1], 3, b, atol)
-        @test !okbad
-        @test nkbad > 0.29
-        # duplicating driven rows does not loosen the per-row tolerance
-        # (infinity-norm source scale), unlike a Euclidean scale
-        bmany = Complex{Float64}[fill(1.0, 100); 0.0]
-        Fedge = zeros(Complex{Float64}, 101)
-        Fedge[1] = 25*atol
-        xz = zeros(Complex{Float64}, 102)
-        okedge, = JosephsonCircuits.mnavalidatekcl(Fedge, xz, [1], 101,
-            bmany, atol)
-        @test !okedge  # 25*atol > 10*atol*(1 + 1) regardless of row count
-        # a non-finite reconstructed residual fails
-        oknan, = JosephsonCircuits.mnavalidatekcl(
-            Complex{Float64}[NaN, 0.0, 0.0], xok, [1], 3, b, atol)
-        @test !oknan
-        # a non-finite source scale would make the tolerance infinite and
-        # accept anything, so it fails the validation
-        okinf, = JosephsonCircuits.mnavalidatekcl(Fok, xok, [1], 3,
-            Complex{Float64}[Inf, 0.0, 0.0], atol)
-        @test !okinf
     end
 
     @testset "isnumericallyzero" begin
@@ -554,20 +502,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
             0.0, (NaN, -w1))
     end
 
-    @testset "checkstaticstiffnessvalues and element contract" begin
-        # zero and NaN inductances are rejected with informative errors
-        @test_throws ArgumentError JosephsonCircuits.checkstaticstiffnessvalues(
-            [:P,:R,:L], Any[1, 50.0, 0.0])
-        @test_throws ArgumentError JosephsonCircuits.checkstaticstiffnessvalues(
-            [:P,:R,:Lj], Any[1, 50.0, NaN])
-        # an infinite inductance would make Lscale infinite; an open
-        # circuit is represented by omitting the branch
-        @test_throws ArgumentError JosephsonCircuits.checkstaticstiffnessvalues(
-            [:P,:R,:L], Any[1, 50.0, Inf])
-        # finite values are accepted
-        @test isnothing(JosephsonCircuits.checkstaticstiffnessvalues(
-            [:P,:R,:L], Any[1, 50.0, 1e-9]))
-
+    @testset "the element value contract" begin
         # end-to-end: a zero inductance in a solve is rejected
         circuit = Any[]
         push!(circuit,("P1", "1", "0", Port(1; Z0 = :Rleft)))
@@ -579,7 +514,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         wp = (2*pi*4.75001*1e9,)
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
         @test_throws ArgumentError hbnlsolve(wp, (8,), sources, circuit,
-            circuitdefs; atol = 1e-12)
+            circuitdefs; rtol = 1e-12)
 
         # end-to-end: an infinite inductance in a solve is rejected with
         # an informative error (an open circuit is represented by omitting
@@ -594,7 +529,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
             :Cj => 1000.0e-15, :Rleft => 50.0, :L1 => 300.0e-12,
             :Linf => Inf)
         @test_throws ArgumentError hbnlsolve(wp, (8,), sources, circuit2,
-            circuitdefs2; atol = 1e-12, dc = true, odd = true)
+            circuitdefs2; rtol = 1e-12, dc = true, odd = true)
     end
 
     @testset "non-finite frequency and source inputs" begin
@@ -622,11 +557,10 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         end
     end
 
-    @testset "invalid inductances through hblinsolve" begin
-        # the element value contract fires with the informative message in
-        # the linearized solver as well: matrix assembly builds Inf or NaN
-        # entries silently, so the contract check is empirically the first
-        # failure for all of these values (verified for both solvers).
+    @testset "invalid component values through the solvers" begin
+        # a value the matrices cannot stamp is refused with the informative
+        # message by both solvers, at the binding of the values, before the
+        # assembly would build Inf or NaN entries silently
         cir = Any[]
         push!(cir,("P1", "1", "0", Port(1; Z0 = :R)))
         push!(cir,("C1", "1", "2", Capacitor(:C))); push!(cir,("Lj1", "2", "0", JosephsonJunction(:Lj)))
@@ -654,6 +588,25 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
             @test errnl isa ArgumentError
             @test occursin(fragment, sprint(showerror, errnl))
         end
+        # a resistance of zero, whose conductance is infinite, is refused
+        # by name where the linearized solve returned a scattering matrix of
+        # NaN; an infinite one leaves its branch open, which reflects the
+        # whole wave
+        rcir = Any[]
+        push!(rcir,("P1", "1", "0", Port(1; Z0 = :R)))
+        push!(rcir,("R1", "1", "2", Resistor(:Rbad))); push!(rcir,("Lj1", "2", "0", JosephsonJunction(:Lj)))
+        push!(rcir,("C2", "2", "0", Capacitor(:C)))
+        rcir = Circuit(rcir)
+        rdefs(v) = Dict(:R=>50.0,:C=>1e-13,:Lj=>1e-9,:Rbad=>v)
+        err = try
+            hblinsolve([2*pi*5.0001e9], rcir, rdefs(0.0))
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError && occursin("R1", sprint(showerror, err))
+        @test isapprox(only(Array(hblinsolve([2*pi*5.0001e9], rcir,
+            rdefs(Inf)).S)), 1; atol = 1e-12)
     end
 
     @testset "debugJacobian with the MNA formulation" begin
@@ -708,9 +661,46 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         ]
         # the mode (2,-1) has frequency 2*w1 - w2 = 0
         @test_throws ArgumentError hbnlsolve(wp, (2,2), sources, circuit,
-            circuitdefs; atol = 1e-12)
+            circuitdefs; rtol = 1e-12)
         # the two tone solves of the suite show incommensurate drives are
         # accepted, and "isnumericallyzero" the bound's accepting side
+    end
+
+    @testset "tones with two retained modes at one frequency" begin
+        # the modes (3,0) and (0,1) of the tones (w, 3w) are one frequency,
+        # which independent tones would carry as two unknowns: refused,
+        # the zero frequency being the special case above. The same drive
+        # is one tone with sources on its first and third harmonics
+        circuit, circuitdefs = testjpacircuit()
+        w = 2*pi*4.75*1e9
+        Ip, I3 = 0.00565e-6, 0.003e-6
+        sources = [(mode=(1,0),port=1,current=Ip), (mode=(0,1),port=1,current=I3)]
+        two(w2, harmonics) = hbnlsolve((w, w2), harmonics, sources, circuit,
+            circuitdefs; atol = 1e-12, keyedarrays = false)
+        @test_throws ArgumentError two(3*w, (3,1))
+        # the message names the combination of the tones which vanishes
+        # and the one tone form
+        message = try two(3*w, (3,1)) catch e; sprint(showerror, e) end
+        @test occursin("(3, -1)", message)
+        @test occursin("one tone", message)
+        # an offset the sums resolve is two frequencies, and tones
+        # commensurate only through modes which are not retained are
+        # accepted: with (1,1) harmonics no retained mode is at 3w twice
+        @test two(3*w*(1 + 1e-12), (3,1)).solverinfo.converged
+        pump = two(3*w, (1,1))
+        @test pump.solverinfo.converged
+        # two modes at opposite frequencies are one, a mode and another's
+        # conjugate: (2,-1) of the tones (w, 3w) is at -w, as (1,0) at w
+        @test JosephsonCircuits.coincidentmodes([(1,0), (2,-1)], (w, 3*w);
+            conjugates = true) == ((1,0), (2,-1))
+        @test isnothing(JosephsonCircuits.coincidentmodes([(1,0), (2,-1)],
+            (w, 3*w); conjugates = false))
+        # the linearization refuses the pair among its own modes, which
+        # the pump solve with (1,1) harmonics does not retain
+        @test_throws ArgumentError hblinsolve(2*pi*4.8e9, circuit, circuitdefs;
+            nonlinear = pump, Nmodulationharmonics = (3,1))
+        @test_throws ArgumentError hbsolve(2*pi*4.8e9, (w, 3*w), sources,
+            (3,1), (1,1), circuit, circuitdefs)
     end
 
     @testset "hblinsolve beat frequency cancellation" begin
@@ -727,7 +717,7 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
             (mode=(0,1),port=1,current=0.00265e-6),
         ]
         @test_throws ArgumentError hbsolve([2*pi*1.0], wp, sources, (1,1),
-            (2,2), circuit, circuitdefs; atol = 1e-12,
+            (2,2), circuit, circuitdefs; rtol = 1e-12,
             threewavemixing = false, fourwavemixing = true)
         # a signal away from the beat is on the accepting side of the bound,
         # which "isnumericallyzero" checks
@@ -779,9 +769,9 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         keyed = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         plain = hbnlsolve(wp, (8,), sources, circuit, circuitdefs;
-            atol = 1e-12, keyedarrays = false)
+            rtol = 1e-12, keyedarrays = false)
 
         # the output length is the number of node fluxes, without the
         # auxiliary variables, and the values match the keyed output
@@ -791,20 +781,26 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
             atol = 1e-12)
     end
 
-    @testset "calcstaticfluxcomponents and calcdcgaugeindices" begin
-        # node 2 is isolated (no static edges); nodes 3 and 4 are joined by
+    @testset "the inductive subnetworks and calcdcgaugeindices" begin
+        # node 1 is isolated (no static edges); nodes 2 and 3 are joined by
         # a junction with no path to ground
-        comps = JosephsonCircuits.calcstaticfluxcomponents(
-            [:P,:R,:C,:Lj,:C],[2 2 2 3 4;1 1 3 4 1],
-            Any[1,50.0,1e-13,1e-9,1e-12],4)
-        @test comps == [[2],[3,4]]
-        # an inductor to ground removes the gauge freedom
-        @test JosephsonCircuits.calcstaticfluxcomponents(
-            [:P,:R,:L],[2 2 2;1 1 1],Any[1,50.0,1e-9],2) == Vector{Int64}[]
-        # an infinite inductance is an open circuit at zero frequency and
-        # provides no static stiffness, so the node remains floating
-        @test JosephsonCircuits.calcstaticfluxcomponents(
-            [:P,:R,:L],[2 2 2;1 1 1],Any[1,50.0,Inf],2) == [[2]]
+        function groups(c; open = false)
+            psc = compile(c)
+            values = Any[psc.componentvalues...]
+            open && (values[psc.componenttypes .== :L] .= Inf)
+            sn = JosephsonCircuits.subnetworks(psc, values)
+            return [psc.nodenames[g] for g in sn.inductive.groups]
+        end
+        @test groups(Circuit([(:p, 1, 0, Port(1)), (:c1, 1, 2, Capacitor(1e-13)),
+            (:j, 2, 3, JosephsonJunction(1e-9)), (:c2, 3, 0, Capacitor(1e-12))])) ==
+            [["1"], ["2", "3"]]
+        # an inductor to ground removes the gauge freedom; an infinite
+        # inductance is an open circuit at zero frequency and provides no
+        # static stiffness, so the node remains floating
+        grounded = Circuit([(:p, 1, 0, Port(1)), (:l, 1, 0, Inductor(1e-9))])
+        @test isempty(groups(grounded))
+        @test groups(grounded; open = true) == [["1"]]
+        comps = [[2], [3, 4]]
         # one gauge per floating component and zero-frequency mode
         @test JosephsonCircuits.calcdcgaugeindices(
             comps,[0.0,2pi*4e9],2) == [1,3]
@@ -926,7 +922,7 @@ end
         ws = 2*pi*(4.6:0.1:4.9)*1e9
         wp = (2*pi*4.75001*1e9,)
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
-        kwargs = (atol = 1e-12, returnSnoise = true, returnnodeflux = true,
+        kwargs = (rtol = 1e-12, returnSnoise = true, returnnodeflux = true,
             returnvoltage = true, returnnodefluxadjoint = true,
             keyedarrays = false)
         out = hbsolve(ws, wp, sources, (4,), (8,), circuit, circuitdefs;
@@ -972,7 +968,7 @@ end
         # (numerically) the pump frequency produces a zero total frequency
         ws = [wp[1]*(1 + 2*eps())]
         @test_throws ArgumentError hbsolve(ws, wp, sources, (4,), (8,),
-            circuit, circuitdefs; atol = 1e-12, threewavemixing = true)
+            circuit, circuitdefs; rtol = 1e-12, threewavemixing = true)
     end
 
     @testset "hblinsolve complex storage and symbolic resistor" begin
@@ -1125,13 +1121,13 @@ end
         wp = (2*pi*4.75001*1e9,)
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
         withdc = hbsolve(ws, wp, sources, (4,), (8,), circuit,
-            circuitdefs; atol = 1e-12, dc = true, threewavemixing = true)
+            circuitdefs; rtol = 1e-12, dc = true, threewavemixing = true)
         @test withdc.nonlinear.solverinfo.converged
         @test all(isfinite, withdc.linearized.S)
         # with no DC drive, including the DC pump mode must not change the
         # scattering parameters
         plain = hbsolve(ws, wp, sources, (4,), (8,), circuit, circuitdefs;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test isapprox(
             plain.linearized.S(outputmode=(0,),outputport=1,
                 inputmode=(0,),inputport=1),
@@ -1182,40 +1178,34 @@ end
 
         # eliminating the auxiliary branch currents from the coupled
         # inductor stamps must reproduce exactly the coupled part of the
-        # scaled nodal inverse inductance matrix, Lscale*Rbn'*inv(L)*Rbn,
-        # assembled by the production conjugation-free machinery.
-        Lb = JosephsonCircuits.SparseArrays.sparsevec([1,2],
-            [3e-10, 5e-10], 3)
+        # scaled nodal inverse inductance matrix, Lscale*Rc'*inv(L)*Rc,
+        # assembled by the production conjugation-free machinery. Three
+        # coupled inductors, the last two on one branch.
         k = 0.9
         M = k*sqrt(3e-10*5e-10)
-        Mb = JosephsonCircuits.SparseArrays.sparse([1,2],[2,1],[M,M],3,3)
+        M23 = 0.4*sqrt(5e-10*7e-10)
+        Lc = JosephsonCircuits.SparseArrays.sparse([1,2,3,1,2,2,3],
+            [1,2,3,2,1,3,2], [3e-10,5e-10,7e-10,M,M,M23,M23], 3, 3)
         Rbn = JosephsonCircuits.SparseArrays.sparse([1,1,2,2,3],
             [1,2,2,3,3],[1,-1,1,-1,1],3,3)
         Nmodes = 2
         Nnodal = 3*Nmodes
         Lscale = 2e-10
-        cb = JosephsonCircuits.mnacoupledbranches(Mb)
-        @test cb == [1,2]
+        cb = [1,2,2]
         Ntot = Nnodal + length(cb)*Nmodes
-        A = Matrix(JosephsonCircuits.calcAmnaind(cb, Lb, Mb, Rbn, Nmodes,
+        A = Matrix(JosephsonCircuits.calcAmnaind(cb, Lc, Rbn, Nmodes,
             Nnodal, Ntot, Lscale))
         B = A[1:Nnodal, Nnodal+1:end]
         C = A[Nnodal+1:end, 1:Nnodal]
         D = A[Nnodal+1:end, Nnodal+1:end]
         schur = -B*(D\C)
         # the reference: the nodal inverse inductance of the coupled
-        # branches, Rbn'*inv(L)*Rbn with L the branch inductance matrix,
-        # repeated over the modes
-        idx = Lb.nzind
-        L = Matrix(Mb[idx, idx]) + Diagonal(Vector(Lb[idx]))
-        R = Matrix(Rbn[idx, :])
+        # inductors, Rc'*inv(L)*Rc with L their inductance matrix and Rc
+        # the incidence of their branches, repeated over the modes
+        L = Matrix(Lc)
+        R = Matrix(Rbn[cb, :])
         ref = Lscale .* kron(transpose(R)*(L \ R), I(Nmodes))
         @test isapprox(schur, ref, rtol = 1e-12)
-
-        # a coupled branch without a self inductance is rejected
-        Lbbad = JosephsonCircuits.SparseArrays.sparsevec([1], [3e-10], 3)
-        @test_throws ArgumentError JosephsonCircuits.calcAmnaind(cb, Lbbad,
-            Mb, Rbn, Nmodes, Nnodal, Ntot, Lscale)
     end
 
     @testset "mutually coupled inductors near unity coupling" begin
@@ -1252,14 +1242,14 @@ end
             # bounded entries independent of k
             @test maximum(abs, d.invLnm.nzval) < 100
             out = JosephsonCircuits.hbnlsolve(wp, (4,), sources, circuit,
-                circuitdefs; atol = 1e-10)
+                circuitdefs; rtol = 1e-10)
             @test out.solverinfo.converged
             # warm restarting from the node fluxes of the solution starts at
             # its residual, to rounding, and converges to the same answer
             # in at most one step (the coupled inductor auxiliary currents
             # are initialized from the constitutive relations)
             out2 = JosephsonCircuits.hbnlsolve(wp, (4,), sources, circuit,
-                circuitdefs; atol = 1e-10, x0 = out.nodeflux)
+                circuitdefs; rtol = 1e-10, x0 = out.nodeflux)
             @test out2.solverinfo.initialresidual <
                 1e-6*out.solverinfo.initialresidual
             @test out2.solverinfo.stages[end].iterations <= 1
@@ -1294,7 +1284,7 @@ end
         Iflux = 2.0e-6
         outk1 = JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (2,),
             [(mode=(0,),port=2,current=Iflux)], ck1, dk1;
-            dc = true, odd = true, even = false, atol = 1e-12)
+            dc = true, odd = true, even = false, rtol = 1e-12)
         @test outk1.solverinfo.converged
         phik1 = real(outk1.nodeflux[1])
         @test isapprox(phi0*phik1 + (L1*phi0/Lj1v)*sin(phik1), L1*Iflux,
@@ -1306,52 +1296,68 @@ end
              (mode=(1,),port=2,current=20.0e-6)], (2,), (4,), ck1, dk1)
         @test all(isfinite, hbk1.linearized.S)
 
-        # mutual coupling between inductors sharing a single branch is
-        # rejected with an informative error, because the parallel
-        # inductors are combined into one branch inductance before the
-        # coupling is applied, which silently misrepresents the pair
-        csame = Any[]
-        push!(csame,("P1", "1", "0", Port(1; Z0 = :Rl)))
-        push!(csame,("L1", "1", "0", Inductor(:Ll)))
-        push!(csame,("L2", "1", "0", Inductor(:Ll)))
-        push!(csame,("C1", "1", "0", Capacitor(:Cs)))
-        push!(csame,("K1", "L1", "L2", MutualInductor(:K1)))
-        csame = Circuit(csame)
-        errsb = try
-            JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (1,),
-                [(mode=(1,),port=1,current=1.0e-6)], csame,
-                Dict(:Rl=>50.0, :Ll=>L1, :Cs=>100.0e-15, :K1=>0.5))
-            nothing
-        catch e
-            e
-        end
-        @test errsb isa ArgumentError
-        @test occursin("same branch", sprint(showerror, errsb))
+        # two coupled inductors between the same two nodes have a current
+        # each, and are the inductance (L1 L2 - M^2)/(L1 + L2 - 2M)
+        Mp = 0.5*sqrt(L1*2*L1)
+        Leq = (2*L1^2 - Mp^2)/(3*L1 - 2*Mp)
+        wsame = [2*pi*5.0e9]
+        csame = Circuit(Any[("P1", "1", "0", Port(1)),
+            ("L1", "1", "0", Inductor(L1)), ("L2", "1", "0", Inductor(2*L1)),
+            ("K1", "L1", "L2", MutualInductor(0.5))])
+        @test hblinsolve(wsame, csame).S[1] ≈
+            (im*wsame[1]*Leq - 50)/(im*wsame[1]*Leq + 50) rtol = 1e-12
+        # and with the second declared from ground, opposing the first
+        Lrev = (2*L1^2 - Mp^2)/(3*L1 + 2*Mp)
+        crev = Circuit(Any[("P1", "1", "0", Port(1)),
+            ("L1", "1", "0", Inductor(L1)), ("L2", "0", "1", Inductor(2*L1)),
+            ("K1", "L1", "L2", MutualInductor(0.5))])
+        @test hblinsolve(wsame, crev).S[1] ≈
+            (im*wsame[1]*Lrev - 50)/(im*wsame[1]*Lrev + 50) rtol = 1e-12
+        # a coupling of an inductor to itself is refused
+        @test_throws ArgumentError numericmatrices(Circuit(Any[
+            ("P1", "1", "0", Port(1)), ("L1", "1", "0", Inductor(L1)),
+            ("K1", "L1", "L1", MutualInductor(0.5))]), Dict())
 
-        # an uncoupled inductor sharing a branch with a coupled inductor
-        # is also rejected: the merged branch inductance misrepresents the
-        # effective mutual coupling (by the current division factor)
-        cmixed = Any[]
-        push!(cmixed,("P1", "1", "0", Port(1; Z0 = :Rl)))
-        push!(cmixed,("L1", "1", "0", Inductor(:Ll)))
-        push!(cmixed,("L2", "1", "0", Inductor(:Ll)))
-        push!(cmixed,("L3", "2", "0", Inductor(:Ll)))
-        push!(cmixed,("P2", "2", "0", Port(2; Z0 = :Rl)))
-        push!(cmixed,("C1", "1", "0", Capacitor(:Cs)))
-        push!(cmixed,("K1", "L1", "L3", MutualInductor(:K1)))
-        cmixed = Circuit(cmixed)
-        errmx = try
-            JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (1,),
-                [(mode=(1,),port=1,current=1.0e-6)], cmixed,
-                Dict(:Rl=>50.0, :Ll=>L1, :Cs=>100.0e-15, :K1=>0.5))
-            nothing
-        catch e
-            e
+        # an inductor between the nodes of a coupled one is its own
+        # inverse inductance, whatever the coupling: the two port of the
+        # coupled pair La, Lb with Lr across La, against its admittance
+        # matrix inv(im w [La M; M Lb]) + diag(1/(im w Lr), 0), through
+        # zero coupling and near perfect coupling, with a frequency
+        # dependent Lr too
+        La, Lr, Lb2 = 1.0e-9, 0.7e-9, 2.0e-9
+        wshared = 2*pi*[4.0e9, 7.0e9]
+        Lrw(w) = Lr*(1 + (w/(2*pi*10e9))^2)
+        shared(K, lr) = Circuit(Any[("P1", "1", "0", Port(1)),
+            ("La", "1", "0", Inductor(La)), ("Lr", "1", "0", Inductor(lr)),
+            ("Lb", "0", "2", Inductor(Lb2)), ("P2", "2", "0", Port(2)),
+            ("K1", "La", "Lb", MutualInductor(K))])
+        function sharedreference(K, w, lr)
+            # Lb is declared from ground, against La
+            Mab = -K*sqrt(La*Lb2)
+            Y = inv(im*w*[La Mab; Mab Lb2]) + [1/(im*w*lr) 0; 0 0]
+            return (I/50 - Y)/(I/50 + Y)
         end
-        @test errmx isa ArgumentError
-        @test occursin("L1", sprint(showerror, errmx))
-        @test occursin("L2", sprint(showerror, errmx))
-        @test occursin("mutual", sprint(showerror, errmx))
+        for K in (0.0, 0.5, 0.99)
+            S = hblinsolve(wshared, shared(K, Lr)).S
+            Sw = hblinsolve(wshared, shared(K, FrequencyDependent(Lrw))).S
+            for (n, w) in enumerate(wshared)
+                @test S[1, :, 1, :, n] ≈ sharedreference(K, w, Lr) rtol = 1e-10
+                @test Sw[1, :, 1, :, n] ≈ sharedreference(K, w, Lrw(w)) rtol = 1e-10
+            end
+        end
+        # its sensitivity is its own stamp's, against the difference of the
+        # closed form across a relative step of Lr; the coupled inductor
+        # beside it has none
+        sens = hblinsolve(wshared, shared(0.5, Lr); keyedarrays = false,
+            sensitivitynames = ["Lr"], returnSsensitivity = true)
+        for (n, w) in enumerate(wshared)
+            h = 1e-6
+            fd = (sharedreference(0.5, w, Lr*(1 + h)) -
+                sharedreference(0.5, w, Lr*(1 - h)))/(2h)
+            @test sens.Ssensitivity[:, :, 1, n] ≈ fd rtol = 1e-7
+        end
+        @test_throws ArgumentError hblinsolve(wshared, shared(0.5, Lr);
+            sensitivitynames = ["La"], returnSsensitivity = true)
 
         # uncoupled parallel inductors on a shared branch remain supported
         # and combine by reciprocal sum: two 2L inductors in parallel are
@@ -1373,10 +1379,10 @@ end
         dp = Dict(:Rl=>50.0, :Lx=>L1, :L2x=>2*L1, :Lj=>Lj1v, :Cs=>100.0e-15)
         o1 = JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (2,),
             [(mode=(1,),port=1,current=2.0e-6)], parcircuit(true), dp;
-            atol = 1e-12)
+            rtol = 1e-12)
         o2 = JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (2,),
             [(mode=(1,),port=1,current=2.0e-6)], parcircuit(false), dp;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test o1.solverinfo.converged && o2.solverinfo.converged
         @test isapprox(o1.nodeflux[:], o2.nodeflux[:], atol = 1e-10)
 
@@ -1396,7 +1402,7 @@ end
             :Cc=>200.0e-15, :Cj=>900.0e-15, :Rl=>50.0, :K1=>0.999)
         out = JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (4,),
             [(mode=(1,),port=1,current=1.0e-6)], circuit, circuitdefs;
-            dc = true, odd = true, even = true, atol = 1e-10)
+            dc = true, odd = true, even = true, rtol = 1e-10)
         @test out.solverinfo.converged
     end
 
@@ -1427,7 +1433,7 @@ end
         Idc = 1.0e-6
         out = JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (1,),
             [(mode=(0,),port=1,current=Idc)], circuit, circuitdefs;
-            dc = true, odd = true, even = false, atol = 1e-12)
+            dc = true, odd = true, even = false, rtol = 1e-12)
         @test out.solverinfo.converged
         phidc = real(out.nodeflux[1])
         @test isapprox(phi0*phidc/L + phi0*sin(phidc)/Lj, Idc,
@@ -1460,7 +1466,7 @@ end
         out2 = JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (4,),
             [(mode=(0,),port=1,current=Idc),
              (mode=(1,),port=1,current=Irf)], circuit, circuitdefs;
-            dc = true, odd = true, even = true, atol = 1e-12)
+            dc = true, odd = true, even = true, rtol = 1e-12)
         @test out2.solverinfo.converged
         w = 2*pi*5.0e9
         Z = 1/(1/Rl + 1/(im*w*Leff) + im*w*C)
@@ -1486,7 +1492,7 @@ end
         Iflux = 2.0e-6
         out3 = JosephsonCircuits.hbnlsolve((2*pi*5.0e9,), (2,),
             [(mode=(0,),port=2,current=Iflux)], circuit2, circuitdefs2;
-            dc = true, odd = true, even = false, atol = 1e-12)
+            dc = true, odd = true, even = false, rtol = 1e-12)
         @test out3.solverinfo.converged
         phif = real(out3.nodeflux[1])
         @test isapprox(phi0*phif + (L*phi0/Lj)*sin(phif), M*Iflux,

@@ -599,11 +599,13 @@ using Test
         @test repr(Port(2; Z0 = 1000.0, termination = nothing)) ==
             "Port(2; Z0 = 1000.0, termination = nothing)"
 
-        # a reference impedance must be finite, real and positive once numeric
+        # a reference impedance must be finite with a positive real part
+        # once numeric
         @test_throws ArgumentError Port(1; Z0 = 0.0)
         @test_throws ArgumentError Port(1; Z0 = -50.0)
         @test_throws ArgumentError Port(1; Z0 = Inf)
-        @test_throws ArgumentError Port(1; Z0 = 50.0 + 1.0im)
+        @test_throws ArgumentError Port(1; Z0 = 50.0im)
+        @test Port(1; Z0 = 50.0 + 1.0im).Z0 == 50.0 + 1.0im
         @test_throws ArgumentError Port(1; termination = :matched)
 
         # a matched port and the explicit resistor it replaces are the same
@@ -629,8 +631,12 @@ using Test
         @test nmm.Cnm == nme.Cnm
         @test nmm.Lmean == nme.Lmean
         ws = 2*pi*(4.5:0.05:5.0)*1e9
+        # the node fluxes asked for, so that both sweeps solve the system
+        # itself: the explicit resistor is a noise channel, whose sweep
+        # would otherwise read its port responses from the transposed one
         sol(c) = hbsolve(ws, (2*pi*4.75001e9,),
-            [(mode=(1,),port=1,current=0.00565e-6)], (8,), (16,), c)
+            [(mode=(1,),port=1,current=0.00565e-6)], (8,), (16,), c;
+            returnnodeflux = true)
         @test Array(sol(mk(true)).linearized.S) ==
             Array(sol(mk(false)).linearized.S)
 
@@ -1048,6 +1054,9 @@ using Test
         @test JosephsonCircuits.portreferenceimpedances(JosephsonCircuits.orderedports(cs), JosephsonCircuits.componentvaluestonumber(cs.componentvalues, defs)) == [50.0]
         cm = JosephsonCircuits.compile(matched)
         @test JosephsonCircuits.portreferenceimpedances(JosephsonCircuits.orderedports(cm), JosephsonCircuits.componentvaluestonumber(cm.componentvalues, defs)) == [50.0]
+        # a circuit without ports: an empty vector of numbers, as printed
+        lc = Circuit([(:c1, 1, 0, Capacitor(0.2e-12)), (:l1, 1, 0, Inductor(2e-9))])
+        @test hblinsolve(ws, lc).portimpedances isa Vector{Float64}
 
         ref = hblinsolve(ws, numeric, Dict{Symbol,Any}())
         sol = hblinsolve(ws, symbolic, defs)

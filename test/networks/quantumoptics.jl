@@ -79,6 +79,14 @@ using Test
         @test JosephsonCircuits.is_positive_semi_definite([1.0 0;0 0])
         @test !JosephsonCircuits.is_positive_semi_definite([1.0 0;0 -1])
         @test !JosephsonCircuits.is_positive_semi_definite([1.0 1;0 1])
+        # E5: a negative direction beside a large positive one is judged
+        # at its own size, which the pivoted Cholesky's norm-relative
+        # reconstruction did not; a small positive one beside it stays
+        # semidefinite
+        for M in (Matrix(Diagonal([1e16, -1.0])), [1.0 0; 0 -1e-9])
+            @test !JosephsonCircuits.is_positive_semi_definite(M)
+        end
+        @test JosephsonCircuits.is_positive_semi_definite(Matrix(Diagonal([1e16, 1e-30])))
 
     end
 
@@ -155,6 +163,119 @@ using Test
         @test JosephsonCircuits.is_cptp_quadrature_pair(X, Y; atol = 1e-4)
 
         @test_throws ArgumentError JosephsonCircuits.is_cptp_quadrature_pair(X, Y; hbar = 0)
+
+        # each direction is judged against the scale of the terms there: a
+        # reset of a mode with less than the vacuum is not CPTP alone, nor
+        # beside an unrelated hot mode, and has no dilation; with the
+        # vacuum it is, and dilates, whatever the other mode
+        @test !JosephsonCircuits.is_cptp_quadrature_pair(zeros(2, 2), zeros(2, 2))
+        X = Matrix(Diagonal([0.0, 0, 1, 1]))
+        for y in ([0.0, 0, 1e8, 1e8], [0.4999, 0.4999, 1e4, 1e4])
+            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Matrix(Diagonal(y)))
+            @test_throws ArgumentError JosephsonCircuits.X_Y_to_symplectic_pair(X,
+                Matrix(Diagonal(y)))
+        end
+        Y = Matrix(Diagonal([0.5, 0.5, 1e8, 1e8]))
+        @test JosephsonCircuits.is_cptp_quadrature_pair(X, Y)
+        @test JosephsonCircuits.is_symplectic_pair(
+            JosephsonCircuits.X_Y_to_symplectic_pair(X, Y))
+
+        # the verdict does not depend on the quadrature basis: the identity
+        # map with the noise -2^-10 on one mode, beside 2^20 on another, has
+        # the eigenvalue -2^-10 and is refused, and so it is after the
+        # exact orthogonal symplectic Hadamard mixing of the modes, which
+        # spreads the hot noise over every coordinate; with +2^-10 it is
+        # accepted, and dilates, in both bases
+        H4 = [1.0 1 1 1; 1 -1 1 -1; 1 1 -1 -1; 1 -1 -1 1] / 2
+        R = kron(H4, Matrix(1.0I, 2, 2))
+        X = Matrix(1.0I, 8, 8)
+        for q in (-1, 1)
+            D = kron(Diagonal([q * 2.0^-10, 2.0^20, 1, 1]), Matrix(1.0I, 2, 2))
+            for Y in (Matrix(D), R * D * R')
+                @test JosephsonCircuits.is_cptp_quadrature_pair(X, Y) == (q > 0)
+                if q > 0
+                    @test JosephsonCircuits.is_symplectic_pair(
+                        JosephsonCircuits.X_Y_to_symplectic_pair(X, Y))
+                else
+                    @test_throws ArgumentError JosephsonCircuits.X_Y_to_symplectic_pair(X, Y)
+                end
+            end
+        end
+
+        # a mode independent of a hot one is judged against its own
+        # rounding: in single precision the noise -0.02 beside 1e5 is
+        # refused, as it is alone, and has no dilation
+        X = Matrix{Float32}(I, 4, 4)
+        for hot in (0.0f0, 1.0f5)
+            Y = Matrix(Diagonal(Float32[hot, hot, -0.02, -0.02]))
+            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y; hbar = 1.0f0)
+            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y; hbar = 1.0f0,
+                atol = 0, rtol = 0)
+            @test_throws ArgumentError JosephsonCircuits.X_Y_to_symplectic_pair(X, Y;
+                hbar = 1.0f0)
+        end
+
+        # a negative noise at the scale of the whole matrix is refused by
+        # the predicate as by the dilation, in single and double precision
+        for (T, y) in ((Float32, 1.0f8), (Float64, 1e16))
+            X = Matrix{T}(I, 2, 2)
+            Y = Matrix{T}(-y * I, 2, 2)
+            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y; hbar = one(T))
+            @test_throws ArgumentError JosephsonCircuits.X_Y_to_symplectic_pair(X, Y;
+                hbar = one(T))
+        end
+
+        # integer matrices are judged by their values, as floating point
+        # ones are: the noiseless gain 127 is not CPTP, whose X*Omega*X'
+        # overflows eight bit integers
+        for T in (Int8, Float64)
+            X, Y = T[127 0; 0 127], zeros(T, 2, 2)
+            @test !JosephsonCircuits.is_cptp(T[0 1; -1 0], X, Y)
+            @test_throws ArgumentError JosephsonCircuits.B_from_X_Y_quadrature(
+                T[0 1; -1 0], X, Y)
+        end
+
+        # a quadrature map is real: an imaginary transformation, which takes
+        # a real mean to an imaginary one, and a covariance with imaginary
+        # off diagonal entries are not CPTP, as the real identity and a
+        # complex matrix of real values are
+        I2 = Matrix(1.0I, 2, 2)
+        for f in (JosephsonCircuits.is_cptp_quadrature_pair,
+                JosephsonCircuits.is_cptp_quadrature_block)
+            @test f(I2, zeros(2, 2); atol = 0.0, rtol = 0.0)
+            @test f(I2, ComplexF64[1 0; 0 1])
+            @test !f(im * I2, zeros(2, 2); atol = 0.0, rtol = 0.0)
+            @test !f(I2, [1.0 0.5im; -0.5im 1]; atol = 0.0, rtol = 0.0)
+        end
+
+        # a map and a covariance of the ladder operators have real
+        # quadrature images; Y = diag(0, 1) has not, its two entries being
+        # the one symmetrized variance of a mode, so it is no covariance,
+        # and the map with it is not CPTP and has no dilation
+        X = sqrt(2) * Matrix(1.0I, 2, 2)
+        Y = Complex{Float64}[0 0; 0 1]
+        @test !JosephsonCircuits.is_cptp_ladder_pair(X, Y)
+        @test !JosephsonCircuits.is_cptp_ladder_block(X, Y)
+        @test_throws ArgumentError JosephsonCircuits.X_Y_to_bogoliubov_pair(X, Y)
+        @test_throws ArgumentError JosephsonCircuits.X_Y_to_bogoliubov_block(X, Y)
+        # the realness of the noise is judged against its scale and the
+        # vacuum's, so a noise of rounding size without that structure
+        # beside a noiseless map is CPTP, and dilates
+        X = Matrix{Complex{Float64}}(I, 2, 2)
+        Y = 1e-17 * Complex{Float64}[1 0; 0 0.3]
+        @test JosephsonCircuits.is_cptp_ladder_pair(X, Y)
+        @test JosephsonCircuits.is_cptp_ladder_block(X, Y)
+        @test size(JosephsonCircuits.X_Y_to_bogoliubov_pair(X, Y)) == (6, 6)
+        @test size(JosephsonCircuits.X_Y_to_bogoliubov_block(X, Y)) == (6, 6)
+        # and the map is judged against its own scale, not the noise's: the
+        # operator and its conjugate multiplied by one factor 1 + 0.1im in
+        # one mode are refused beside a hot independent mode, as alone
+        X = Matrix(Diagonal(ComplexF64[1 + 0.1im, 1 + 0.1im, 1, 1]))
+        for hot in (0.0, 3e7)
+            Y = Matrix(Diagonal(ComplexF64[0, 0, hot, hot]))
+            @test !JosephsonCircuits.is_cptp_ladder_pair(X, Y)
+            @test_throws ArgumentError JosephsonCircuits.X_Y_to_bogoliubov_pair(X, Y)
+        end
 
     end
 
@@ -410,6 +531,17 @@ using Test
         @test_throws DimensionMismatch JosephsonCircuits.ladder_to_scattering_pair(rand(5, 5), [1.0])
         @test_throws DimensionMismatch JosephsonCircuits.quadrature_to_scattering_block(rand(5, 5), [1.0])
         @test_throws ArgumentError JosephsonCircuits.scattering_to_ladder_pair(rand(2, 2), Float64[])
+        # an axis longer than the mode frequencies holds whole ports, which
+        # three scattering indices of two modes are not, either way
+        JC = JosephsonCircuits
+        for to in (JC.scattering_to_ladder_pair, JC.scattering_to_ladder_block,
+                JC.scattering_to_quadrature_pair, JC.scattering_to_quadrature_block)
+            @test_throws DimensionMismatch to(rand(Complex{Float64}, 3, 3), [1.0, -1.0])
+        end
+        @test_throws DimensionMismatch JC.ladder_to_scattering_pair(zeros(6, 6), [1.0, -1.0])
+        # and a form holding a NaN is refused as a departure from the form
+        @test_throws ErrorException JC.quadrature_to_scattering_pair([NaN 0; 0 1.0], [1.0])
+        @test_throws ErrorException JC.ladder_to_scattering_pair(Complex{Float64}[NaN 0; 0 NaN], [1.0])
     end
 
     @testset "conversions back to scattering parameters" begin

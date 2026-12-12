@@ -173,6 +173,18 @@ using Test
             JosephsonCircuits.calcCnoise!([1 2;3 4],[1 2 3;4 5 6]))
     end
 
+    @testset "calcCnoise! into a covariance of another type" begin
+        # a real covariance takes complex scattering parameters whose
+        # covariance is real: (1 - 1/4)/2 for a reflection of 0.5im; and a
+        # floating point one takes small integers without overflow
+        @test JosephsonCircuits.calcCnoise!(zeros(1, 1), fill(0.5im, 1, 1)) == [0.375;;]
+        S = [0 0.5im; 0.5 0]
+        @test JosephsonCircuits.calcCnoise!(zeros(2, 2), S) ==
+            real(JosephsonCircuits.calcCnoise(S))
+        @test JosephsonCircuits.calcCnoise!(zeros(2, 2), Int8[0 15; 15 0]) ==
+            JosephsonCircuits.calcCnoise([0.0 15; 15 0])
+    end
+
     @testset "noise wave covariance matrice and QE" begin
 
         # numeric
@@ -246,6 +258,98 @@ using Test
                     keyedarrays = false).S
                 @test isapprox(Sp[:, port], Sref[:, port]; atol = 1e-12)
                 @test iszero(Sp[:, 3 - port])
+            end
+        end
+    end
+
+    @testset "an active element in the commutation relations" begin
+        # a port of 50 ohms across a resistance of -100 ohms reflects
+        # S = (1/50 + 1/100)/(1/50 - 1/100) = 3, and the channel of the
+        # resistance, which emits the conjugate of a mode, carries the rest
+        # of the commutator: 9 - 8 = 1, the sign of the mode frequency;
+        # written as a number or as a function of the frequency
+        ws = 2*pi*[4e9, 5e9]
+        oneport(x) = hblinsolve(ws, Circuit([(:p1, 1, 0, Port(1)),
+            (:x, 1, 0, x)]); returnSnoise = true, keyedarrays = false)
+        for rn in (Resistor(-100.0), Resistor(FrequencyDependent(w -> -100.0)))
+            one = oneport(rn)
+            @test isapprox(one.S[1, 1, :], [3, 3]; atol = 1e-12)
+            @test isapprox(vec(sum(abs2, one.Snoise; dims = 1)), [8, 8];
+                atol = 1e-12)
+            @test isapprox(one.CM, ones(1, 2); atol = 1e-12)
+        end
+        # a capacitance with gain, whose admittance i w C has a negative
+        # real part: S = (1 - 50 i w C)/(1 + 50 i w C), more than one in
+        # magnitude, and the commutator one
+        C = 1e-12*(1 + 0.1im)
+        gain = oneport(Capacitor(C))
+        @test isapprox(gain.S[1, 1, :], [(1 - 50im*w*C)/(1 + 50im*w*C)
+            for w in ws]; atol = 1e-12)
+        @test all(>(1), abs.(gain.S[1, 1, :]))
+        @test isapprox(gain.CM, ones(1, 2); atol = 1e-12)
+        # in an amplifier whose idlers are at negative frequencies, beside
+        # a passive resistance: the sign of each mode's frequency, with the
+        # negative resistance as a number and as a function
+        wp = (2*pi*4.75001e9,)
+        jpa(rn) = Circuit([(:p1, 1, 0, Port(1)),
+            (:cc, 1, 2, Capacitor(100e-15)),
+            (:jj, 2, 0, JosephsonJunction(1000e-12)),
+            (:cj, 2, 0, Capacitor(1000e-15)), (:r, 2, 0, Resistor(5.0e4)),
+            (:rn, 2, 0, rn)])
+        ws = 2*pi*[4.6e9, 4.75e9]
+        for rn in (Resistor(-1.0e5), Resistor(FrequencyDependent(w -> -1.0e5)))
+            sol = hbsolve(ws, wp,
+                [(mode = (1,), port = 1, current = 0.00565e-6)], (2,), (8,),
+                jpa(rn); keyedarrays = false).linearized
+            wmodes = [w + m[1]*wp[1] for m in sol.modes, w in ws]
+            @test any(<(0), wmodes)
+            @test isapprox(sol.CM, sign.(wmodes); atol = 1e-10)
+        end
+    end
+
+    @testset "an infinite resistance is no noise channel" begin
+        # an open stamps no conductance and carries no current, so the
+        # circuit with one has the outputs of the circuit without it
+        ws = 2*pi*[4e9, 5e9]
+        base = [(:p1, 1, 0, Port(1)), (:r, 1, 0, Resistor(100.0)),
+            (:c, 1, 0, Capacitor(1e-12))]
+        sol(c) = hblinsolve(ws, Circuit(c); returnSnoise = true,
+            keyedarrays = false)
+        with = sol(vcat(base, [(:ropen, 1, 0, Resistor(Inf))]))
+        without = sol(base)
+        for name in (:S, :Snoise, :QE, :CM)
+            @test getfield(with, name) == getfield(without, name)
+        end
+    end
+
+    @testset "a branch open at one frequency of a sweep" begin
+        # a resistance infinite, or a lossy capacitance zero, below 4.5 GHz
+        # is a noise channel of the sweep that carries nothing at 4 GHz:
+        # there the outputs are those of the port alone, and at 5 GHz those
+        # of a sweep of that frequency alone; either order of the sweep
+        sol(ws, c) = hblinsolve(ws, Circuit(c); returnSnoise = true,
+            returnVout = true, keyedarrays = false)
+        wo, wl = 2*pi*4e9, 2*pi*5e9
+        port = [(:p1, 1, 0, Port(1))]
+        alone = sol([wo], port)
+        for x in (Resistor(FrequencyDependent(w -> w < 2*pi*4.5e9 ? Inf : 50.0)),
+                Capacitor(FrequencyDependent(w ->
+                    w < 2*pi*4.5e9 ? 0.0im : 1e-12*(1 - 0.1im))))
+            c = vcat(port, [(:x, 1, 0, x)])
+            lossy = sol([wl], c)
+            for (ws, o, l) in (([wo, wl], 1, 2), ([wl, wo], 2, 1))
+                s = sol(ws, c)
+                @test s.Snoise[:, :, o] == zeros(1, 1)
+                for name in (:S, :QE, :CM, :Vout)
+                    v = getfield(s, name)
+                    @test selectdim(v, ndims(v), o) ==
+                        selectdim(getfield(alone, name), ndims(v), 1)
+                    @test isapprox(selectdim(v, ndims(v), l),
+                        selectdim(getfield(lossy, name), ndims(v), 1);
+                        rtol = 1e-12)
+                end
+                @test isapprox(s.Snoise[:, :, l], lossy.Snoise[:, :, 1];
+                    rtol = 1e-12)
             end
         end
     end

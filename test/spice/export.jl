@@ -147,6 +147,18 @@ using Test
         @test any(startswith("Rfoo "), tlines)
         @test any(startswith("Cbar "), tlines)
         @test any(startswith("Lbaz "), tlines)
+
+        # SPICE ignores the case of names, so components written as one
+        # element, C1 and c1 or the junctions Lj1 and 1, and nets which
+        # would be one node, In and in, are refused rather than merged
+        rc(c1, c2, n1, n2) = Circuit([(:P1, n1, "0", Port(1; Z0 = 50.0)),
+            (c1, n1, n2, Capacitor(1e-12)), (c2, n2, "0", Capacitor(2e-12))])
+        @test_throws ArgumentError JC.exportnetlist(rc(:C1, :c1, "1", "2"))
+        @test_throws ArgumentError JC.exportnetlist(rc(:C1, :C2, "In", "in"))
+        @test_throws ArgumentError JC.exportnetlist(Circuit([
+            (:P1, "1", "0", Port(1; Z0 = 50.0)), (:Lj1, "1", "2", JosephsonJunction(1e-9)),
+            (:Cj1, "1", "2", Capacitor(1e-13)), (Symbol("1"), "2", "0", JosephsonJunction(1e-9)),
+            (:Cj2, "2", "0", Capacitor(1e-13))]))
     end
 
 end

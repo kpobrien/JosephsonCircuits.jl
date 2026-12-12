@@ -1,11 +1,9 @@
-# The solve in time: the stepping rules, the scaled system of a problem at
-# one step and rule, which every rule steps on, the entries of
-# `transientsolve` with their check of the start, the integrator of the
-# trapezoidal and backward Euler rules, and the Newton engine every rule's
-# step shares; the Gauss-Legendre rule, the default, steps in batch.jl.
-# Each implicit step is solved by Newton on the real Jacobian of harmonic
-# balance at one mode with the linear term of the step folded in. The
-# system is scaled by the problem's `Lscale`, and lives on the backend the
+# The solve in time: the scaled system of a problem at one step and rule,
+# the entries of `transientsolve` with their check of the start, and the
+# Newton engine of the step; the Lobatto IIIA rule, defined in
+# lobatto.jl, steps in batch.jl. Each implicit step is solved by Newton on the
+# Jacobian of harmonic balance at one mode with the linear term of the
+# step folded in. The system is scaled by the problem's `Lscale`, and lives on the backend the
 # solve runs on: the products are the package's sparse products, the
 # Jacobian is assembled by its plan, and the factorization is its KLU or
 # cuDSS.
@@ -13,65 +11,32 @@
 """
     AbstractTransientIntegrator
 
-The time stepping rules [`transientsolve`](@ref) chooses between,
-[`Trapezoidal`](@ref), [`GaussLegendre`](@ref) and [`BackwardEuler`](@ref).
+The methods [`transientsolve`](@ref) chooses between: the package's own
+stepping rule, [`LobattoIIIA`](@ref), or
+[`WRspice`](@ref), which runs the same problem through the WRSPICE
+simulator.
 """
 abstract type AbstractTransientIntegrator end
 
-"""
-    Trapezoidal()
+# The step's factorization when none is given: KLU on the CPU, and on a
+# device the batched LU, whose cost grows slowly with the conditions of a
+# batch. In the step, Newton's residual check catches what a solve leaves;
+# the tangent and the adjoint solve once per step without such a check, to
+# the accuracy of their factorization.
+transientfactorization(backend::Backend) =
+    backend isa CPU ? KLUFactorization() : BatchedLUFactorization()
 
-The trapezoidal rule on the flux and on its rate (Newmark with the
-averaging parameters): second order, and free of numerical damping, so a
-lossless LC oscillation keeps its energy. One implicit equation per step,
-and with [`BackwardEuler`](@ref) a rule which takes a `linearsolver`.
-Along an algebraic direction
-of the state, one without capacitance or conductance, each endpoint is
-projected onto a constraint a junction or a source touches, as under
-[`GaussLegendre`](@ref), since the constraint's rows weigh little in
-the step's residual and the rule's average of the two ends would carry
-what the Newton leaves to the next end with its sign reversed; and the
-rate is read from the differentiated constraint wherever the state is
-reported, since the rule's rate update carries the rounding of every
-step forward along it undamped.
-"""
-struct Trapezoidal <: AbstractTransientIntegrator end
+# the step's factorization: the one given, or the backend's default
+steppingfactorization(factorization, backend::Backend) =
+    isnothing(factorization) ? transientfactorization(backend) : factorization
 
-"""
-    BackwardEuler()
-
-Backward Euler on the flux and on its rate: first order and strongly
-damping, a deliberately dissipative reference for checking that a result
-does not depend on the stepping rule.
-"""
-struct BackwardEuler <: AbstractTransientIntegrator end
-
-# The coefficients of a rule. A step solves
-#
-#     [alpha*C + beta*G + L] x + J(x) = b(t) + r(x_n, v_n, ...),
-#
-# with `C`, `G` and `L` the scaled matrices and `J` the junction current;
-# the right hand side `r` and the rate update are the rule's.
-stepcoefficients(::Trapezoidal, h) = (4/h^2, 2/h)
-stepcoefficients(::BackwardEuler, h) = (1/h^2, 1/h)
-
-# The step's factorization when none is given: KLU on the CPU, and cuDSS
-# on a device without the iterative refinement the harmonic balance solver
-# asks of it. In the step, Newton's residual check catches what a solve
-# leaves; the tangent and the adjoint solve once per step without such a
-# check, to the accuracy of the factorization.
-transientfactorization(backend::Backend) = backend isa CPU ? KLUfactorization() :
-    CUDSSFactorization(ir_n_steps = 0)
-
-# The step's factorization: the one given, or the backend's default. A
-# block factorization takes node blocks of harmonic balance modes, which
-# the step matrix of a transient has none of, and is refused.
-function steppingfactorization(factorization, backend::Backend)
-    fact = isnothing(factorization) ? transientfactorization(backend) : factorization
-    fact isa BlockFactorization && throw(ArgumentError(
-        "BlockFactorization() factorizes the node blocks of harmonic balance modes, which the step matrix of a transient has none of; leave `factorization` to its default, or pass KLUfactorization(), LUfactorization() or QRfactorization() on the CPU or CUDSSFactorization() on a device."))
-    return fact
-end
+# The factorization of the systems the stepping factorization does not
+# solve, the noise's operators and the host's real stage pairs of the
+# tangent and the adjoint (a device's take the batched LU under it, see
+# `stagefactorsteps!`): the stepping one, or under the batched LU the
+# backend's pivoting factorization.
+pivotingfactorization(sys) = sys.factorization isa BatchedLUFactorization ?
+    (sys.backend isa CPU ? KLUFactorization() : CUDSSFactorization()) : sys.factorization
 
 # The products of a step. A device product is launched without the full
 # device synchronization the package's `mul!` performs after each kernel:
@@ -92,6 +57,100 @@ function stepmul!(Y::AbstractMatrix, A::DeviceValuedSparseMatrix, X::AbstractMat
     return Y
 end
 
+# The elements of the matrix `A` of a term `A x` of the node equations,
+# a weighted Laplacian over the first `nn` unknowns, the node fluxes,
+# plus the elements to ground, bordered by the rows and columns of the
+# auxiliary currents: the magnitude of the element between two nodes off
+# the diagonal, of a node's elements to ground, its row's sum over the
+# nodes, on it, and the magnitude of every entry of an auxiliary row or
+# column negated, which marks it as read on its own unknown.
+function pairmagnitudes(A::SparseMatrixCSC, nn::Int)
+    is, js, vs = findnz(A)
+    ground = zeros(size(A, 1))
+    for (i, j, a) in zip(is, js, vs)
+        i <= nn && j <= nn && (ground[i] += a)
+    end
+    for q in eachindex(vs)
+        i, j = is[q], js[q]
+        vs[q] = i > nn || j > nn ? -abs(vs[q]) : i == j ? 0.0 : abs(vs[q])
+    end
+    return sparse(vcat(is, 1:nn), vcat(js, 1:nn), vcat(vs, abs.(view(ground, 1:nn))), size(A)...)
+end
+
+# the elements `B` of `pairmagnitudes` of the rows outside the
+# inertialess directions and of the rows within them, in the order of
+# the system's fields
+function pairrows(B::SparseMatrixCSC, inertialess)
+    point = falses(size(B, 1))
+    for z in inertialess
+        point[z] .= true
+    end
+    is, js, vs = findnz(B)
+    at = point[is]
+    part = keep -> dropzeros!(sparse(is[keep], js[keep], vs[keep], size(B)...))
+    return part(.!at), part(at)
+end
+
+# the magnitude of the term of the entry `b` of `pairmagnitudes` in row
+# `i` and column `j` at the values `xi` and `xj` of their unknowns
+@inline pairterm(b, i, j, xi, xj) = abs(b)*abs(ifelse(i == j || b < 0, xj, xj - xi))
+
+# The magnitudes of the elements' terms in each row of `A x` into `out`,
+# with `B` of `pairmagnitudes`: an element between two nodes carries the
+# difference of their values and one to ground its node's, so the terms
+# of two nodes an element ties are those of what it carries, nothing
+# where they move together, and not the products of the matrix' entries
+# with each value, which cancel there to the nodes' own elements to
+# ground however large the tie, and which a common value of a
+# subnetwork nothing ties to ground would enter; an auxiliary current
+# and the rows of one are read entry by entry.
+function pairterms!(out::AbstractVecOrMat, B::SparseMatrixCSC, x::AbstractVecOrMat)
+    rows, vals = rowvals(B), nonzeros(B)
+    fill!(out, 0.0)
+    @inbounds for k in axes(x, 2), j in axes(B, 2), q in nzrange(B, j)
+        i = rows[q]
+        out[i, k] += pairterm(vals[q], i, j, x[i, k], x[j, k])
+    end
+    return out
+end
+
+# `y + alpha A x`, on a device through `work` of the size of `y`
+stepmuladd!(y, A::SparseMatrixCSC, x, alpha, work) = mul!(y, A, x, alpha, 1.0)
+function stepmuladd!(y, A::DeviceValuedSparseMatrix, x, alpha, work)
+    stepmul!(work, A, x)
+    y .+= alpha .* work
+    return y
+end
+
+# `y = beta z + A x`, `y` may be `z`; on a device in one kernel
+function stepmulshift!(y, A::SparseMatrixCSC, x, z, beta)
+    if y === z
+        y .*= beta
+        mul!(y, A, x, 1.0, 1.0)
+    else
+        mul!(y, A, x)
+        y .+= beta .* z
+    end
+    return y
+end
+function stepmulshift!(y::AbstractMatrix, A::DeviceValuedSparseMatrix, x::AbstractMatrix, z::AbstractMatrix, beta)
+    backend = KernelAbstractions.get_backend(A.nzval)
+    devicecsrshiftkernel!(backend, (64, 1))(y, rowpointer(A), columnindices(A), A.nzval, x, z, beta;
+        ndrange = (size(A, 1), size(x, 2)))
+    return y
+end
+
+@kernel function devicecsrshiftkernel!(y, @Const(rowptr), @Const(colind), @Const(nzval), @Const(x), z, beta)
+    i, j = @index(Global, NTuple)
+    @inbounds begin
+        s = zero(eltype(y))
+        for e in Int(rowptr[i]):Int(rowptr[i + 1]) - 1
+            s += nzval[e]*x[Int(colind[e]), j]
+        end
+        y[i, j] = beta*z[i, j] + s
+    end
+end
+
 # a host sparse matrix, or its values on the backend in the row order a
 # device product and a device factorization read
 devicesparse(A::SparseMatrixCSC, ::CPU) = A
@@ -109,37 +168,23 @@ The scaled system of a [`TransientProblem`](@ref) at one step size and
 one stepping rule, on one backend: the padded and scaled capacitance,
 conductance and augmented inverse inductance matrices, the junction
 incidence and coefficients, the drive injection, the port readout, the
-real Jacobian plan of harmonic balance at one mode carrying the step's
-linear term, the Jacobian it fills and the factorization of it, and the
-projection onto the algebraic constraints with the reading of the rate
-along them. Built by
+real Jacobian plan of harmonic balance at one mode carrying the real part
+of the stage matrix, the Jacobian it fills and the factorization of it,
+the projection onto the algebraic constraints which a start is checked
+against, and the stage data of the Lobatto IIIA rule. Built by
 [`transientsystem`](@ref); [`transientsolve`](@ref), the tangent and the
 adjoint all step on it.
 """
-struct TransientSystem{B, M, MJ, V, VC, J, P, G, RM, RB}
+struct TransientSystem{B, M, MJ, V, J, P, G, RM, RB}
     problem::TransientProblem
     backend::B
     method::AbstractTransientIntegrator
     h::Float64
     Lscale::Float64
-    alpha::Float64
-    beta::Float64
-    # the scaled matrices, on the backend, and the combinations a
-    # trapezoidal or backward Euler step reads: `K = alpha*C + beta*G + L`
-    # of the residual and the operator, `B = (4/h) C` (backward Euler:
-    # `C/h`) of the right hand side of the step in its increment, and
-    # `A = alpha*C + beta*G - L` (backward Euler: `C/h^2 + G/h`) with `B`
-    # of the tangent's and the adjoint's, which carry the state rather than
-    # its increment, so a residual or a right hand side is one product per
-    # matrix rather than one per term, which on a device is one launch
-    # rather than five; empty under the Gauss-Legendre rule, which reads
-    # none of them
+    # the scaled matrices, on the backend
     C::M
     G::M
     L::M
-    K::M
-    A::M
-    B::M
     # the transposes of the conductance and the stiffness, which the
     # scattering blocks make unsymmetric
     Gt::M
@@ -157,6 +202,20 @@ struct TransientSystem{B, M, MJ, V, VC, J, P, G, RM, RB}
     Cabs::M
     Gabs::M
     Labs::M
+    # the elements of the capacitance and of the stiffness, between two
+    # nodes and to ground, which weigh the capacitors' and the inductors'
+    # terms a row's tolerance reads (see `pairterms!`): those of the rows
+    # a step integrates, read at its start, and those of the rows of the
+    # inertialess directions, the algebraic equations, read at the point
+    # an iteration has reached (see `stagetolerance!`); and the magnitudes
+    # of the junction incidence's transpose, which weigh the junctions'
+    # currents, of the same rows
+    Cpairs::M
+    Cpoint::M
+    Lpairs::M
+    Lpoint::M
+    RJtstart::MJ
+    RJtpoint::MJ
     RJabs::MJ
     RJtabs::MJ
     # the junction incidence, its transpose and the coefficients Lscale/Lj
@@ -182,49 +241,37 @@ struct TransientSystem{B, M, MJ, V, VC, J, P, G, RM, RB}
     portimpedances::V
     portconductances::V
     # the Jacobian plan, its matrix and the factorization method, untyped:
-    # the Gauss-Legendre steps call it through holders that are untyped
-    # already, so the system's type, and with it every Gauss-Legendre
-    # stepper's and response's, is one whatever method the caller chooses,
-    # and the trapezoidal and backward Euler integrator and responses take
-    # it as an argument, their factor typed by it
+    # the steps call it through holders that are untyped already, so the
+    # system's type, and with it every stepper's and response's, is one
+    # whatever method the caller chooses
     plan::P
     jacobian::J
     factorization::AbstractFactorization
-    # the cosine of the junction phases the plan reads
-    cosphi::VC
-    # The current-phase relation of every junction, on the backend, and a
-    # work vector for the Horner loop, which reads the phases while it
-    # writes its result. The empty table is every junction sinusoidal,
+    # The current-phase relation of every junction, on the backend. The
+    # empty table is every junction sinusoidal,
     # which is every circuit that does not ask for another, and the steps
     # then take the `sin` and `cos` they always did. A table rather than a
     # `nothing` so that the type of a system does not depend on what the
     # circuit holds.
     relations::JunctionRelations{RM, RB}
-    relationwork::V
     # The projection onto the algebraic constraints a junction or a source
-    # touches, which the Gauss-Legendre step applies to its endpoint and
-    # both rules read the rate along, and the reading of the rate along
-    # the invariant constraints, each nothing without any, as unions
-    # within the backend's types: the system's type, and with it the
-    # stepper's and every response's, is then the backend's alone, so a
-    # circuit with a constraint runs on the code compiled for one without,
-    # and a presence check is a branch rather than a specialization.
-    projection::Union{Nothing, ConstraintProjection{M, M, V}}
-    invariant::Union{Nothing, InvariantRate{M, SparseArrays.UMFPACK.UmfpackLU{Float64, Int}}}
-    # whether a port reads a rate along an algebraic direction, an
-    # unterminated port on a node without capacitance, whose voltage is
-    # then the read rate at every saved time
-    portsread::Bool
-    # the stage data of the Gauss-Legendre rule, nothing for the others; a
-    # type parameter, so that the step loop reading the tableau is typed
-    gauss::G
-    # The only constructor, and it takes the parameters: `M` and `V` sit
-    # in the union fields of the projection and the reading as well as in
-    # plain ones, and solving them against those unions is what the
-    # default constructor would spend its inference on, at every use of
-    # the system. `transientsystem` reads them off the arrays it built.
-    TransientSystem{B, M, MJ, V, VC, J, P, G, RM, RB}(args...) where {B, M, MJ, V, VC, J, P, G, RM, RB} =
-        new{B, M, MJ, V, VC, J, P, G, RM, RB}(args...)
+    # touches, which a start is checked against and projected onto, nothing
+    # without any, as a union within the backend's types: the system's
+    # type, and with it the stepper's and every response's, is then the
+    # backend's alone, so a circuit with a constraint runs on the code
+    # compiled for one without, and a presence check is a branch rather
+    # than a specialization.
+    projection::Union{Nothing, ConstraintProjection{M, M}}
+    # the stage data of the Lobatto IIIA rule; a type parameter, so that
+    # the step loop reading the tableau is typed
+    collocation::G
+    # The only constructor, and it takes the parameters: `M` sits in the
+    # union field of the projection as well as in plain ones, and solving
+    # it against that union is what the default constructor would spend
+    # its inference on, at every use of the system. `transientsystem`
+    # reads the parameters off the arrays it built.
+    TransientSystem{B, M, MJ, V, J, P, G, RM, RB}(args...) where {B, M, MJ, V, J, P, G, RM, RB} =
+        new{B, M, MJ, V, J, P, G, RM, RB}(args...)
 end
 
 # the parameters of a relations table, for the system's
@@ -236,9 +283,8 @@ relationparameters(::JunctionRelations{RM, RB}) where {RM, RB} = (RM, RB)
 What a transient solve builds and a later solve, tangent or adjoint of
 the same problem at the same step, rule and backend takes over rather
 than building again: the scaled [`TransientSystem`](@ref) with its
-Jacobian plan, the factorization of the step matrix as it was left, the
-Krylov workspace of the iterative step, and the workspaces of the
-Gauss-Legendre tangent and adjoint, one per chunk of conditions, with
+Jacobian plan, the factorization of the step matrix as it was left, and
+the workspaces of the tangent and adjoint, one per chunk of conditions, with
 their stage factorizations and the stepper a record of checkpoints is
 replayed on, taken over by a later tangent or adjoint of the same shape
 and, for a sensitivity, the same components in the same order; and for
@@ -257,20 +303,13 @@ share a reuse between concurrent solves.
 mutable struct TransientReuse
     system::Any
     factor::Any
-    workspace::Any
     tangent::Any
     adjoint::Any
     # the reuses of the other workers of a noise or a gain on the host,
     # on the same system
     children::Any
 end
-TransientReuse() = TransientReuse(nothing, nothing, nothing, nothing, nothing, nothing)
-
-# the factorization and the Krylov workspace a reuse keeps, which the
-# trapezoidal and backward Euler steps take as arguments of their dynamic
-# call so that what they hold is typed by them
-keptfactor(reuse) = isnothing(reuse) ? nothing : reuse.factor
-keptworkspace(reuse) = isnothing(reuse) ? nothing : reuse.workspace
+TransientReuse() = TransientReuse(nothing, nothing, nothing, nothing, nothing)
 
 # the kept system when it is the one asked for, or a new one, kept
 function transientsystem(reuse::Union{Nothing,TransientReuse}, p::TransientProblem, h::Real,
@@ -282,7 +321,6 @@ function transientsystem(reuse::Union{Nothing,TransientReuse}, p::TransientProbl
             return s
         end
         reuse.factor = nothing
-        reuse.workspace = nothing
         reuse.tangent = nothing
         reuse.adjoint = nothing
         reuse.children = nothing
@@ -312,19 +350,12 @@ function transientsystem(p::TransientProblem, h::Real, method::AbstractTransient
             lazy"the transmission line at $(l.path) has a delay of $(l.delay) s, shorter than the step $(h) s; a step reads accepted history only, so reduce dt below the delay."))
     end
     Rbnm = hcat(nm.Rbnm, spzeros(eltype(nm.Rbnm), size(nm.Rbnm, 1), Naux))
-    gc = method isa GaussLegendre ? gausscoefficients() : nothing
-    # the real part of the complex stage matrix is the Gauss-Legendre
-    # plan's linear term, and the step matrix the other rules'
-    alpha, beta = method isa GaussLegendre ? (real((gc.mu/h)^2), real(gc.mu/h)) : stepcoefficients(method, h)
+    tab = rulecoefficients(method)
+    # the real part of the complex stage matrix is the plan's linear term
+    mu = complexeigenvalue(tab)
+    alpha, beta = real((mu/h)^2), real(mu/h)
     K = spaddkeepzeros(spaddkeepzeros(scaledsparse(alpha, C), scaledsparse(beta, G)), L)
-    # the combinations the other rules step with, none for Gauss-Legendre
-    Ks, A, B = if method isa GaussLegendre
-        spzeros(0, 0), spzeros(0, 0), spzeros(0, 0)
-    elseif method isa Trapezoidal
-        K, alpha .* C .+ beta .* G .- L, (4/h) .* C
-    else
-        K, alpha .* C .+ beta .* G, (1/h) .* C
-    end
+    checkstage(p, h, alpha, beta)
     # the junction rows of the incidence matrix and the coefficients
     Ljb = nm.Ljb
     RJ, lmolj = p.RJ, p.lmolj
@@ -349,8 +380,9 @@ function transientsystem(p::TransientProblem, h::Real, method::AbstractTransient
     driven = [k for (k, d) in enumerate(p.drives) if d.portindex > 0]
     portdrives = sparse([p.drives[k].portindex for k in driven], driven, ones(length(driven)), np, length(p.drives))
     # the real Jacobian of harmonic balance at one real mode: its pattern
-    # is that of the step matrix and the junction pairs, its linear term
-    # the step matrix, and the junction term the cosines the plan reads
+    # is that of the stage matrix and the junction pairs, its linear term
+    # the real part of the stage matrix, and the junction term the cosines
+    # the plan reads
     devicej = !(backend isa CPU)
     ami = fill(1, 1, 1)
     amc = zeros(Int, 1, 1)
@@ -365,45 +397,38 @@ function transientsystem(p::TransientProblem, h::Real, method::AbstractTransient
     plan = planstructurerealjacobian(Jrs, Float64, junctions, K, Z, Z, wzero,
         wzero, layout, backend; transposed = devicej)
     jacobian = devicej ? DeviceValuedSparseMatrix(Jrs, tobackend(backend, zeros(Float64, nnz(Jrs)))) : Jrs
-    cosphi = tobackend(backend, ones(ComplexF64, length(Ljb.nzval)))
-    d = A -> devicesparse(A, backend)
-    v = x -> tobackend(backend, x)
-    gauss = if method isa GaussLegendre
-        # the imaginary part of the stage matrix, `Im((mu/h)^2) C + Im(mu/h) G`,
-        # and the blocks' unconverted responses at the stage frequency, on
-        # the pattern of the real Jacobian
-        imvals = patternvalues(imag((gc.mu/h)^2) .* C .+ imag(gc.mu/h) .* G, Jrs, devicej)
-        cjacobian = devicej ? DeviceValuedSparseMatrix(Jrs, tobackend(backend, zeros(ComplexF64, nnz(Jrs)))) :
-            SparseMatrixCSC(size(Jrs)..., copy(SparseArrays.getcolptr(Jrs)), copy(rowvals(Jrs)), zeros(ComplexF64, nnz(Jrs)))
-        rationalvals = patternvalues(rationalmatrix(p, gc.mu/h, Lscale, Ntot), Jrs, devicej)
-        stages = rationalstages(p, gc, h)
-        coupling = isempty(stages) ? nothing : rationalcoupling(p, stages, gc, h, Lscale, blockgather, blockscatter, backend)
-        pumped = any(b -> !isempty(b.modulations), p.blocks)
-        twostages = stageplan(C, G, L, K, RJ, gc, h, coupling, backend)
-        gaussstage(gc, v(imvals), cjacobian, v(rationalvals), coupling, backend, pumped, factorization, twostages)
-    else
-        nothing
-    end
+    d = Base.Fix2(devicesparse, backend)
+    v = Base.Fix1(tobackend, backend)
+    # the imaginary part of the stage matrix, `Im((mu/h)^2) C + Im(mu/h) G`,
+    # and the blocks' unconverted responses at the stage frequency, on the
+    # pattern of the real Jacobian
+    imvals = patternvalues(imag((mu/h)^2) .* C .+ imag(mu/h) .* G, Jrs, devicej)
+    cjacobian = devicej ? DeviceValuedSparseMatrix(Jrs, tobackend(backend, zeros(ComplexF64, nnz(Jrs)))) :
+        SparseMatrixCSC(size(Jrs)..., copy(SparseArrays.getcolptr(Jrs)), copy(rowvals(Jrs)), zeros(ComplexF64, nnz(Jrs)))
+    rationalvals = patternvalues(rationalmatrix(p, mu/h, Lscale, Ntot), Jrs, devicej)
+    stages = rationalstages(p, tab, h)
+    coupling = isempty(stages) ? nothing : rationalcoupling(p, stages, tab, h, Lscale, blockgather, blockscatter, backend)
+    pumped = any(b -> !isempty(b.modulations), p.blocks)
+    rule = collocation(tab, v(imvals), cjacobian, v(rationalvals), coupling, backend, pumped, factorization)
     Cd, RJd, lmoljd = d(C), d(RJ), v(lmolj)
     sums = A -> max(opnorm(A, 1), opnorm(A, Inf))
     rowsums = (sums(C), sums(G), sums(L), opnorm(RJt, Inf)*maximum(lmolj; init = 0.0)*opnorm(RJ, Inf), opnorm(RJt, Inf))
-    # the algebraic directions partitioned once, for the projection and
-    # the invariant reading alike
+    # the algebraic directions partitioned for the projection
     partition = algebraicpartition(p, L, RJ, injection, lineinjection, blockscatter)
     relations = torelations(p.relations, v(zeros(0)))
     RM, RB = relationparameters(relations)
-    return TransientSystem{typeof(backend), typeof(Cd), typeof(RJd), typeof(lmoljd), typeof(cosphi), typeof(jacobian),
-            typeof(plan), typeof(gauss), RM, RB}(p, backend, method, Float64(h), Lscale, alpha, beta,
-        Cd, d(G), d(L), d(Ks), d(A), d(B), d(sparse(transpose(G))), d(sparse(transpose(L))), rowsums,
-        d(abs.(C)), d(abs.(G)), d(abs.(L)), d(abs.(RJ)), d(abs.(RJt)),
+    return TransientSystem{typeof(backend), typeof(Cd), typeof(RJd), typeof(lmoljd), typeof(jacobian),
+            typeof(plan), typeof(rule), RM, RB}(p, backend, method, Float64(h), Lscale,
+        Cd, d(G), d(L), d(sparse(transpose(G))), d(sparse(transpose(L))), rowsums,
+        d(abs.(C)), d(abs.(G)), d(abs.(L)), d.(pairrows(pairmagnitudes(C, p.Nnodal), p.inertialess))...,
+        d.(pairrows(pairmagnitudes(L, p.Nnodal), p.inertialess))..., d.(pairrows(abs.(RJt), p.inertialess))...,
+        d(abs.(RJ)), d(abs.(RJt)),
         RJd, d(RJt), lmoljd, d(injection), v(constant), d(blockscatter),
         d(lineinjection), d(linegather), d(lineE),
         d(ports), d(portst), d(portdrives), v(p.portimpedances), v(p.portconductances), plan, jacobian,
-        factorization, cosphi, relations,
-        v(zeros(length(Ljb.nzval))),
+        factorization, relations,
         constraintprojection(p, G, L, RJ, lmolj, injection, constant, lineinjection, blockscatter, partition, backend),
-        invariantrate(p, L, partition, backend),
-        nnz(droptol!(ports*sparse(p.directions), 1e-14)) > 0, gauss)
+        rule)
 end
 
 # a sparse matrix scaled with every stored entry kept, zero or not: the
@@ -444,7 +469,7 @@ end
 # directions of a problem at its construction and step it.
 function transientlinearmatrices(nm::CircuitMatrices, coupledbranches, Rbn, gaugeindices, blocks, lines, Lscale, Nnodal, Naux)
     Ntot = Nnodal + Naux
-    AmnaL = calcAmnaind(coupledbranches, nm.Lb, nm.Mb, Rbn, 1, Nnodal, Ntot, Lscale)
+    AmnaL = calcAmnaind(coupledbranches, nm.Lc, Rbn, 1, Nnodal, Ntot, Lscale)
     Amna = real.(spaddkeepzeros(calcAmna(gaugeindices, Ntot), AmnaL))
     C = mnapad(Lscale .* real.(nm.Cnm), Naux)
     G = mnapad(Lscale .* real.(nm.Gnm), Naux)
@@ -488,7 +513,7 @@ end
 # units of the state, so its conductance entries go to `G` on the nodes
 # of the ports and its current entries to `L` on the port unknowns; the
 # current of a port enters its signal node and leaves its reference node
-# in the node equations, as the branch currents of the coupled inductors
+# in the node equations, as the currents of the coupled inductors
 # do. Returns the conductance and the stiffness contributions.
 function transientblockstamps(blocks::Vector{TransientBlock}, Ntot::Int, Lscale::Float64)
     gi, gj, gv = Int[], Int[], Float64[]
@@ -511,69 +536,24 @@ function transientblockstamps(blocks::Vector{TransientBlock}, Ntot::Int, Lscale:
     return sparse(gi, gj, gv, Ntot, Ntot), sparse(li, lj, lv, Ntot, Ntot)
 end
 
-# the junction current the phases `phi = RJ*x` of a state drive,
-# `RJ' * (Lscale/Lj .* sin.(phi))`, the phases being kept for the Jacobian
-function junctioncurrent!(y, sys::TransientSystem, phi, work)
-    r = sys.relations
-    if allsinusoidal(r)
-        work .= sys.lmolj .* sin.(phi)
-    else
-        relationinto!(sys.relationwork, r, phi)
-        work .= sys.lmolj .* sys.relationwork
-    end
-    stepmul!(y, sys.RJt, work)
-    return y
-end
-
-# the magnitudes of the junction currents into each row at the phases,
-# `|RJ'| |lmolj relation(phi)|`, with `work` the junctions' work
-function junctionmagnitude!(y, sys::TransientSystem, phi, work)
-    r = sys.relations
-    if allsinusoidal(r)
-        work .= sys.lmolj .* abs.(sin.(phi))
-    else
-        relationinto!(sys.relationwork, r, phi)
-        work .= sys.lmolj .* abs.(sys.relationwork)
-    end
-    stepmul!(y, sys.RJtabs, work)
-    return y
-end
-
-# the Jacobian of the step at the phases, assembled by the plan from the
-# cosines and factorized by `factorization`, the system's method, which the
-# caller passes so that the factor is of a type it knows: refactorized on
-# the analysis of `factor`, and factorized anew where there is none or the
-# method has no in place refactorization (QR), whose `refactorize!`
-# returns nothing
-function stepjacobian!(sys::TransientSystem, factorization::AbstractFactorization, phi, factor)
-    derivativeinto!(sys.cosphi, sys.relations, phi)
-    assemblerealjacobian!(nonzeros(sys.jacobian), sys.plan, sys.cosphi)
-    refreshed = isnothing(factor) ? nothing : refactorize!(factorization, factor, sys.jacobian)
-    return isnothing(refreshed) ? factorize(factorization, sys.jacobian) : refreshed
-end
-
 """
     TransientSolution
 
-Result of [`transientsolve`](@ref). `times` is in seconds; `voltage`
-holds the port voltages in Volts and `incident` and `outgoing` the real
-instantaneous power waves in sqrt(W), one row per port in the order of
-the port numbers, as harmonic balance's port axis, and one column per
-saved time. `initialflux`, `initialrate`, `finalflux` and `finalrate`
-always hold the first and the last scaled state, and `finalwaves` and
-`finalstates` the rest of the last, the waves leaving each line port
-over the delay window before the end as `(port, column)` and the states
-of the rational blocks, or `nothing` without lines or blocks, so that
-[`transientstate`](@ref)`(solution)` is the state to continue from
-whatever was recorded. With `record = :phases` or `:states`, `phases`
-holds the junction phases the tangent and the adjoint read, at every
-saved time under the
-trapezoidal rule and at the two stages of each step under
-[`GaussLegendre`](@ref), as `(junction, stage, time)`, under
-[`GaussLegendre`](@ref) `endphases` the phases at every saved time of
-the junctions on the algebraic directions the rule projects, `nothing`
-under the other rules, and `endrates` the rate across them read
-from the differentiated constraints, or `nothing` without any, and `linewaves`
+Result of [`transientsolve`](@ref). `dt` is the step of the grid, in
+seconds, `dt` of the call shortened to end on the final time. `times` is
+in seconds; `voltage` holds the port voltages in Volts and `incident`
+and `outgoing` the real instantaneous power waves in sqrt(W), one row
+per port in the order of the port numbers, as harmonic balance's port
+axis, and one column per saved time. `initialflux`, `initialrate`,
+`finalflux` and `finalrate` always hold the first and the last scaled
+state, and `finalwaves` and `finalstates` the rest of the last, the
+waves leaving each line port over the delay window before the end as
+`(port, column)` and the states of the rational blocks, or `nothing`
+without lines or blocks, so that [`transientstate`](@ref)`(solution)`
+is the state to continue from whatever was recorded. With
+`record = :phases` or `:states`, `phases` holds the junction phases the
+tangent and the adjoint read, at the two implicit stages of each step, as
+`(junction, stage, time)`, and `linewaves`
 the wave leaving each port of each transmission line at every step, as
 `(port, time)` in sqrt(W), or `nothing` without lines, or with
 checkpoints when the history before each of them, kept as their
@@ -582,20 +562,37 @@ longest delay exceeds the checkpoint interval, and `history` the waves
 leaving each line port over the delay window before the start, which
 the lines read after it; on the solve's backend as every record is; with
 `record = :states`, `flux` and `rate` hold the scaled node fluxes and
-their rates at every saved time as well, and under
-[`GaussLegendre`](@ref) `stages` the two stage increments of the step
+their rates at every saved time as well, and `stages` the two stage increments of the step
 ending at each saved time, as `(state, stage, time)`, which the
 sensitivity to a component value reads, and `blockstates` the rational
 blocks' states at every saved time; with `record = :checkpoints`,
 `checkpoints` holds the state and the stage predictor every
 `checkpointevery` steps, from which the responses replay the steps
-between, so that a record of any length costs the checkpoints and one
-window of phases. `initialwaves` and `initialstates` are the lines'
+between on the solve's factorization, its `factorization`, so that a
+record of any length costs the checkpoints and one window of phases.
+`initialwaves` and `initialstates` are the lines'
 waves and the blocks' states the solve started from, which the noise
-reads. `stats` counts the
+reads, on the host, empty without lines or blocks, and `nothing` in a
+solution WRspice computed. `initialdrive` is the scaled current the
+drive forces into each equation at the start: the sources', the lines'
+read from the history the initial state carries at its own step, and
+the blocks' resting waves'. The start reads the currents of perfectly
+coupled inductors with it, and the sensitivity to a capacitance reads
+it; on the host, empty without perfect couplings, and `nothing` in a
+solution WRspice computed. `initialgrid` is the number of columns of
+the history of the lines' waves the initial state carried and their
+spacing (zero for a single column carried unchanged), the history on
+which [`transienttangent`](@ref) takes its initial waves and
+[`transientadjoint`](@ref) returns their cotangent; on the host, and
+`nothing` in a solution WRspice computed. `stats` counts the
 steps, the Newton corrections, the numeric factorizations, the retries
 of a rejected correction after a fresh factorization at its base point,
-and the Krylov iterations. The arrays live on the backend of the solve.
+and, under the default batched LU of a device,
+whether the solve moved to cuDSS (`recoveries`, one or zero) and the
+step it moved in (`recoverystep`, zero without a move; see
+[`BatchedLUFactorization`](@ref)); it also holds the tolerances and the
+factorization the solve stepped on (`factorization`), which the
+responses use by default. The arrays live on the backend of the solve.
 """
 struct TransientSolution
     problem::TransientProblem
@@ -610,8 +607,6 @@ struct TransientSolution
     incident::Any
     outgoing::Any
     phases::Any
-    endphases::Any
-    endrates::Any
     linewaves::Any
     # the history of the waves leaving the line ports before the start,
     # `(port, column)`, the columns at the step ending at the start
@@ -634,6 +629,12 @@ struct TransientSolution
     # of the state the solve started from, which the noise checks
     initialwaves::Any
     initialstates::Any
+    # the drive at the start, as the start read the perfect couplings'
+    # multipliers with it, which the sensitivity reads
+    initialdrive::Any
+    # the columns and the spacing of the history of the waves the initial
+    # state carried, on which the tangent takes its initial waves
+    initialgrid::Any
     stats::NamedTuple
 end
 
@@ -641,7 +642,7 @@ function transientstate(sol::TransientSolution)
     p = sol.problem
     lines, blocks = !isempty(p.lines), blockstates(p) > 0
     (sol.method isa WRspice || (lines && isnothing(sol.finalwaves)) || (blocks && isnothing(sol.finalstates))) && throw(ArgumentError(
-        "the solution holds no final state to continue from; it is not a solve of the package's own rules."))
+        "the solution holds no final state to continue from; it is not a solve of the package's own rule."))
     waves = lines ? Float64.(Array(sol.finalwaves)) : zeros(0, 1)
     states = blocks ? Float64.(Array(sol.finalstates)) : zeros(0)
     return TransientState(Float64.(Array(sol.finalflux)), Float64.(Array(sol.finalrate)), waves, lines ? sol.dt : 0.0, states)
@@ -658,6 +659,12 @@ end
 # the port voltages and waves of a state, from the node rates and the
 # drive currents into the ports
 function portwaves!(voltage, incident, outgoing, sys::TransientSystem, v, drivevalues, work)
+    if !(sys.backend isa CPU) && v isa AbstractMatrix
+        P, D = devicerows(sys.ports), devicerows(sys.portdrives)
+        isempty(voltage) || portwaveskernel!(sys.backend, 64)(voltage, incident, outgoing, P.rowptr, P.colind, P.nzval, D.rowptr, D.colind, D.nzval,
+            v, drivevalues, sys.portconductances, sys.portimpedances; ndrange = size(voltage))
+        return nothing
+    end
     stepmul!(work, sys.ports, v)
     voltage .= phi0 .* work
     # the current into each port, in the work
@@ -669,8 +676,53 @@ function portwaves!(voltage, incident, outgoing, sys::TransientSystem, v, drivev
     return nothing
 end
 
-# the checks of the arguments every solve makes, and the uniform grid
-function transientgrid(tspan, dt, maxsteps, saveevery, iterations, rtol, atol, linearsolver, reuse)
+# The port waves of every port and condition on a device, one work item
+# each, in the order of the products and broadcasts of the host's
+# `portwaves!`.
+@kernel function portwaveskernel!(voltage, incident, outgoing, @Const(prowptr), @Const(pcolind), @Const(pnzval),
+        @Const(drowptr), @Const(dcolind), @Const(dnzval), @Const(v), @Const(drivevalues), @Const(conductances),
+        @Const(impedances))
+    k, j = @index(Global, NTuple)
+    @inbounds begin
+        acc = 0.0
+        for e in Int(prowptr[k]):Int(prowptr[k + 1]) - 1
+            acc += pnzval[e]*v[Int(pcolind[e]), j]
+        end
+        u = phi0*acc
+        current = 0.0
+        for e in Int(drowptr[k]):Int(drowptr[k + 1]) - 1
+            current += dnzval[e]*drivevalues[Int(dcolind[e]), j]
+        end
+        current = current - conductances[k]*u
+        z = impedances[k]
+        voltage[k, j] = u
+        incident[k, j] = (u + z*current)/(2*sqrt(z))
+        outgoing[k, j] = (u - z*current)/(2*sqrt(z))
+    end
+end
+
+# The part of a step the rounding of an absolute time may be, both where
+# a solve lays out its grid and where a plan measures the times it
+# saved, so that every record a solve produces can be measured.
+const TIMERESOLUTION = 1e-6
+
+# whether the times up to `tmax` from their origin are represented finely
+# enough for the step `step`: their spacing at most `resolution` of it
+timesresolved(tmax, step; resolution = TIMERESOLUTION) = eps(Float64(tmax)) <= resolution*step
+
+# the checks of the arguments every solve makes, and the uniform grid.
+# The steps and the stage times inside them are absolute times, at which
+# the sources and modulations are read, so the grid is refused where the
+# spacing of the floating point numbers at its far end exceeds
+# `timeresolution` of a step (`timesresolved`): there the rounded stage
+# times would merge or move by a sizable part of a step and change the
+# evolution. A step count within the rounding of the span's endpoints,
+# and `countulps` roundings of the count itself, of an integer is that
+# integer, so a span of a whole number of steps is not given one more,
+# and a short last step, for its rounding; `maxsteps` bounds the count so
+# snapped.
+function transientgrid(tspan, dt, maxsteps, saveevery, iterations, rtol, atol, reuse;
+        timeresolution::Float64 = TIMERESOLUTION, countulps::Int = 8)
     length(tspan) == 2 || throw(ArgumentError("tspan must have two endpoints."))
     t0, tf = Float64(tspan[1]), Float64(tspan[2])
     (isfinite(t0) && isfinite(tf) && tf > t0) || throw(ArgumentError("tspan must be finite and increasing."))
@@ -678,20 +730,23 @@ function transientgrid(tspan, dt, maxsteps, saveevery, iterations, rtol, atol, l
     (saveevery > 0 && iterations > 0 && maxsteps > 0) || throw(ArgumentError("saveevery, iterations and maxsteps must be positive."))
     (isfinite(rtol) && isfinite(atol) && rtol >= 0 && atol > 0) || throw(ArgumentError("rtol must be nonnegative and atol positive."))
     count = (tf - t0)/Float64(dt)
-    (isfinite(count) && count <= maxsteps) || throw(ArgumentError(lazy"the transient needs more than maxsteps = $(maxsteps) steps."))
+    # a count past one more than the cap cannot snap to it
+    isfinite(count) && count <= maxsteps + 1 ||
+        throw(ArgumentError(lazy"the transient needs more than maxsteps = $(maxsteps) steps."))
     nearest = round(count)
-    abs(count - nearest) <= 8eps(count) && (count = nearest)
+    abs(count - nearest) <= (eps(t0) + eps(tf))/Float64(dt) + countulps*eps(count) && (count = nearest)
     nsteps = max(1, ceil(Int, count))
+    nsteps <= maxsteps || throw(ArgumentError(lazy"the transient needs more than maxsteps = $(maxsteps) steps."))
     h = (tf - t0)/nsteps
-    isnothing(linearsolver) || linearsolver isa AbstractHBLinearSolver || throw(ArgumentError(
-        "linearsolver must be nothing (a direct solve) or one of the package's Krylov solvers, such as GMRES()."))
+    spacing = eps(max(abs(t0), abs(tf)))
+    timesresolved(max(abs(t0), abs(tf)), h; resolution = timeresolution) || throw(ArgumentError(lazy"the times of the grid are represented to $(spacing) s at $(max(abs(t0), abs(tf))) s, more than $(timeresolution) of the step $(h) s, so its steps and stage times cannot be told apart; shift tspan toward zero or take a longer step."))
     isnothing(reuse) || reuse isa TransientReuse || throw(ArgumentError("reuse must be a TransientReuse or nothing."))
     return t0, tf, nsteps, h
 end
 
 """
     transientsolve(problems::AbstractVector{TransientProblem}, tspan; dt,
-        method = GaussLegendre(), backend = CPU(), factorization = nothing,
+        method = LobattoIIIA(), backend = CPU(), factorization = nothing,
         reuse = nothing, initialstate = transientstate of each, saveevery = 1,
         record = :ports, checkpointevery = 0, rtol = 1e-9, atol = 1e-10,
         iterations = 15, maxsteps = 10^7)
@@ -699,34 +754,46 @@ end
 The same circuit under every drive condition of `problems`, built by
 [`transientproblem`](@ref)`(problem; sources)` so that they share one
 compiled circuit and drive the same targets, stepped as one system under
-[`GaussLegendre`](@ref): the states are matrices with the conditions as
+[`LobattoIIIA`](@ref): the states are matrices with the conditions as
 columns, every product takes all conditions in one call, the junction
 stiffness and the factorization are one per condition, KLU on the CPU
-and the uniform cuDSS batch on a device, and the Newton engine accepts
+and the batched LU of [`BatchedLUFactorization`](@ref) on a device,
+which by default moves a condition whose static pivot fails to cuDSS
+where CUDSS.jl is loaded, or there the uniform cuDSS batch of [`CUDSSFactorization`](@ref), which
+pivots, and the Newton engine accepts
 and refreshes per condition. On a device this is where the throughput
-lies, since the launches of a step serve every condition. `initialstate`
+lies, since the launches of a step serve every condition; while the
+device computes a step's residuals the calling thread polls it, yielding
+to the session's other tasks, rather than sleeping, which keeps a core
+busy and spares each read a thread's wakeup. `initialstate`
 is one [`TransientState`](@ref) for all conditions or a vector of them.
 Returns a
 [`TransientBatchSolution`](@ref), whose `solution[j]` is the ordinary
-solution of condition `j`.
+solution of condition `j`, its `stats` the counts of that condition
+solved alone.
 
-On the host the conditions are also split across the threads of the
-session and their chunks stepped at once, since the conditions of a batch
-are independent of one another. The whole step parallelizes that way, not
-only the assembly, the factorization and the solve, and the chunks fill
-the arrays of the batch in place, so the split costs no copy and changes
-no result: any layout of chunks gives the same bits. Start Julia with
+On the host the conditions are also split into chunks, which the threads
+of the session step at once, since the conditions of a batch are
+independent of one another: as many conditions in a chunk as fit beside
+one another in the cache a thread has to itself, so that a small
+circuit's conditions share the fixed work of a step and a large
+circuit's are stepped one at a time, and at least one chunk per thread.
+The whole step parallelizes that way, not only the assembly, the
+factorization and the solve, and the chunks fill the arrays of the batch
+in place, so the split costs no copy and changes no result: any layout
+of chunks gives the same bits and the same counts. Start Julia with
 `-t` to use it. A device keeps the one chunk its uniform batch already
 is.
 """
 function transientsolve(problems::AbstractVector{TransientProblem}, tspan; dt::Real,
-        method::AbstractTransientIntegrator = GaussLegendre(), backend::Backend = CPU(),
+        method::AbstractTransientIntegrator = LobattoIIIA(), backend::Backend = CPU(),
         factorization = nothing, reuse = nothing, initialstate = nothing,
         saveevery::Integer = 1, record::Symbol = :ports, checkpointevery::Integer = 0, rtol::Real = 1e-9,
         atol::Real = 1e-10, iterations::Integer = 15, maxsteps::Integer = 10^7)
     p = batchcompatible(problems)
-    method isa GaussLegendre || throw(ArgumentError("a batch of conditions steps under GaussLegendre()."))
-    t0, tf, nsteps, h = transientgrid(tspan, dt, maxsteps, saveevery, iterations, rtol, atol, nothing, reuse)
+    method isa LobattoIIIA ||
+        throw(ArgumentError("a batch of conditions steps under LobattoIIIA(); run WRspice() one problem at a time."))
+    t0, tf, nsteps, h = transientgrid(tspan, dt, maxsteps, saveevery, iterations, rtol, atol, reuse)
     states = if isnothing(initialstate)
         [transientstate(q) for q in problems]
     elseif initialstate isa TransientState
@@ -742,77 +809,75 @@ function transientsolve(problems::AbstractVector{TransientProblem}, tspan; dt::R
     # a kept system is held untyped, and a call on it would be compiled
     # over every kind of system there is; invoked dynamically instead, so
     # that only the one in hand is, with the counts as `Int` and the
-    # tolerances as `Float64` whatever types the caller gave
-    return Base.invokelatest(gaussbatchintegrate, sys, collect(problems), t0, tf, nsteps, states, Int(saveevery), record,
-        Int(checkpointevery), Float64(rtol), Float64(atol), Int(iterations), reuse)
+    # tolerances as `Float64` whatever types the caller gave; the default
+    # factorization recovers a condition whose static pivot fails
+    return Base.invokelatest(batchintegrate, sys, collect(problems), t0, tf, nsteps, states, Int(saveevery), record,
+        Int(checkpointevery), Float64(rtol), Float64(atol), Int(iterations), reuse; recover = isnothing(factorization))
 end
 
 """
-    transientsolve(problem, tspan; dt, method = GaussLegendre(), backend = CPU(),
-        factorization = nothing, linearsolver = nothing, reuse = nothing,
+    transientsolve(problem, tspan; dt, method = LobattoIIIA(), backend = CPU(),
+        factorization = nothing, reuse = nothing,
         initialstate = transientstate(problem), saveevery = 1,
         record = :ports, checkpointevery = 0, rtol = 1e-9, atol = 1e-10,
         iterations = 15, maxsteps = 10^7)
 
-Integrate the circuit in physical time on a uniform grid of step at most
-`dt`, shortened slightly to land on `tspan[2]`. `method` is the stepping
-rule, [`GaussLegendre`](@ref) by default, fourth order, or
-[`Trapezoidal`](@ref), second order at the same step, or
-[`BackwardEuler`](@ref), the two rules which take a `linearsolver`, or
-[`WRspice`](@ref) to run the same problem through the WRSPICE simulator
-and read its output back as the same solution; `backend` is
-where the solve runs, and `factorization` the sparse factorization, KLU
-on the CPU and cuDSS on a CUDA device by default, or on the CPU
-[`LUfactorization`](@ref) or [`QRfactorization`](@ref), which
-factorizes anew wherever the others refactorize; a
-[`BlockFactorization`](@ref), which takes node blocks of harmonic balance
-modes, is refused. `reuse`, a
-[`TransientReuse`](@ref), carries the system and its factorization, the
-Krylov workspace and the responses' workspaces to a later solve,
+Integrate the circuit in physical time on a uniform grid, the fewest
+equal steps no longer than `dt` that end on `tspan[2]`; a grid whose
+times are represented to more than `1e-6` of a step, far from the time
+origin, is refused, since its stage times could not be told apart. `method` is
+[`LobattoIIIA`](@ref), the package's fourth order stepping rule, by
+default, or [`WRspice`](@ref) to run the same problem through the WRSPICE
+simulator and read its output back as the same solution; `backend` is
+where the solve runs, and `factorization` the sparse factorization, by
+default KLU on the CPU and on a CUDA device
+[`BatchedLUFactorization`](@ref), which moves the solve to cuDSS where
+its static pivots fail and CUDSS.jl is loaded, or on a device
+[`CUDSSFactorization`](@ref), or on the CPU [`LUFactorization`](@ref) or
+[`QRFactorization`](@ref), which factorizes anew wherever the others
+refactorize. `reuse`, a [`TransientReuse`](@ref), carries the system and
+its factorization and the responses' workspaces to a later solve,
 tangent or adjoint of the same problem at the same step, rule and
 backend. The
 Jacobian's pattern is fixed and its symbolic analysis done once; a linear
 circuit factorizes once. `atol` and `rtol` control the Newton residual
 of a step, not the temporal error, row by row: each row of the step's
-residual is converged to `atol` plus `rtol` times the magnitudes of the
-terms it sums at the step's start, such as its drive, its capacitive
-rate term and its stiffness on the state, so a weak signal is converged relative
-to itself whatever a bias on another node carries; a bias on the
-signal's own node sets that row's scale, and `rtol` must then be lowered
-by the ratio of the bias to the signal. `atol` is absolute, in the units
-of the scaled equations, where a current `I` is `Lscale*I/phi0` with
+residual, the current balance of a node, is converged to `atol` plus
+`rtol` times the magnitudes of the currents it sums, its drive, the
+currents of its capacitors, each on the difference of the rates of the
+nodes it joins, those of its inductors, each on the difference of
+their fluxes, and those of its junctions, so a weak signal is converged relative to itself whatever a bias on another node carries
+or flux a floating part of the circuit sits at; a bias on the signal's
+own node sets that row's scale, and `rtol` must then be lowered by the
+ratio of the bias to the signal. `atol` is absolute, in the units of
+the scaled equations, where a current `I` is `Lscale*I/phi0` with
 `Lscale` the problem's inductance scale and `phi0` the reduced flux
 quantum, so that it is a current of `atol*phi0/Lscale`; a row whose
-terms are weaker than that is converged to `atol` alone, so lower it for
-a weaker drive. `iterations` bounds the corrections of a step, the names
-[`hbnlsolve`](@ref) uses, where `rtol` is relative to the initial
-residual instead; a step that fails throws a
-[`TransientStepError`](@ref).
-
-With `linearsolver = GMRES()` (or another of the package's Krylov
-solvers) under [`Trapezoidal`](@ref) or [`BackwardEuler`](@ref) each
-Newton correction is solved iteratively and matrix free, with the last
-factorization of the step matrix as the preconditioner, to a relative
-residual of `1e-4` within the solver's restart length and restart budget
-(`GMRES(; restart, maxrestarts)`, the defaults of `GMRES()` for another
-solver): the factorization is then refreshed only when a solve takes
-more than four iterations or fails, the iteration count saying it has
-drifted, rather than at every step the junction phases move. The Krylov
-workspace and the preconditioner persist for the whole solve.
+currents are weaker than that is converged to `atol` alone, so lower it
+for a weaker drive. A node with capacitance to ground reads its
+capacitors and its inductors at the step's start and its junctions at
+the step's predicted end; a node without, whose equation is algebraic,
+reads them at the point the iteration has reached. Every step takes at
+least one correction, however small the residual its predictor leaves,
+so that a signal weaker than `atol` is solved to the first order of the
+linearized step rather than extrapolated; only a circuit at rest takes
+none. `iterations` bounds the corrections of a
+step; a step that fails throws a [`TransientStepError`](@ref).
 
 By default only the port outputs and the first and last states are
 kept, which is what the port responses need; `saveevery` decimates the
-saved samples without changing the grid and keeps both endpoints.
+saved samples without changing the grid and keeps both endpoints, so
+the saved times are uniform when the step count is a multiple of it.
 `record = :phases` with `saveevery = 1` records the junction phases at
 every step, the least [`transienttangent`](@ref),
 [`transientadjoint`](@ref) and the noise need, `record = :states` the
-whole flux and rate history as well, and `record = :checkpoints`, under
-[`GaussLegendre`](@ref), only the state every `checkpointevery` steps
+whole flux and rate history as well, and `record = :checkpoints` only the
+state every `checkpointevery` steps
 (the square root of the step count by default), from which the
 responses replay the steps between at the cost of one more solve, so
 the memory of a record of any length is bounded; the solve refactorizes
-at every checkpoint, as the replay starts each window, so that the
-replay retraces it exactly.
+at every checkpoint after the initial state, as the replay starts each
+window, so that the replay retraces it exactly.
 `initialstate` is the [`TransientState`](@ref) of
 [`transientstate`](@ref), from physical values or from the end of
 another solution; the solver checks that it satisfies the algebraic
@@ -820,34 +885,19 @@ equations of the circuit at the start, each to the tolerances of a step
 relative to its own terms.
 """
 function transientsolve(p::TransientProblem, tspan; dt::Real,
-        method::AbstractTransientIntegrator = GaussLegendre(), backend::Backend = CPU(),
-        factorization = nothing, linearsolver = nothing, reuse = nothing,
+        method::AbstractTransientIntegrator = LobattoIIIA(), backend::Backend = CPU(),
+        factorization = nothing, reuse = nothing,
         initialstate::TransientState = transientstate(p),
         saveevery::Integer = 1, record::Symbol = :ports, checkpointevery::Integer = 0, rtol::Real = 1e-9,
         atol::Real = 1e-10, iterations::Integer = 15, maxsteps::Integer = 10^7)
     if method isa WRspice
         return wrspicetransient(p, tspan, method; dt, saveevery, record,
-            initialstate, backend, linearsolver, factorization, reuse,
+            initialstate, backend, factorization, reuse,
             checkpointevery, rtol, atol, iterations, maxsteps)
     end
-    # under Gauss-Legendre the problem steps as a batch of one condition
-    if method isa GaussLegendre
-        isnothing(linearsolver) || throw(ArgumentError("the Gauss-Legendre rule solves its stages on its complex factorization and takes no linearsolver; an iterative step needs `method = Trapezoidal()` or `BackwardEuler()`."))
-        return unbatch(transientsolve([p], tspan; dt, method, backend, factorization, reuse, initialstate, saveevery,
-            record, checkpointevery, rtol, atol, iterations, maxsteps))
-    end
-    t0, tf, nsteps, h = transientgrid(tspan, dt, maxsteps, saveevery, iterations, rtol, atol, linearsolver, reuse)
-    (isempty(p.blocks) && isempty(p.lines)) || throw(ArgumentError(
-        "a circuit with scattering blocks or transmission lines steps under GaussLegendre()."))
-    record == :checkpoints && throw(ArgumentError("checkpoints are a record of the Gauss-Legendre rule."))
-    fact = steppingfactorization(factorization, backend)
-    sys = transientsystem(reuse, p, h, method, backend, fact)
-    # a kept system is held untyped, and a call on it would be compiled
-    # over every kind of system there is; invoked dynamically instead, so
-    # that only the one in hand is, with the counts as `Int` and the
-    # tolerances as `Float64` whatever types the caller gave
-    return Base.invokelatest(transientintegrate, sys, sys.factorization, keptfactor(reuse), keptworkspace(reuse), p, t0, tf,
-        nsteps, initialstate, Int(saveevery), record, Float64(rtol), Float64(atol), Int(iterations), linearsolver, reuse)
+    # the problem steps as a batch of one condition
+    return unbatch(transientsolve([p], tspan; dt, method, backend, factorization, reuse, initialstate, saveevery,
+        record, checkpointevery, rtol, atol, iterations, maxsteps))
 end
 
 # The scaled node current of the drives and the constant sources of a
@@ -868,32 +918,31 @@ end
 # The consistency of a state with the algebraic equations of a condition,
 # as the start of a record at `t`. Along each inertialess direction `z` of
 # the problem the equations are `z' (G v + L x + J(x)) = z' b(t)`, which
-# nothing integrates, and along each algebraic direction, where the
-# conductance vanishes as well, the rate is read by the same equation
-# differentiated, `z' ((L + J'(x)) v) = z' b'(t)`, so a rate violating it
-# would ring rather than decay. The rate of the drives is read as the
-# record reads it at its start, by the one sided difference on its side
-# (see `ratestencil`), and through the start by the central difference
-# too: a drive which begins at the start, `t <= t0 ? 0.0 : ...`, has its
-# rate on the record's side alone, and one smooth through the start has
-# the same rate both ways, the one sided difference reading it with more
-# rounding, which a drive evaluated with cancellation, `1 - cos(w t)` near
-# zero, makes larger than the rounding of its values. Returns, on the host
-# and in the scaled units, the violation of the equations along each
-# inertialess direction, `rows`, and of each differentiated constraint on
-# the record's side, `rates`, with `rowscale` and `ratescale` the
-# magnitudes of the terms each of them sums, `ratefloor` the spread of the
-# two differences along each constraint, beyond which a rate is held to
-# its tolerance, and `violation` the largest of them relative to its own
-# terms, a rate's beyond its floor, zero where there are none. The state,
-# on the backend or a view of a batch's, and the blocks' waves are
-# unspecialized and read on the host, so that a system's check compiles
-# once.
+# nothing integrates and which every endpoint of the rule meets, being a
+# stage. The rate along a direction with neither capacitance nor
+# conductance enters no equation, of the start or of a step, and is not
+# checked, but for the perfect couplings' constraints differentiated,
+# `H v = 0`, which the step's endpoint holds (see `CoupledPivots`) and
+# which are rows of the check after the inertialess directions'. Returns,
+# on the host and in the scaled units, the violation of the equations
+# along each inertialess direction, `rows`, with `rowscale` the
+# magnitudes of the terms a step's rows on it sum, element by element,
+# the capacitive rate term of the last stage included, which cancels
+# along the direction but not in each row, and the coupled inductors'
+# currents' through their constitutive rows, so that a step's own
+# endpoint, each row within the step's tolerance, passes; `rowfloor` the
+# error of the lines' read of their history, `lineerror`, along each
+# direction, and the rounding of the terms at the state as given, that
+# of the junctions' phases among them, the step's own floor, beyond
+# which a row is held to its tolerance; and
+# `violation` the largest of them relative to its own terms, beyond its
+# floor, zero where there are none. The state, on the backend or a view
+# of a batch's, and the blocks' waves are unspecialized and read on the
+# host, so that a system's check compiles once.
 Base.@nospecializeinfer function transientconsistency(sys::TransientSystem, @nospecialize(x), @nospecialize(v), t,
         p::TransientProblem = sys.problem, linevalues::Vector{Float64} = zeros(2length(p.lines)),
-        @nospecialize(blockwaves::Union{Nothing,Vector{Float64}} = nothing), linerates::Vector{Float64} = zeros(2length(p.lines)))
-    isempty(p.inertialess) && return (; violation = 0.0, rows = zeros(0), rowscale = zeros(0), rates = zeros(0), ratescale = zeros(0),
-        ratefloor = zeros(0))
+        @nospecialize(blockwaves::Union{Nothing,Vector{Float64}} = nothing), lineerror::Vector{Float64} = zeros(2length(p.lines)))
+    isempty(p.inertialess) && return (; violation = 0.0, rows = zeros(0), rowscale = zeros(0), rowfloor = zeros(0))
     G, L, RJ, lmolj = p.G, p.L, p.RJ, p.lmolj
     xh, vh = Array(x)::Vector{Float64}, Array(v)::Vector{Float64}
     b = hostdrivecurrent(sys, t, p, linevalues, blockwaves)
@@ -905,379 +954,144 @@ Base.@nospecializeinfer function transientconsistency(sys::TransientSystem, @nos
     # the magnitudes of the terms each row sums, which cancel along a
     # direction and within a row
     RJt = transpose(abs.(RJ))
-    terms = abs.(b) .+ abs.(G)*abs.(vh) .+ abs.(L)*abs.(xh) .+ RJt*abs.(current)
+    tab = sys.collocation.coefficients
+    w = abs(tab.ainvone[end])/sys.h
+    # element by element (`elementterms`), a conductance on the difference
+    # of the rates and an inductor on that of the fluxes of the nodes it
+    # joins, so that neither the voltage nor the flux a subnetwork nothing
+    # ties to ground sits at enters the scale of a row within it
+    capacitive = w .* pairterms!(similar(vh), pairmagnitudes(p.C, p.Nnodal), vh)
+    terms = abs.(b) .+ capacitive .+ termmagnitudes(vh, elementterms(G, p), CPU()) .+ termmagnitudes(xh, elementterms(L, p), CPU()) .+
+        RJt*abs.(current)
+    # the rounding of those terms, of the products at the rates and the
+    # fluxes as given
+    rounding = abs.(b) .+ capacitive .+ abs.(G)*abs.(vh) .+ abs.(L)*abs.(xh) .+ RJt*abs.(current)
+    # the coupled inductors' currents solve their constitutive rows,
+    # `Lc i = R' x`, and carry those rows' terms through `|Lc^+|`, which a
+    # coupling near one amplifies by `1/(1 - k^2)`
+    nc = length(p.coupledbranches)
+    if nc > 0
+        nn, cc = p.Nnodal, p.Nnodal .+ (1:nc)
+        Lc = sparse(L[cc, cc])
+        Lci = zeros(nc, nc)
+        for (R, _) in blockcomponents(Lc)
+            Lci[R, R] .= abs.(pinv(Matrix(Lc[R, R])))
+        end
+        carried = abs.(L[1:nn, cc])*(Lci*(abs.(L[cc, :])*abs.(xh)))
+        terms[1:nn] .+= carried
+        rounding[1:nn] .+= carried
+    end
+    # the rounding of the junctions' phases, differences of node fluxes
+    # which may be far larger than them, through their stiffness
+    if !isempty(phi)
+        rounding .+= RJt*(lmolj .* abs.(derivativeat(hr, phi)) .* (abs.(RJ)*abs.(xh)))
+    end
     rows = [abs(sum(view(r, z))) for z in p.inertialess]
     rowscale = [sum(view(terms, z)) for z in p.inertialess]
-    # the rate of the drives by a difference, the lines' forced currents
-    # carried along it at their own rate
-    delta = ratedelta(sys)
-    driverate = stencil -> begin
-        offsets, weights = stencil
-        rate = zeros(length(b))
-        for k in eachindex(offsets)
-            s = offsets[k]*delta
-            iszero(weights[k]) || (rate .+= weights[k] .* hostdrivecurrent(sys, t + s, p, linevalues .+ s .* linerates, blockwaves))
-        end
-        rate ./ (12delta)
+    # the error of the lines' read of their history, which the rows carry
+    # whatever the state, and the rounding of the terms, the step's own
+    # floor (see `residualroundoff!`)
+    lineterms = abs.(hostsparse(sys.lineinjection))*lineerror
+    rowfloor = [sum(view(lineterms, z)) + RESIDUALROUNDOFF*sum(view(rounding, z)) for z in p.inertialess]
+    # the perfect couplings' constraints differentiated, `H v = 0`, which
+    # the multipliers read at the start would otherwise absorb into the
+    # rows of a node without capacitance; their scale is the rate's terms
+    # and the constraint's own over a step, `|H| |x|/h` at the weight of
+    # the capacitive terms, since an error in `H v` moves `H x` by the
+    # step's share of it
+    if size(p.couplednull, 2) > 0
+        H = couplingconstraints(p, L)
+        append!(rows, abs.(H*vh))
+        append!(rowscale, abs.(H)*(abs.(vh) .+ w .* abs.(xh)))
+        append!(rowfloor, zeros(size(H, 1)))
     end
-    bdot, through = driverate(ONESIDEDRATE), driverate(CENTRALRATE)
-    slope = lmolj .* derivativeat(hr, phi)
-    lv, jv = L*vh, transpose(RJ)*(slope .* (RJ*vh))
-    terms .= max.(abs.(bdot), abs.(through)) .+ abs.(L)*abs.(vh) .+ RJt*(abs.(slope) .* (abs.(RJ)*abs.(vh)))
-    lv .+= jv .- bdot
-    # the constraints differentiated: the currents cancel in them
-    rates = abs.(p.constraints*lv)
-    ratescale = abs.(p.constraints)*terms
-    ratefloor = abs.(p.constraints*(bdot .- through))
     relative = (a, s) -> s > 0 ? a/s : 0.0
-    violation = max(maximum(relative.(rows, rowscale); init = 0.0),
-        maximum(relative.(max.(rates .- ratefloor, 0.0), ratescale); init = 0.0))
-    return (; violation, rows, rowscale, rates, ratescale, ratefloor)
+    violation = maximum(relative.(max.(rows .- rowfloor, 0.0), rowscale); init = 0.0)
+    return (; violation, rows, rowscale, rowfloor)
 end
 
 # Whether a state's violation of the algebraic equations, from
 # `transientconsistency`, is within the tolerances of a step: each
-# equation within `atol` and `rtol` of the terms it sums, and each rate
-# within `atol/h`, the rate at which a residual of `atol` builds over one
-# step, and `rtol` of its terms, beyond its floor, so that a weak island is
-# held to its own terms whatever a bias elsewhere carries, and a state the
-# central difference finds consistent is consistent
-consistentstate(c, atol, rtol, h) = all(c.rows .<= atol .+ rtol .* c.rowscale) &&
-    all(c.rates .<= atol/h .+ rtol .* c.ratescale .+ c.ratefloor)
+# equation within `atol` and `rtol` of the terms it sums, beyond its
+# floor, the error of the lines' read of their history, so that a weak
+# island is held to its own terms whatever a bias elsewhere carries
+consistentstate(c, atol, rtol) = all(c.rows .<= atol .+ rtol .* c.rowscale .+ c.rowfloor)
 
-function transientintegrate(sys::TransientSystem, factorization::AbstractFactorization, kept, keptwork, p::TransientProblem,
-        t0, tf, nsteps, initialstate, saveevery, record, rtol, atol, iterations, linearsolver = nothing, reuse = nothing;
-        krylovrtol::Float64 = 1e-4, krylovlimit::Int = 4)
-    # the reuse takes what the solve leaves; what it kept comes in as
-    # `kept` and `keptwork`
-    @nospecialize reuse
-    savephases, savestates, _ = recordlevel(record, saveevery)
-    backend = sys.backend
-    n, np, nd = length(p), length(p.portimpedances), length(p.drives)
-    h = sys.h
-    trapezoidal = sys.method isa Trapezoidal
-    x0, v0 = initialstate.flux, initialstate.rate
-    (length(x0) == n && length(v0) == n) || throw(DimensionMismatch(lazy"the state has $(n) entries; use transientstate."))
-    (all(isfinite, x0) && all(isfinite, v0)) || throw(ArgumentError("the initial state must be finite."))
-    allocate = () -> KernelAbstractions.zeros(backend, Float64, n)
-    x, v = tobackend(backend, copy(x0)), tobackend(backend, copy(v0))
-    xnew, residual, rhs = allocate(), allocate(), allocate()
-    junction, junctionnew, correction, trial = allocate(), allocate(), allocate(), allocate()
-    # the increment of the step, the unknown of its Newton solve, the
-    # state at an increment, the stiffness term of the right hand side,
-    # and the tolerance of each row
-    increment, stagex, lx, rowtol = allocate(), allocate(), allocate(), allocate()
-    # a trial of the line search keeps its own residual, phases and
-    # junction current, so that the base point's stay what a refreshed
-    # Jacobian and correction are built from
-    trialresidual, trialjunction = allocate(), allocate()
-    b, bprev = allocate(), allocate()
-    nj = length(sys.lmolj)
-    phi, phinew, trialphi, jwork = [KernelAbstractions.zeros(backend, Float64, nj) for _ in 1:4]
-    hostvalues = zeros(nd)
-    values = tobackend(backend, zeros(nd))
-    portwork = KernelAbstractions.zeros(backend, Float64, np)
-    # the drive and the junction current at the start, and the check of
-    # the algebraic equations along the inertialess directions
-    batchdrivecurrent!(b, sys, (p,), values, hostvalues, t0)
-    stepmul!(phi, sys.RJ, x)
-    junctioncurrent!(junction, sys, phi, jwork)
-    consistentstate(transientconsistency(sys, x, v, t0, p), atol, rtol, h) || throw(ArgumentError(
-        "the initial state violates the algebraic equations of the circuit along a direction without capacitance to ground (a node no capacitor touches, a capacitive island, a coupled inductor or gauge row); supply a consistent transientstate, or start the drive from an equilibrium."))
-    # The Jacobian and its factorization at the start. A factorization is
-    # kept across steps and corrections while each correction with it
-    # reduces the residual to a quarter or less, as the Gauss-Legendre
-    # rule keeps its frozen operator, the junction stiffness being a small
-    # part of the step matrix at any step that resolves the circuit; when a
-    # correction contracts less, or the first fails, the Jacobian is
-    # reassembled at the current iterate and factorized, and the next step
-    # then assembles at its predictor before its first correction rather
-    # than trying the stale factorization again. A linear circuit therefore
-    # factorizes once, a moderately driven junction nearly so, and one
-    # driven hard enough to change its stiffness within a step once per
-    # step. A kept factorization is refreshed rather than analyzed again.
-    # It is held in a reference, which a refresh by a method without an in
-    # place refactorization (QR) rebinds to the fresh one.
-    factor = Ref(stepjacobian!(sys, factorization, phi, kept))
-    corrections = 0
-    nonlinear = nj > 0
-    stalefailed = [false]
-    # The iterative step: the step matrix applied matrix free at the
-    # current iterate, the last factorization applied as the preconditioner,
-    # and the workspace kept for the whole solve, of the solver's restart
-    # length and within its restart budget. Each correction is solved to a
-    # relative residual of `krylovrtol`, which the Newton iteration
-    # refines, and the factorization is refreshed when a solve needs more
-    # than `krylovlimit` iterations, or fails, which is the evidence that
-    # the phases have moved away from it, a fresh one needing only a few.
-    iterative = !isnothing(linearsolver)
-    products = allocate()
-    operator = FunctionOperator((y, v) -> begin
-        stepmul!(y, sys.K, v)
-        junctionproduct!(products, sys, phinew, v, jwork); y .+= products
-        return y
-    end, n)
-    width = iterative ? restartlength(linearsolver) : 0
-    workspace = if !iterative
-        nothing
-    elseif keptwork isa GMRESWorkspace && size(keptwork.V, 1) == n && size(keptwork.H, 2) == width
-        keptwork
-    else
-        GMRESWorkspace(residual, width)
-    end
-    preconditioner = (z, r) -> matrixsolve!(z, factor[], r)
-    krylov = 0
-    # what the Newton engine calls: the residual at the base point and at
-    # a trial, each keeping its own phases and junction current, the
-    # refresh of the factorization at the base point's phases, and the
-    # solve with the kept factorization, direct or preconditioned Krylov
-    baseresidual! = (norms, r, d) -> (norms[1] = stepresidual!(r, sys, x, d, stagex, phinew, junctionnew, jwork, rhs, rowtol); nothing)
-    trialresidual! = (norms, r, d) -> (norms[1] = stepresidual!(r, sys, x, d, stagex, trialphi, trialjunction, jwork, rhs, rowtol);
-        nothing)
-    refresh! = mask -> (factor[] = stepjacobian!(sys, factorization, phinew, factor[]); nothing)
-    accept! = mask -> (copyto!(phinew, trialphi); copyto!(junctionnew, trialjunction); nothing)
-    newtonwork = NewtonWork(backend, 1)
-    # the residual's norm is weighted by the tolerance of each row, which
-    # reads the magnitudes of the step matrix's entries
-    tolerance = [1.0]
-    Kabs = devicesparse(sys.alpha .* abs.(p.C) .+ sys.beta .* abs.(p.G) .+ abs.(p.L), backend)
-    solve! = if iterative
-        (c, r) -> begin
-            out = hblinearsolve!(linearsolver, c, operator, r, workspace, preconditioner;
-                rtol = krylovrtol, atol = 0.0, maxrestarts = maxrestarts(linearsolver))
-            (nonlinear && (!out.converged || out.iterations > krylovlimit), out.iterations)
-        end
-    else
-        (c, r) -> (matrixsolve!(c, factor[], r); (false, 0))
-    end
-    # the saved outputs
-    nsaved = cld(nsteps, saveevery) + 1
-    times = Vector{Float64}(undef, nsaved)
-    voltage, incident, outgoing = [KernelAbstractions.allocate(backend, Float64, np, nsaved) for _ in 1:3]
-    phases = savephases ? KernelAbstractions.allocate(backend, Float64, nj, nsaved) : nothing
-    flux = savestates ? KernelAbstractions.allocate(backend, Float64, n, nsaved) : nothing
-    rate = savestates ? KernelAbstractions.allocate(backend, Float64, n, nsaved) : nothing
-    npj = isnothing(sys.projection) ? 0 : length(sys.projection.pj)
-    endrates = savephases && npj > 0 ? KernelAbstractions.allocate(backend, Float64, npj, nsaved) : nothing
-    # the rate along the algebraic directions, read from the
-    # differentiated constraints wherever the state is reported: the
-    # record of the rates, the port waves of a port on such a direction,
-    # and the rate across the projected junctions the responses read
-    rw = ratereadwork(sys, backend, n, 1, 1)
-    problems = [p]
-    delta = ratedelta(sys)
-    vread = allocate()
-    reading = savestates || sys.portsread || !isnothing(endrates)
-    # The endpoint onto the constraints a junction or a source touches,
-    # Newton on the coefficients along the directions to the roundoff of
-    # the terms the constraint balances (see `projectendpoint!`), in the
-    # projection's work of the reading. The constraint's rows carry no
-    # capacitance term and weigh little in the step's residual, so the
-    # step's Newton leaves them where its tolerance allows, and the
-    # trapezoidal average of the two ends would carry that to the next
-    # end with its sign reversed. `gb` is the drive along the rows, and
-    # `gbabs` the magnitudes of its terms.
-    pr = sys.projection
-    projecting = !isnothing(pr) && !isempty(pr.directions)
-    gb, gbabs = projecting ? (zeros(length(pr.directions), 1), zeros(length(pr.directions), 1)) : (nothing, nothing)
-    moved! = w -> (increment .+= view(w, :, 1); nothing)
-    readout!(t) = begin
-        isnothing(sys.projection) || drivedotz!(rw.bdotz, sys.projection, problems, t, t0, delta, rw.hv1, rw.hv2)
-        readrate!(reshape(vread, n, 1), reshape(v, n, 1), reshape(x, n, 1), sys, rw)
-        vread
-    end
-    saveoutputs!(saved, t) = begin
-        reading && readout!(t)
-        portwaves!(view(voltage, :, saved), view(incident, :, saved), view(outgoing, :, saved), sys,
-            sys.portsread ? vread : v, values, portwork)
-        savephases && copyto!(view(phases, :, saved), phi)
-        if !isnothing(endrates)
-            stepmul!(rw.pw.phip, sys.projection.RJp, reshape(vread, n, 1))
-            copyto!(view(endrates, :, saved), rw.pw.phip)
-        end
-        if savestates
-            copyto!(view(flux, :, saved), x)
-            copyto!(view(rate, :, saved), vread)
-        end
-        nothing
-    end
-    times[1] = t0
-    saveoutputs!(1, t0)
-    initialflux, initialrate = copy(x), copy(v)
-    saved = 1
-    lastincrement = allocate()
-    for step in 1:nsteps
-        t = step == nsteps ? tf : t0 + step*h
-        copyto!(bprev, b)
-        batchdrivecurrent!(b, sys, (p,), values, hostvalues, t)
-        # The step in its increment `d = x_{n+1} - x_n`, `K d + J(x_n + d) = r`,
-        # as the Gauss-Legendre rule steps its stages: the right hand side
-        # holds no term of the state's own size, so the tolerance does not
-        # grow with an accumulated phase. For the trapezoidal rule on
-        # x' = v and C v' = b - G v - L x - J(x), with the rate update
-        # v_{n+1} = (2/h) d - v_n substituted,
-        #   r = (b_{n+1} + b_n) - 2 L x_n + (4/h) C v_n - J(x_n);
-        # for backward Euler
-        #   r = b_{n+1} - L x_n + C v_n/h.
-        stepmul!(lx, sys.L, x)
-        stepmul!(rhs, sys.B, v)
-        if trapezoidal
-            lx .*= 2
-            rhs .+= b .+ bprev .- junction .- lx
-        else
-            rhs .+= b .- lx
-        end
-        # each row's tolerance relative to the magnitudes of the terms it
-        # sums, with atol absolute: its right hand side, the stiffness and
-        # the junction currents at the state, and the step matrix at the
-        # increment the rate makes over a step. A row whose terms cancel, a
-        # node coupled to a moving one, a coupled inductor's current or a
-        # node between junctions in series, is held to them rather than to
-        # their small net, which the step, with no roundoff floor, could
-        # not resolve.
-        stagex .= h .* abs.(v)
-        stepmul!(rowtol, Kabs, stagex)
-        stagex .= abs.(x)
-        stepmul!(trial, sys.Labs, stagex)
-        rowtol .= max.(rowtol, (trapezoidal ? 2 : 1) .* trial, abs.(rhs))
-        junctionmagnitude!(trial, sys, phi, jwork)
-        rowtol .= atol .+ rtol .* max.(rowtol, trial)
-        # Newton on the increment, from the previous one
-        copyto!(increment, lastincrement)
-        converged, ncorr, nkrylov, stale = newtonsolve!(increment, correction, trial,
-            residual, trialresidual, baseresidual!, trialresidual!, refresh!, solve!,
-            tolerance, iterations, stalefailed, nonlinear, iterative, newtonwork; accept!)
-        corrections += ncorr
-        krylov += nkrylov
-        converged || throw(TransientStepError(step, t, [1], :newton))
-        stalefailed[1] = iterative ? stale : newtonwork.fresh[1]
-        xnew .= x .+ increment
-        # the endpoint onto the constraints, the increment moved with it,
-        # its phases and junction current then those of the projected state
-        if projecting
-            constraintdrive!(vec(gb), vec(gbabs), pr, hostvalues, abs.(hostvalues), nothing, nothing)
-            projectendpoint!(reshape(xnew, n, 1), rw.pw, pr, gb, gbabs, iterations, moved!) ||
-                throw(TransientStepError(step, t, [1], :projection))
-            stepmul!(phinew, sys.RJ, xnew)
-            junctioncurrent!(junctionnew, sys, phinew, jwork)
-        end
-        # the rate of the new state and the state itself
-        if trapezoidal
-            v .= (2/h) .* increment .- v
-        else
-            v .= increment ./ h
-        end
-        copyto!(lastincrement, increment)
-        copyto!(x, xnew)
-        copyto!(phi, phinew)
-        copyto!(junction, junctionnew)
-        if step % saveevery == 0 || step == nsteps
-            saved += 1
-            times[saved] = t
-            saveoutputs!(saved, t)
-        end
-    end
-    finalrate = copy(readout!(tf))
-    KernelAbstractions.synchronize(backend)
-    if !isnothing(reuse)
-        reuse.factor = factor[]
-        reuse.workspace = workspace
-    end
-    arrays = (; voltage, incident, outgoing, phases, endphases = nothing, endrates, linewaves = nothing, history = nothing,
-        flux, rate, stages = nothing, checkpoints = nothing, finalwaves = nothing, finalstates = nothing, initialflux,
-        initialrate, finalflux = copy(x), finalrate, blockstates = nothing, initialwaves = nothing, initialstates = nothing)
-    return TransientSolution(p, sys.method, h, times, arrays,
-        (; steps = nsteps, newtoncorrections = corrections, factorizations = 1 + newtonwork.factorizations[1],
-            retries = newtonwork.retries[1], kryloviterations = krylov, rtol, atol, iterations))
-end
-
-# the residual of the step at a trial increment `d` from the state `x`,
-# `K d + J(x + d) - rhs`, with the phases and the junction current of the
-# trial kept for the Jacobian and the next step, and `X` the work of the
-# state at the increment; returns its norm weighted by the tolerance
-# `rowtol` of each row, at most one where every row is within its own
-function stepresidual!(residual, sys::TransientSystem, x, d, X, phi, junction, jwork, rhs, rowtol)
-    X .= x .+ d
-    stepmul!(phi, sys.RJ, X)
-    junctioncurrent!(junction, sys, phi, jwork)
-    stepmul!(residual, sys.K, d)
-    residual .+= junction .- rhs
-    return weightednorm(residual, rowtol)
-end
-
-# the largest `|r_i|/tol_i`: a loop on the host, a reduction on a device
-function weightednorm(r::Array{Float64}, tol::Array{Float64})
-    m = 0.0
-    @inbounds for i in eachindex(r, tol)
-        m = max(m, abs(r[i])/tol[i])
-    end
-    return m
-end
-weightednorm(r, tol) = mapreduce((a, t) -> abs(a)/t, max, r, tol; init = 0.0)
-
-# The Newton solve of one implicit step, shared by the stepping rules,
-# on a batch of conditions held as the columns of the state. `x` is the
+# The Newton solve of one implicit step on a batch of conditions held as
+# the columns of the state. `x` is the
 # base point and is left at the converged state; `baseresidual!(norms, r, y)`
 # and `trialresidual!(norms, r, y)` evaluate the residual at `y` into `r`
 # and its norm per column into `norms`, each keeping its own cache of what
 # the Jacobian reads, so that a rejected trial never overwrites the base
 # point's; `refresh!(mask)` assembles and factorizes the Jacobians of the
 # columns of `mask` at the base point; `solve!(c, r)` solves for the
-# correction and returns whether the solve found the factorization stale,
-# and its iteration count; `accept!(mask)` makes the trial's cache the
-# base point's on the columns of `mask`, whose residual is then adopted
-# rather than evaluated again. The policy: a kept factorization is tried
-# for the first correction unless the caller marks it stale
-# (`stalefailed`), which a direct step does where the last step refreshed
-# it (`work.fresh`, a refresh the step began with included, so a
-# condition whose phases move within every step refreshes at every
+# correction; `accept!(mask)` takes the trial's columns of `mask` into
+# the base point, the point, the residual and the cache, whose residual
+# is then adopted rather than evaluated again. The policy: a kept
+# factorization is tried for the first correction unless the caller marks
+# it stale (`stalefailed`), which the step does where the last step
+# refreshed it (`work.fresh`, a refresh the step began with included, so
+# a condition whose phases move within every step refreshes at every
 # step's predictor, one factorization a step and no correction spent on
-# an operator already known to drift, until a predictor converges
-# without one) and an iterative step where its last solve found it
-# stale; a rejected correction refreshes it at the base point and
-# rebuilds the correction from the base point's residual, after an
-# iterative solve only where that solve found it stale, its correction
-# being the Newton one otherwise; the line search halves a rejected
-# column's correction, accepting a step `s` that reduces the residual
-# below `1 - armijo s` of the base point's, in at most `trials` steps,
-# the whole correction and its halvings. A second correction is the rule
-# rather than a sign of staleness, since the factorization is an
-# approximation of the Jacobian even when fresh, as the Gauss-Legendre
-# stage matrix is, or a kept one whose junction stiffness is a small part
-# of the step matrix, as a direct trapezoidal step's is; a direct solve
-# refreshes it when the residual is above `contraction` times the one
-# before, the frozen operator having drifted. Every decision is a
+# an operator already known to drift, until a predictor meets its
+# tolerance without one). No predictor converges by itself: a column
+# within its tolerance at the predictor takes one correction on the kept
+# factorization, so that a residual below the tolerance at every step, a
+# signal weaker than the absolute tolerance, is still solved, to the
+# first order of the linearized step, rather than extrapolated; a
+# residual of zero, or a state at rest whose residual is its rounding
+# (see `predictorrounding`), takes none. A refresh at the predictor is a factorization at an
+# extrapolated point, so it does not take the step's own refresh: a
+# column refreshed there alone refreshes again where its corrections
+# drift or a correction is rejected after one has moved it. A rejected
+# correction refreshes the factorization at the base point and rebuilds
+# the correction from the base point's residual; the line search halves a
+# rejected column's correction, accepting a step `s` that reduces the
+# residual below `1 - armijo s` of the base point's, in at most `trials`
+# steps, the whole correction and its halvings. A second correction is
+# the rule rather than a sign of staleness, since the factorization is an
+# approximation of the Jacobian even when fresh, as the stage matrix is;
+# the solve refreshes it when the residual is above `contraction` times
+# the one before, the frozen operator having drifted. Every decision is a
 # column's own, read from its own residuals, and a refresh factorizes the
 # columns which asked alone, so a condition takes the iterates it would
-# take on its own whatever conditions share its batch. Returns whether every
-# column converged, the corrections and Krylov iterations, and whether
-# the last solve found its factorization stale; `work` holds the host
-# vectors of the per column bookkeeping, the mask on the backend, which
-# columns were refreshed in this solve, and the refreshes and retries of
-# every column over the solves it has served.
+# take on its own whatever conditions share its batch. Returns whether
+# every column converged; `work` holds the host vectors of the per
+# column bookkeeping, the mask on the backend, which columns were
+# refreshed in this solve and which of them at the predictor alone, the
+# columns handed in converged (`settled`, which the solve clears), and
+# the corrections, refreshes and retries of every column over the solves
+# it has served. A column counts the
+# corrections it would take alone: the solves at which it had not
+# converged and the retries it asked for, not those the others needed.
 struct NewtonWork{V, M}
     norms::Vector{Float64}
     trialnorms::Vector{Float64}
     previous::Vector{Float64}
     steps::Vector{Float64}
     stepsdev::V
+    onesdev::V
     mask::M
     accepted::Vector{Bool}
     newly::Vector{Bool}
     fresh::Vector{Bool}
+    marked::Vector{Bool}
     flagged::Vector{Bool}
+    corrected::Vector{Bool}
+    settled::Vector{Bool}
+    corrections::Vector{Int}
     factorizations::Vector{Int}
     retries::Vector{Int}
 end
 function NewtonWork(backend, ncolumns)
     return NewtonWork(zeros(ncolumns), zeros(ncolumns), fill(Inf, ncolumns), ones(ncolumns),
-        tobackend(backend, ones(ncolumns)), tobackend(backend, fill(false, ncolumns)), fill(false, ncolumns), fill(false, ncolumns),
-        fill(false, ncolumns), fill(false, ncolumns), zeros(Int, ncolumns), zeros(Int, ncolumns))
+        tobackend(backend, ones(ncolumns)), tobackend(backend, ones(ncolumns)), tobackend(backend, fill(false, ncolumns)),
+        fill(false, ncolumns), fill(false, ncolumns), fill(false, ncolumns), fill(false, ncolumns), fill(false, ncolumns),
+        fill(false, ncolumns), fill(false, ncolumns), zeros(Int, ncolumns), zeros(Int, ncolumns), zeros(Int, ncolumns))
 end
 # the columns of `dst` where `mask` holds are replaced by `src`'s, in one
-# broadcast, on the vector of the trapezoidal and backward Euler step,
-# one column, or on the columns of the Gauss-Legendre step's stage arrays,
-# their second dimension
+# broadcast, on a vector, one column, or on the columns of the step's
+# stage arrays, their second dimension
 maskcolumns!(dst::AbstractVector, src, mask) = (dst .= ifelse.(mask, src, dst); dst)
 maskcolumns!(dst::AbstractArray{<:Any,3}, src, mask) = (dst .= ifelse.(reshape(mask, 1, :, 1), src, dst); dst)
 # on the host a loop over the columns, without the reshaped mask
@@ -1304,27 +1118,65 @@ end
 
 # the contraction a correction on a kept factorization must reach for the
 # next to keep it, the stage operator's (see `newtonsolve!`) and the
-# endpoint projection's (see `projectendpoint!`)
+# start's projection's (see `projectendpoint!`)
 const NEWTONCONTRACTION = 0.25
+# the sufficient decrease of the line search's Armijo rule, the host's
+# (see `newtonsolve!`) and the device's (see `devicenewton!`)
+const NEWTONARMIJO = 1e-4
 
 function newtonsolve!(x, correction, trial, residual, trialresidual, baseresidual!,
-        trialresidual!, refresh!, solve!, tol::AbstractVector, iterations, stalefailed::AbstractVector{Bool}, nonlinear, iterative,
-        work::NewtonWork; accept! = nothing, roundoff = nothing, contraction::Float64 = NEWTONCONTRACTION,
-        armijo::Float64 = 1e-4, trials::Int = 13)
+        trialresidual!, refresh!, solve!, tol::AbstractVector, iterations, stalefailed::AbstractVector{Bool}, nonlinear,
+        work::NewtonWork; accept! = nothing, roundoff = nothing, pending = nothing, contraction::Float64 = NEWTONCONTRACTION,
+        armijo::Float64 = NEWTONARMIJO, trials::Int = 13, rest::Float64 = 0.0, maxima = nothing)
     norms, trialnorms, previous, steps = work.norms, work.trialnorms, work.previous, work.steps
     fresh, flagged, accepted, newly = work.fresh, work.flagged, work.accepted, work.newly
+    # refreshed at the predictor only because the caller marked it stale,
+    # which leaves the column one more refresh
+    marked = work.marked
     # The residual callbacks may supply a floor for each column. A trial's
     # floor belongs to that trial alone and is adopted only with its point.
     basefloor, trialfloor = isnothing(roundoff) ? (nothing, nothing) : roundoff
-    done = j -> isfinite(norms[j]) && norms[j] <= newtontolerance(tol, basefloor, j)
+    # a predictor converges by no test of its own: a column converges
+    # once a correction has moved it, or where its residual is zero,
+    # which no correction would move, or where it predicts no change of
+    # the state (the largest increment of the column's `maxima`) and
+    # its residual is within `rest`, the rounding of the currents its
+    # tolerance is relative to (see `predictorrounding`), which a
+    # correction would only replace by its own; the floor, which ends an
+    # iteration, excuses none before; the columns the caller hands in
+    # converged (`work.settled`) have taken theirs
+    corrected = work.corrected
+    copyto!(corrected, work.settled)
+    fill!(work.settled, false)
+    met = j -> isfinite(norms[j]) && norms[j] <= newtontolerance(tol, corrected[j] ? basefloor : nothing, j)
+    atrest = j -> iszero(norms[j]) || (!isnothing(maxima) && norms[j] <= rest && iszero(maxima[3, j, 1]))
+    done = j -> met(j) && (corrected[j] || atrest(j))
     converged = false
-    corrections, krylov = 0, 0
-    laststale = false
     fill!(previous, Inf)
     fill!(fresh, false)
+    fill!(marked, false)
     adopted = false
     for iteration in 0:iterations
-        adopted || baseresidual!(norms, residual, x)
+        # At the predictor with no column marked stale the refresh below
+        # flags none, whatever the norms: a device (`pending`) evaluates the
+        # residual, the first correction and its trial before it reads both
+        # norms in one copy. Where the base point's floor needs its own
+        # evaluation, or the predictor has converged, the base point is
+        # evaluated again, which leaves the work as the general path does;
+        # the trial, which the correction from the same residual repeats,
+        # is then evaluated again in the line search.
+        early = iteration == 0 && iteration < iterations && !isnothing(pending) && !any(stalefailed)
+        pretrial = false
+        if early
+            pending.base!(residual, x)
+            solve!(correction, residual)
+            fill!(steps, 1.0)
+            evaluatetrial!(pending.trial!, trialresidual, trial, x, devicesteps!(work), correction)
+            pretrial = pending.fetch!(norms, trialnorms) && !all(done, eachindex(norms))
+            pretrial || baseresidual!(norms, residual, x)
+        else
+            adopted || baseresidual!(norms, residual, x)
+        end
         adopted = false
         if all(done, eachindex(norms))
             converged = true
@@ -1332,20 +1184,20 @@ function newtonsolve!(x, correction, trial, residual, trialresidual, baseresidua
         end
         iteration == iterations && break
         # the refresh of the columns which have not converged and ask for
-        # it: the caller marks theirs stale, or under a direct solve it has
-        # drifted
-        if nonlinear
+        # it: the caller marks theirs stale, or it has drifted
+        if nonlinear && !early
             for j in eachindex(norms)
-                drifted = !iterative && norms[j] > contraction*previous[j]
-                flagged[j] = !fresh[j] && !done(j) && (stalefailed[j] || drifted)
+                drifted = norms[j] > contraction*previous[j]
+                flagged[j] = (!fresh[j] || (marked[j] && drifted)) && !met(j) && (stalefailed[j] || drifted)
+                flagged[j] && (marked[j] = iteration == 0 && !drifted)
             end
             refreshcolumns!(refresh!, work)
         end
         copyto!(previous, norms)
-        stale, nkrylov = solve!(correction, residual)
-        krylov += nkrylov
-        laststale = stale
-        corrections += 1
+        early || solve!(correction, residual)
+        for j in eachindex(norms)
+            done(j) || (work.corrections[j] += 1)
+        end
         # the line search, per column: an accepted column is taken into the
         # base point through the mask, a rejected one is retried on a
         # fresh factorization at its base point if its own is not, and
@@ -1354,14 +1206,16 @@ function newtonsolve!(x, correction, trial, residual, trialresidual, baseresidua
         fill!(accepted, false)
         for _ in 1:trials
             # an accepted column has a zero step, so its trial is its base
-            copyto!(work.stepsdev, steps)
-            trialpoint!(trial, x, work.stepsdev, correction)
-            trialresidual!(trialnorms, trialresidual, trial)
+            if pretrial
+                pretrial = false
+            else
+                evaluatetrial!(trialresidual!, trialnorms, trialresidual, trial, x, devicesteps!(work), correction)
+            end
             fill!(newly, false)
             for j in eachindex(norms)
                 accepted[j] && continue
                 # a column already converged is accepted as it is
-                if norms[j] <= newtontolerance(tol, basefloor, j)
+                if done(j)
                     accepted[j] = true
                 elseif isfinite(trialnorms[j]) && (trialnorms[j] <= newtontolerance(tol, trialfloor, j) || trialnorms[j] < (1 - armijo*steps[j])*norms[j])
                     accepted[j] = true
@@ -1369,10 +1223,11 @@ function newtonsolve!(x, correction, trial, residual, trialresidual, baseresidua
                 end
                 accepted[j] && (steps[j] = 0.0)
             end
+            corrected .|= newly
             copyto!(work.mask, newly)
-            maskcolumns!(x, trial, work.mask)
-            if !isnothing(accept!)
-                maskcolumns!(residual, trialresidual, work.mask)
+            if isnothing(accept!)
+                maskcolumns!(x, trial, work.mask)
+            else
                 accept!(work.mask)
                 for j in eachindex(norms)
                     if newly[j]
@@ -1384,20 +1239,20 @@ function newtonsolve!(x, correction, trial, residual, trialresidual, baseresidua
             end
             all(accepted) && break
             # the retry: the Jacobian and the correction at the base point,
-            # whose residual and cache the trial left alone; an iterative
-            # solve retries only when its preconditioner was found stale,
-            # since otherwise the correction it returned is already the
-            # Newton one. The correction is solved again for every column,
-            # which gives the others the one they had.
+            # whose residual and cache the trial left alone. The correction
+            # is solved again for every column, which gives the others the
+            # one they had. A column refreshed at its predictor alone
+            # retries on a refresh once a correction has moved it from
+            # there, a refresh at the predictor itself being the one it has.
             for j in eachindex(norms)
-                flagged[j] = !accepted[j] && !fresh[j] && nonlinear && (!iterative || laststale)
+                flagged[j] = !accepted[j] && (!fresh[j] || (marked[j] && iteration > 0)) && nonlinear
+                flagged[j] && (marked[j] = false)
             end
             if any(flagged)
                 work.retries .+= flagged
+                work.corrections .+= flagged
                 refreshcolumns!(refresh!, work)
-                laststale, nkrylov = solve!(correction, residual)
-                krylov += nkrylov
-                corrections += 1
+                solve!(correction, residual)
             end
             # a rejected column keeps its base point: its step is zero for
             # the accepted ones now, so their trial columns are untouched
@@ -1407,7 +1262,30 @@ function newtonsolve!(x, correction, trial, residual, trialresidual, baseresidua
         end
         all(accepted) || break
     end
-    return converged, corrections, krylov, laststale
+    return converged
+end
+
+# The residual at the trial point `trial = x - steps c` of a Newton solve,
+# by its evaluation `f!(norms, r, trial)`, or `f!(r, trial)` without the
+# norms; an evaluation which takes the point in its own launch has its
+# own methods.
+function evaluatetrial!(f!, norms, r, trial, x, steps, c)
+    trialpoint!(trial, x, steps, c)
+    f!(norms, r, trial)
+    return nothing
+end
+function evaluatetrial!(f!, r, trial, x, steps, c)
+    trialpoint!(trial, x, steps, c)
+    f!(r, trial)
+    return nothing
+end
+
+# the steps of a Newton solve's line search on its backend: the ones
+# kept there at the full step, copied otherwise
+function devicesteps!(work::NewtonWork)
+    all(isone, work.steps) && return work.onesdev
+    copyto!(work.stepsdev, work.steps)
+    return work.stepsdev
 end
 
 # the refresh of the flagged columns of a Newton solve, counted
@@ -1416,6 +1294,20 @@ function refreshcolumns!(refresh!, work::NewtonWork)
     refresh!(work.flagged)
     work.fresh .|= work.flagged
     work.factorizations .+= work.flagged
+    return nothing
+end
+
+# The conditions whose state at the end of a call, the columns of `x` and
+# `v` (on the backend), left the floating-point range, a carried force out
+# of it marking its condition's rate (see `batchintegrate`): the endpoint of the
+# last step, which no later Newton solve begins from, so that the last
+# step fails itself, a `TransientStepError` of its Newton solve, rather
+# than returning a nonfinite state. An endpoint of an earlier step out of
+# the range fails the Newton solve of the step after it.
+function checkendpoint(x, v, nsteps::Int, tf::Float64)
+    xh, vh = Array(x), Array(v)
+    bad = [j for j in axes(xh, 2) if !(all(isfinite, view(xh, :, j)) && all(isfinite, view(vh, :, j)))]
+    isempty(bad) || throw(TransientStepError(nsteps, tf, bad, :newton))
     return nothing
 end
 
@@ -1434,9 +1326,17 @@ the index `step` of the step, the `time` in seconds it ends at, the
 `conditions` of the batch which failed it, `[1]` for a single problem,
 the others having converged at that step, and its `cause`, `:newton`
 when the Newton solve of the step did not converge within `iterations`
-corrections, or `:projection` when the projection of its endpoint onto
-the algebraic constraints did not. A smaller `dt`, or an initial state
-consistent with the circuit, is the remedy.
+corrections, or left an endpoint out of the floating-point range (an
+earlier step's endpoint fails the next step's solve, the last step's its
+own), or `:pivot` when a pivot of the
+static sequence of [`BatchedLUFactorization`](@ref), passed as the
+`factorization`, was zero, not finite or grown past its bound at the
+stage matrix of the step (step zero at the initial state), which a pivoting factorization
+(`CUDSSFactorization()`) does not meet and from which the default
+factorization moves the condition to cuDSS, or, without CUDSS.jl, which
+that factorization needs, ends the solve. A smaller `dt`, or an
+initial state consistent with the circuit, is the remedy for the
+others.
 """
 struct TransientStepError <: Exception
     step::Int
@@ -1445,11 +1345,19 @@ struct TransientStepError <: Exception
     cause::Symbol
 end
 function Base.showerror(io::IO, e::TransientStepError)
-    what = e.cause == :projection ? "the projection of the endpoint of step $(e.step) onto the algebraic constraints" :
-        "the Newton solve of step $(e.step)"
-    print(io, "TransientStepError: ", what, " at t = ", e.time, " s did not converge for condition",
+    if e.cause == :pivot
+        print(io, "TransientStepError: a static pivot of the batched LU at step ", e.step, ", t = ", e.time,
+            " s, was zero, not finite or grown past its bound for condition",
+            length(e.conditions) == 1 ? " " : "s ", join(e.conditions, ", "),
+            cudssloaded() ?
+                "; factorize with CUDSSFactorization(), which pivots, or leave the factorization to its default, which moves such a condition to cuDSS." :
+                "; the pivoting factorization, CUDSSFactorization(), to which the default moves such a condition, needs CUDSS.jl: load it (`using CUDSS`), or solve on the host.")
+        return
+    end
+    print(io, "TransientStepError: the Newton solve of step ", e.step, " at t = ", e.time, " s did not converge for condition",
         length(e.conditions) == 1 ? " " : "s ", join(e.conditions, ", "),
-        "; reduce dt or check the initial states and the circuit.")
+        "; reduce dt, raise atol and rtol where they lie below the rounding of the circuit's largest terms, ",
+        "which no step can reach, or check the initial states and the circuit.")
 end
 
 """

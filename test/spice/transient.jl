@@ -39,8 +39,7 @@ using XicTools_jll
             method = WRspice(), kwargs...)
         @test_throws ArgumentError run(record = :states)
         @test_throws ArgumentError run(record = :checkpoints)
-        @test_throws ArgumentError run(linearsolver = GMRES())
-        @test_throws ArgumentError run(factorization = KLUfactorization())
+        @test_throws ArgumentError run(factorization = JosephsonCircuits.KLUFactorization())
         @test_throws ArgumentError run(reuse = TransientReuse())
         @test_throws ArgumentError run(checkpointevery = 2)
         @test_throws ArgumentError run(

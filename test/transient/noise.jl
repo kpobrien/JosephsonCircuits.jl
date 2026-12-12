@@ -8,37 +8,40 @@ using Test
 quadratureblock(x) = [real(x) imag(x); -imag(x) real(x)]
 quadratures(M) = reduce(vcat, [reduce(hcat, [quadratureblock(M[j, k]) for k in axes(M, 2)]) for j in axes(M, 1)])
 
-# The noise of a two port solved under Gauss-Legendre over 512 samples of
+# The noise of a two port solved over 512 samples of
 # a 1 ns record, in the full record modes at 3 GHz of both ports with the
 # 3 GHz bin as the bath, and the plan
 function twoportnoise(c; method = :adjoint)
     n, T = 512, 1e-9
-    sol = transientsolve(transientproblem(c), (0.0, T*(n - 1)/n); dt = T/n, record = :phases, method = GaussLegendre())
+    sol = transientsolve(transientproblem(c), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
     plan = transientquantumplan(sol, sol.times, [2pi*3e9, 2pi*3e9]; ports = [1, 2])
     return transientnoise(sol, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan, method), plan
 end
 
 # The pumped amplifier `c`, its pump ramped on at port 1 over 2 ns,
 # settled for 60 ns and measured over 20 ns at the signal frequency
-# under Gauss-Legendre at 2.5 ps, the bath the stationary Floquet
+# at steps of `dt`, the bath the stationary Floquet
 # frequencies of the signal: the noise, its scalar metrics, and the gain,
-# the quantum efficiency and the added noise of the signal's output that
-# harmonic balance gives the same circuit
-function pumpednoise(c; fp = 4.75e9, fs = 4.7e9, ip = 0.00565e-6)
-    hb = hbsolve([2pi*fs], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), c; atol = 1e-14,
+# the quantum efficiency, that of the ideal amplifier and the added noise
+# of the signal's output that harmonic balance gives the same circuit
+function pumpednoise(c; fp = 4.75e9, fs = 4.7e9, ip = 0.00565e-6, dt = 2.5e-12)
+    hb = hbsolve([2pi*fs], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), c; rtol = 1e-14,
         returnCnoise = true)
     ramp(t) = t <= 0 ? 0.0 : t >= 2e-9 ? 1.0 : (1 - cospi(t/2e-9))/2
-    settle, record, dt = 60e-9, 20e-9, 2.5e-12
+    settle, record = 60e-9, 20e-9
     sol = transientsolve(transientproblem(c; sources = [TransientSource(1, t -> 2ip*ramp(t)*cospi(2fp*t))]),
-        (0.0, settle + record - dt); dt, method = GaussLegendre(), record = :checkpoints)
+        (0.0, settle + record - dt); dt, record = :checkpoints)
     first = round(Int, settle/dt) + 1
     plan = transientquantumplan(sol, sol.times[first:end], [2pi*fs])
     frequencies = sort!(abs.([2pi*(fs + 2k*fp) for k in -2:2]))
     noise = transientnoise(sol, plan; frequencies, weights = fill(2pi/record, 5), inputs = plan, commutationrtol = 3e-3)
     metrics = transientquantumefficiency(noise.gain, noise.covariance; rtol = 3e-3)
     return (; noise, metrics, gain = abs2(hb.linearized.S((0,), 1, (0,), 1, 1)), QE = hb.linearized.QE((0,), 1, (0,), 1, 1),
-        Cnoise = hb.linearized.Cnoise((0,), 1, (0,), 1, 1))
+        QEideal = hb.linearized.QEideal((0,), 1, (0,), 1, 1), Cnoise = hb.linearized.Cnoise((0,), 1, (0,), 1, 1))
 end
+
+# the two roots of `a s^2 + b s + c`
+quadraticroots(a, b, c) = (-b .+ [1, -1] .* sqrt(complex(b^2 - 4a*c))) ./ 2a
 
 # the bytes of a refactorization of a stationary operator at `w`
 refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
@@ -56,10 +59,10 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         # the transform of the record gives each bin the phase of the
         # record's origin, of the stage offsets and of the reference time,
         # which a record starting at zero would not exercise: an odd and an
-        # even record away from zero, with the Gauss-Legendre stage times
+        # even record away from zero, with the rule's stage times
         h, reference = 1.3e-11, 1.23e-9
-        gc = JC.gausscoefficients()
-        offsets = (0.0, h*gc.c[1], h*gc.c[2])
+        tab = JC.lobattocoefficients()
+        offsets = (0.0, h*tab.c[1], h*tab.c[2])
         for nt in (31, 64)
             times = 2.7e-9 .+ h .* (0:nt - 1)
             ws = 2pi .* (1:fld(nt - 1, 2)) ./ (nt*h)
@@ -105,7 +108,16 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         @test_throws ArgumentError transientnoise(sol, plan; cutoff = 2pi*1e8)
         # a cutoff at a bin keeps it, whichever way the two round in
         # rad/s: 30 GHz is the 720th bin of a 24 ns record
-        @test length(first(JC.recordbath((times = zeros(9600), dt = 2.5e-12), 2pi*30e9))) == 720
+        @test length(first(JC.recordbath(9600, 2.5e-12, 2pi*30e9))) == 720
+        # an input plan on the second half of a record takes the periodic
+        # bath of its window by default, and its gain is the reflection of
+        # the linearized solver at the window's first bin
+        rc = Circuit([(:p1, 1, 0, Port(1)), (:c1, 1, 0, Capacitor(1e-12)), (:r1, 1, 0, Resistor(100.0))])
+        rcsol = transientsolve(transientproblem(rc), (0.0, 127e-12); dt = 1e-12, record = :phases)
+        half = transientquantumplan(rcsol, rcsol.times[65:end], [2pi/64e-12])
+        windowed = transientnoise(rcsol, half; inputs = half)
+        @test windowed.diagnostics.passed
+        @test windowed.gain ≈ quadratures(hblinsolve([2pi/64e-12], rc; keyedarrays = false).S[:, :, 1]) rtol=1e-6
         forward = transientnoise(sol, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan, method = :forward)
         adjoint = transientnoise(sol, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan)
         for r in (forward, adjoint)
@@ -116,28 +128,11 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
             for j in 1:2, k in 1:2
                 qe = transientquantumefficiency(r.gain[(2j - 1):2j, (2k - 1):2k], r.covariance[(2j - 1):2j, (2j - 1):2j])
                 @test qe.QE ≈ hb.QE[j, k, 1] rtol=3e-4
+                @test qe.QEideal == hb.QEideal[j, k, 1] == 1
             end
         end
         @test adjoint.covariance ≈ forward.covariance rtol=1e-10
         @test adjoint.gain ≈ forward.gain rtol=1e-10
-        # the same under the trapezoidal rule, whose baths start on its own
-        # stationary response: the default bath up to the Nyquist frequency
-        # of the record leaves the passive two port at the vacuum
-        tsol = transientsolve(prob, (0.0, T*(n - 1)/n); dt = T/n, record = :phases, method = Trapezoidal())
-        @test transientnoise(tsol, plan).covariance ≈ plan.vacuum rtol=1e-10
-        tforward = transientnoise(tsol, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan, method = :forward)
-        tadjoint = transientnoise(tsol, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan)
-        for r in (tforward, tadjoint)
-            @test r.diagnostics.passed
-            @test r.covariance ≈ plan.vacuum rtol=1e-5 atol=1e-6
-            @test r.gain ≈ expected rtol=1e-4 atol=1e-4
-            for j in 1:2, k in 1:2
-                qe = transientquantumefficiency(r.gain[(2j - 1):2j, (2k - 1):2k], r.covariance[(2j - 1):2j, (2j - 1):2j])
-                @test qe.QE ≈ hb.QE[j, k, 1] rtol=3e-4
-            end
-        end
-        @test tadjoint.covariance ≈ tforward.covariance rtol=1e-10
-        @test tadjoint.gain ≈ tforward.gain rtol=1e-10
         # each direction of the forward method is a waveform at one bath,
         # so on a junction chain of a given size its bytes grow with the
         # baths rather than their square: 34 baths against 10 allocate
@@ -161,7 +156,7 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         # the noise and the gain step on the factorization they are given,
         # as the solve and the responses do, so a reuse keeps the system
         # a solve on it built
-        klu = KLUfactorization(; check = true)
+        klu = JosephsonCircuits.KLUFactorization(; check = true)
         kept = TransientReuse()
         ksol = transientsolve(prob, (0.0, T*(n - 1)/n); dt = T/n, record = :phases, factorization = klu, reuse = kept)
         ksys = kept.system
@@ -185,6 +180,16 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         after = transientquantumplan(sol, sol.times[65:128], [2pi/(64*sol.dt)])
         @test all(iszero, transientgain(sol, before, after))
         @test !all(iszero, transientgain(sol, after, before))
+        # a plan names its ports by number, read on the circuit it is
+        # applied to: one built on another numbering measures the same
+        # port, and one of a port the circuit lacks is refused
+        renumbered(a, b) = transientproblem(Circuit([(:p1, 1, 0, Port(a; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)),
+            (:p2, 2, 0, Port(b; Z0 = 50.0)), (:c2, 2, 0, Capacitor(1e-12))]))
+        rs = transientsolve(renumbered(2, 3), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
+        own = transientquantumplan(rs, rs.times, [2pi*3e9]; ports = [2])
+        alien = transientquantumplan(renumbered(1, 2), rs.times, [2pi*3e9]; ports = [2])
+        @test transientgain(rs, alien, own) == transientgain(rs, own, own)
+        @test_throws ArgumentError transientgain(rs, transientquantumplan(renumbered(1, 2), rs.times, [2pi*3e9]; ports = [1]), own)
         # warm loss: the occupation weights the covariance and not the
         # commutator, and the excess is the linearized noise covariance
         hot = Circuit([:p1 => Port(1), :p2 => Port(2), :c1 => Capacitor(0.3e-12),
@@ -244,10 +249,487 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
             initialstate = transientstate(moving; voltage = [50e-6]))
         mplan = transientquantumplan(ms, ms.times, [2pi*3e9])
         @test_throws ArgumentError transientnoise(ms, mplan; frequencies = [2pi*3e9], weights = [2pi/T])
+        # stability is the assembled circuit's: a junction at phase pi
+        # beside a stiffer inductor is a stable equilibrium, whose cold
+        # output is the vacuum, and a block of reflection 2 on a 1 kOhm
+        # port is a negative resistance which outweighs the port's
+        flipped = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)),
+            (:l, 1, 0, Inductor(0.5e-9)), (:j, 1, 0, JosephsonJunction(1e-9))])
+        fp = transientproblem(flipped; sources = [TransientSource(1, JC.phi0*pi/0.5e-9)])
+        fs = transientsolve(fp, (0.0, T*(n - 1)/n); dt = T/n, record = :phases,
+            initialstate = transientstate(fp; flux = [pi*JC.phi0]))
+        fplan = transientquantumplan(fs, fs.times, [2pi*3e9])
+        @test transientnoise(fs, fplan; frequencies = [2pi*3e9], weights = [2pi/T]).covariance ≈ fplan.vacuum atol = 1e-6
+        active = Circuit([(:a, 1, ScatteringParameters(fill(2.0, 1, 1); zref = 50.0, noise = NoiseCovariance(fill(1.5, 1, 1)))),
+            (:p, 1, 0, Port(1; Z0 = 1000.0)), (:c, 1, 0, Capacitor(1e-12))])
+        asol = transientsolve(transientproblem(active), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
+        @test_throws ArgumentError transientnoise(asol, transientquantumplan(asol, asol.times, [2pi*3e9]);
+            frequencies = [2pi*3e9], weights = [2pi/T])
+        # and with a rational block, a series inductor's realization, on
+        # each: the flipped junction stays a stable equilibrium with the
+        # vacuum out, and the active port stays refused, as its growing
+        # pole says
+        a = 2*50.0/2e-9
+        ind = RationalScattering(fill(-a, 1, 1), [1.0 -1.0], reshape(-a .* [1.0, -1.0], 2, 1), Matrix(1.0I, 2, 2); zref = 50.0)
+        rflipped = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)), (:l, 1, 0, Inductor(0.5e-9)),
+            (:j, 1, 0, JosephsonJunction(1e-9)), (:b, 1, 2, ind), (:c2, 2, 0, Capacitor(0.5e-12))])
+        rp = transientproblem(rflipped; sources = [TransientSource(1, JC.phi0*pi/0.5e-9)])
+        rs = transientsolve(rp, (0.0, T*(n - 1)/n); dt = T/n, record = :phases,
+            initialstate = transientstate(rp; flux = [pi*JC.phi0, pi*JC.phi0]))
+        rplan = transientquantumplan(rs, rs.times, [2pi*3e9])
+        @test transientnoise(rs, rplan; frequencies = [2pi*3e9], weights = [2pi/T]).covariance ≈ rplan.vacuum atol = 1e-6
+        ractive = Circuit([(:a, 1, ScatteringParameters(fill(2.0, 1, 1); zref = 50.0, noise = NoiseCovariance(fill(1.5, 1, 1)))),
+            (:p, 1, 0, Port(1; Z0 = 1000.0)), (:c, 1, 0, Capacitor(1e-12)), (:b, 1, 2, ind), (:c2, 2, 0, Capacitor(0.5e-12))])
+        @test maximum(real, hbstability(ractive).poles) > 0
+        # the modes the check takes are the poles hbstability finds, with a
+        # lossless and a lossy rational block
+        al = 2pi*2e9
+        lossy = RationalScattering(-al .* Matrix(1.0I, 2, 2), al .* Matrix(1.0I, 2, 2), 0.8 .* [0.0 1.0; 1.0 0.0], zeros(2, 2); zref = 50.0)
+        for blk in (ind, lossy)
+            c2 = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.3e-12)), (:b, 1, 2, blk),
+                (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
+            cp = transientproblem(c2)
+            modes, w0 = JC.stationarymodes(cp, cp.L)
+            # the flux of each node, which no inductance holds, is a mode
+            # at zero the poles leave out
+            modes = filter(s -> abs(s) > 1e-10*w0, modes)
+            poles = hbstability(c2).poles
+            @test length(modes) == length(poles) && all(s -> minimum(abs.(poles .- s)) < 1e-10*w0, modes)
+        end
+        # a perfect coupling's current is algebraic to second order, so the
+        # companion pencil has a chain of four infinite eigenvalues
+        perfect = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(2.6e-9)), (:c2, 2, 0, Capacitor(5.8e-15)),
+            (:l1, 1, 0, Inductor(5.5e-6)), (:l2, 2, 1, Inductor(2.2e-5)), (:k, :l1, :l2, MutualInductor(1.0))])
+        cp = transientproblem(perfect)
+        modes, w0 = JC.stationarymodes(cp, cp.L)
+        poles = hbstability(perfect).poles
+        @test length(modes) == length(poles) && all(s -> minimum(abs.(poles .- s)) < 1e-10*w0, modes)
+        rasol = transientsolve(transientproblem(ractive), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
+        @test_throws ArgumentError transientnoise(rasol, transientquantumplan(rasol, rasol.times, [2pi*3e9]);
+            frequencies = [2pi*3e9], weights = [2pi/T])
+        # a junction at phase pi a hair beyond its shunt's stiffness grows
+        # at 2.5e6 s^-1 (1.9997e6 behind a 200 Ohm link), whatever stiff
+        # resonator sits beside it, and a hair inside it decays at the same
+        # rate: the first refused, the second the vacuum
+        function flippedwith(offset, link)
+            shunt = 1e-9*(1 + offset)
+            parts = Any[(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)), (:l, 1, 0, Inductor(shunt)),
+                (:j, 1, 0, JosephsonJunction(1e-9)), (:l2, 2, 0, Inductor(10e-12)), (:c2, 2, 0, Capacitor(30e-12)),
+                (:r2, 2, 0, Resistor(50.0))]
+            isnothing(link) || push!(parts, (:r12, 1, 2, Resistor(link)))
+            sp = transientproblem(Circuit(parts); sources = [TransientSource(1, JC.phi0*pi/shunt)])
+            ss = transientsolve(sp, (0.0, T*(n - 1)/n); dt = T/n, record = :phases,
+                initialstate = transientstate(sp; flux = [pi*JC.phi0, 0.0]))
+            return ss, transientquantumplan(ss, ss.times, [2pi*3e9])
+        end
+        for link in (nothing, 200.0)
+            ss, splan = flippedwith(5e-5, link)
+            @test_throws ArgumentError transientnoise(ss, splan; frequencies = [2pi*3e9], weights = [2pi/T])
+            ss, splan = flippedwith(-5e-5, link)
+            @test transientnoise(ss, splan; frequencies = [2pi*3e9], weights = [2pi/T]).covariance ≈ splan.vacuum atol = 1e-6
+        end
+        # a line beside the active port: refused by the port's own growth
+        # where nothing couples the two, and as an active block in a
+        # circuit with lines where the line reaches it; on a 50 Ohm port,
+        # where the port decays, the line's circuit is accepted
+        function withline(Z, coupled)
+            blk = ScatteringParameters(fill(2.0, 1, 1); zref = 50.0, noise = NoiseCovariance(fill(1.5, 1, 1)))
+            parts = Any[(:a, 1, blk), (:p, 1, 0, Port(1; Z0 = Z)), (:c, 1, 0, Capacitor(1e-12)),
+                (:p2, 2, 0, Port(2; Z0 = 50.0)), (:line, coupled ? 1 : 2, 3, TransmissionLine(50.0, 10e-12; vp = 1.0)),
+                (:r3, 3, 0, Resistor(50.0))]
+            ls = transientsolve(transientproblem(Circuit(parts)), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
+            return ls, transientquantumplan(ls, ls.times, [2pi*3e9]; ports = [1])
+        end
+        for coupled in (false, true)
+            ls, lplan = withline(1000.0, coupled)
+            @test_throws ArgumentError transientnoise(ls, lplan; frequencies = [2pi*3e9], weights = [2pi/T])
+        end
+        ls, lplan = withline(50.0, false)
+        @test transientnoise(ls, lplan; frequencies = [2pi*3e9], weights = [2pi/T]).diagnostics.passed
+        # with a matched line the stiffness is checked too: a -1 nH
+        # inductor beside 1 pF and a 50 Ohm port sees 25 Ohm, and grows at
+        # the root of 1e-12 s^2 + 0.04 s - 1e9, so it is refused; a
+        # junction at phase pi beside a stiffer shunt has a positive
+        # stiffness in total, a stable equilibrium whose cold output is
+        # the vacuum
+        function linecircuit(parts; flux = nothing)
+            push!(parts, (:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)),
+                (:line, 1, 2, TransmissionLine(50.0, 10e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0)))
+            lp = isnothing(flux) ? transientproblem(Circuit(parts)) :
+                transientproblem(Circuit(parts); sources = [TransientSource(1, JC.phi0*pi/0.5e-9)])
+            ls = transientsolve(lp, (0.0, T*(n - 1)/n); dt = T/n, record = :phases,
+                initialstate = transientstate(lp; flux = isnothing(flux) ? [0.0, 0.0] : [flux, 0.0]))
+            lplan = transientquantumplan(ls, ls.times, [2pi*3e9]; ports = [1])
+            return () -> transientnoise(ls, lplan; frequencies = [2pi*3e9], weights = [2pi/T])
+        end
+        @test maximum(real, quadraticroots(1e-12, 0.04, -1e9)) > 1.7e10
+        @test_throws ArgumentError linecircuit(Any[(:l, 1, 0, Inductor(-1e-9))])()
+        @test linecircuit(Any[(:l, 1, 0, Inductor(0.5e-9)), (:j, 1, 0, JosephsonJunction(1e-9))];
+            flux = pi*JC.phi0)().covariance ≈ Matrix(0.5I, 2, 2) atol = 1e-6
+        # a line's 1/Z0 stamp is no loss where its far end reflects: a
+        # tank, -100 Ohm and a 1 MOhm port beside an open 50 Ohm stub lose
+        # energy only to the port, and a kicked record grows more than 600
+        # times in 2 ns; the screen judges the conductance without the
+        # stamp and refuses the part
+        stub(sources = TransientSource[]) = transientproblem(Circuit([(:c, 1, 0, Capacitor(1e-12)),
+            (:l, 1, 0, Inductor(1e-9)), (:p, 1, 0, Port(1; Z0 = 1e6)), (:r, 1, 0, Resistor(-100.0)),
+            (:line, 1, 2, TransmissionLine(50.0, 3e-3; vp = 3e8)), (:c2, 2, 0, Capacitor(1e-13))]); sources)
+        kicked = transientsolve(stub([TransientSource(1, t -> t < 1e-11 ? 1e-6 : 0.0)]), (0.0, 2e-9); dt = 1e-12,
+            record = :ports)
+        kv = abs.(vec(Array(kicked.voltage)[1, :]))
+        @test maximum(kv[end-199:end]) > 300*maximum(kv[101:300])
+        @test try
+            JC.stationarystable(stub(), Float64[])
+            false
+        catch err
+            err isa ArgumentError && occursin("stable equilibrium", sprint(showerror, err))
+        end
+        # the conductance is judged at the scale of its own nodes: a -25
+        # Ohm resistor beside a 50 Ohm port, a 1 nH inductor and 1 pF
+        # grows at 1e10 s^-1, whatever large conductance sits elsewhere
+        damped = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)), (:l, 1, 0, Inductor(1e-9)),
+            (:r, 1, 0, Resistor(-25.0)), (:r2, 2, 0, Resistor(1e-5)), (:l2, 2, 0, Inductor(1e-9)), (:c2, 2, 0, Capacitor(1e-12))])
+        @test maximum(real, quadraticroots(1e-12, -0.02, 1e9)) ≈ 1e10 rtol = 1e-12
+        ds = transientsolve(transientproblem(damped), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
+        @test_throws ArgumentError transientnoise(ds, transientquantumplan(ds, ds.times, [2pi*3e9]);
+            frequencies = [2pi*3e9], weights = [2pi/T])
+        # a 50 Ohm port beside -0.5 Ohm and 1 fF, without stiffness, has
+        # one finite mode beside its free flux, (2 - 1/50)/1 fF = +1.98e15
+        # s^-1, as hbstability finds, and is refused; two tanks whose -1
+        # MOhm shunts outweigh their 4 MOhm ports grow in their common mode
+        # (+3.75e5 s^-1), which a 1 Ohm bridge leaves alone, and are
+        # refused; and an unstable RC, (1/25 - 1/50)/1 pF = +2e10 s^-1, is
+        # refused beside a disconnected pumped block, which exempts only
+        # its own part, where a stable one is accepted
+        fast = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:r, 1, 0, Resistor(-0.5)), (:c, 1, 0, Capacitor(1e-15))])
+        @test only(hbstability(fast).poles) ≈ 1.98e15 rtol = 1e-9
+        @test_throws ArgumentError JC.stationarystable(transientproblem(fast), Float64[])
+        tanks = Any[(:p1, 1, 0, Port(1; Z0 = 4e6)), (:p2, 2, 0, Port(2; Z0 = 4e6)), (:bridge, 1, 2, Resistor(1.0))]
+        for k in 1:2
+            append!(tanks, [(Symbol(:c, k), k, 0, Capacitor(1e-12)), (Symbol(:l, k), k, 0, Inductor(1e-9)),
+                (Symbol(:r, k), k, 0, Resistor(-1e6))])
+        end
+        @test maximum(real, hbstability(Circuit(tanks)).poles) ≈ 3.75e5 rtol = 1e-6
+        @test_throws ArgumentError JC.stationarystable(transientproblem(Circuit(tanks)), Float64[])
+        # 1 nH on each of two 1 pF nodes, coupled at k = 1 - 1e-8, and -1
+        # nH (1 - 1e-8) on the second: the stiffness's determinant,
+        # (1/Lb - 1/Ln)/(La (1 - k^2)), is negative, so a real mode grows,
+        # which a Schur complement of the coupled inductors' energy in
+        # floating point would swamp; the inertia with their currents
+        # refuses the part
+        nearperfect = Circuit([("La", "1", "0", Inductor(1e-9)), ("Lb", "2", "0", Inductor(1e-9)),
+            ("K", "La", "Lb", MutualInductor(1 - 1e-8)), ("Ln", "2", "0", Inductor(-1e-9*(1 - 1e-8))),
+            ("C1", "1", "0", Capacitor(1e-12)), ("C2", "2", "0", Capacitor(1e-12)), ("P", "1", "0", Port(1; Z0 = 50.0))])
+        @test (1/big(1e-9) - 1/big(1e-9*(1 - 1e-8)))/(big(1e-9)*(1 - big(1 - 1e-8)^2)) < 0
+        @test try
+            JC.stationarystable(transientproblem(nearperfect), Float64[])
+            false
+        catch err
+            err isa ArgumentError
+        end
+        # L and -L (1 - 1e-12) in parallel between two grounded
+        # capacitors, a net stiffness of -1e-12/L, a growing real mode,
+        # where the reordering of the companion pencil's Schur form fails:
+        # refused with a verdict, not the LAPACK error
+        cancelled = Circuit([("C1", "1", "0", Capacitor(1.0115385458911973e-12)),
+            ("C2", "2", "0", Capacitor(2.841566215327205e-11)), ("L", "2", "1", Inductor(6.887642626049429e-8)),
+            ("P", "1", "0", Port(1; Z0 = 2.3936841992670304)), ("Ln", "2", "1", Inductor(-6.887642626049429e-8*(1 - 1e-12)))])
+        @test 1/big(6.887642626049429e-8) - 1/big(6.887642626049429e-8*(1 - 1e-12)) < 0
+        @test try
+            JC.stationarystable(transientproblem(cancelled), Float64[])
+            false
+        catch err
+            err isa ArgumentError
+        end
+        wq = 2pi*1e9
+        direct = JC.RationalScatteringProvider(zeros(0, 0), zeros(0, 1), zeros(1, 0), zeros(1, 1))
+        cosine = JC.RationalScatteringProvider(fill(-wq, 1, 1), fill(wq, 1, 1), fill(0.1, 1, 1), zeros(1, 1))
+        pumpedblock = LinearizedScattering([direct, JC.ModulatedRationalProvider(cosine, direct)], wq; harmonics = [0, 1],
+            nports = 1, zref = 50.0, noise = NoiseCovariance([fill(10.0, 1, 1), zeros(ComplexF64, 1, 1)]))
+        spectated(R) = transientproblem(Circuit([(:m, 1, 0, Port(1; Z0 = 50.0)), (:r, 1, 0, Resistor(R)), (:c, 1, 0, Capacitor(1e-12)),
+            (:s, 2, 0, Port(2; Z0 = 50.0)), (:b, 2, pumpedblock)]))
+        @test_throws ArgumentError JC.stationarystable(spectated(-25.0), Float64[])
+        @test isnothing(JC.stationarystable(spectated(25.0), Float64[]))
+        # active rational blocks on nodes without capacitance, whose
+        # states set the fastest rates: beside -46.9 Ohm and a 50 Ohm port
+        # a mode grows at +7.36e9 s^-1, as hbstability finds, and is
+        # refused; beside inductors and 201 Ohm every pole decays, and the
+        # check accepts
+        quiet = NoiseCovariance(zeros(1, 1); completed = true)
+        growing = Circuit([(:r, 1, 0, Resistor(-46.923194546457474)), (:p, 1, 0, Port(1; Z0 = 50.0)),
+            (:b, 1, RationalScattering([-8.151413197902668e9 0.0; 0.0 -2.616189744089279e10], [100841.56446184799; -82222.82866047983;;],
+                [-110237.30739175885 -35437.64843702462], [1.5066261979738855;;]; zref = 50.0, noise = quiet))])
+        @test maximum(real, hbstability(growing).poles) ≈ 7.36105e9 rtol = 1e-5
+        @test_throws ArgumentError JC.stationarystable(transientproblem(growing), Float64[])
+        decaying = Circuit([(:r, 1, 0, Resistor(201.22621326366064)), (:l1, 1, 0, Inductor(3.721059013646452e-10)),
+            (:l2, 2, 0, Inductor(2.9377176013895636e-10)), (:l3, 2, 0, Inductor(1.0329866038238034e-9)), (:p, 2, 0, Port(1; Z0 = 50.0)),
+            (:b, 1, RationalScattering([-5.203277292574741e12 0.0; 0.0 -1.2293778639992885e11], [2.292927341841283e6; 119264.0017362622;;],
+                [1.9853704213481494e6 -631781.2250327929], [0.3202404825387718;;]; zref = 50.0, noise = quiet))])
+        @test maximum(real, hbstability(decaying).poles) < -7e10
+        @test isnothing(JC.stationarystable(transientproblem(decaying), Float64[]))
+        # a tank whose -50 MOhm shunt outweighs its 100 MOhm port grows at
+        # -G/2C = +5e3 s^-1 beside its 3.16e10 s^-1 oscillation, and two RC
+        # nodes so shunted and bridged by 0.1 Ohm grow in their common mode
+        # at -G/C = +1e4 s^-1, beside their free fluxes: growth the pencil
+        # resolves, refused; with the shunts reversed they decay at -1.5e4
+        # and -3e4 s^-1 and are accepted
+        function shunted(R, tank)
+            parts = Any[(:p, 1, 0, Port(1; Z0 = 1e8)), (:r, 1, 0, Resistor(R)), (:c, 1, 0, Capacitor(1e-12))]
+            tank ? push!(parts, (:l, 1, 0, Inductor(1e-9))) : append!(parts, [(:p2, 2, 0, Port(2; Z0 = 1e8)),
+                (:r2, 2, 0, Resistor(R)), (:c2, 2, 0, Capacitor(1e-12)), (:link, 1, 2, Resistor(0.1))])
+            return transientproblem(Circuit(parts))
+        end
+        for (tank, rate) in ((true, 5e3), (false, 1e4))
+            grows = shunted(-5e7, tank)
+            @test maximum(real, first(JC.stationarymodes(grows, grows.L))) ≈ rate rtol = 1e-6
+            @test_throws ArgumentError JC.stationarystable(grows, Float64[])
+            @test isnothing(JC.stationarystable(shunted(5e7, tank), Float64[]))
+        end
+        # three RC nodes, -400 Ohm between the first two, grow in their
+        # antisymmetric mode, which leaves the third at rest, at
+        # -(1/1k + 1/2k + 2/(-400) + 2/100k)/1 pF = +3.48e9 s^-1, and three
+        # tanks with -20 kOhm shunts on a common node through 0.2 pF grow in
+        # two coinciding modes which leave it at rest, at 1/(2 20k 1.2 pF):
+        # refused. Two tanks joined by a stiff inductor share their -1 kOhm
+        # and +500 Ohm shunts and decay, a conductance the energy does not
+        # decide; with a floating loop of inductors coupled by capacitors,
+        # the loop's common flux is a double mode at zero which the rounding
+        # of its stiffness splits by its root, within the rounding, and
+        # accepted
+        antisymmetric = Circuit([(:p, 1, 2, Port(1; Z0 = 1e5)), (:n, 1, 2, Resistor(-400.0)), (:a, 1, 3, Resistor(2000.0)),
+            (:b, 2, 3, Resistor(2000.0)), (:c1, 1, 0, Capacitor(1e-12)), (:c2, 2, 0, Capacitor(1e-12)), (:c3, 3, 0, Capacitor(1e-12)),
+            (:r1, 1, 0, Resistor(1000.0)), (:r2, 2, 0, Resistor(1000.0)), (:r3, 3, 0, Resistor(1036.0))])
+        star = Any[(:p, 4, 0, Port(1; Z0 = 50.0)), (:c0, 4, 0, Capacitor(1e-12))]
+        for k in 1:3
+            append!(star, [(Symbol(:c, k), k, 0, Capacitor(1e-12)), (Symbol(:l, k), k, 0, Inductor(1e-9)),
+                (Symbol(:r, k), k, 0, Resistor(-2e4)), (Symbol(:k, k), k, 4, Capacitor(0.2e-12))])
+        end
+        for (c, rate) in ((antisymmetric, 3.48e9), (Circuit(star), 1/(2*2e4*1.2e-12)))
+            cp = transientproblem(c)
+            @test maximum(real, first(JC.stationarymodes(cp, cp.L))) ≈ rate rtol = 1e-9
+            @test_throws ArgumentError JC.stationarystable(cp, Float64[])
+        end
+        # two tanks, one with a gain shunt, joined by an inductor, whose
+        # pencil has a double pair a shift h moves right: each pole's reach
+        # is wide near the coalescence, but the four's mean, h w0 = 19073
+        # s^-1 at h = 2^-19, is resolved, and the public noise is refused;
+        # shifted left, the pair decays and its noise is computed, as it is
+        # at h = -2^-26, where the rounding splits the pair across the axis
+        function tanks(h)
+            k, w, C = 4.0, 1e10, 1e-12
+            parts = Any[(:link, 1, 2, Inductor(1/(k*C*w^2)))]
+            for (j, g) in ((1, 2.0), (2, -2.0))
+                append!(parts, [(Symbol(:c, j), j, 0, Capacitor(C)), (Symbol(:l, j), j, 0, Inductor(1/((5 - h*g + h^2 - k)*C*w^2))),
+                    (Symbol(:p, j), j, 0, Port(j; Z0 = 200.0)), (Symbol(:r, j), j, 0, Resistor(1/((g - 2h)*C*w - 1/200)))])
+            end
+            return transientproblem(Circuit(parts))
+        end
+        for (h, grows) in ((2.0^-19, true), (-2.0^-19, false))
+            tp = tanks(h)
+            ts = transientsolve(tp, (0.0, 63e-12); dt = 1e-12, record = :phases)
+            tplan = transientquantumplan(ts, ts.times, [2pi/64e-12]; ports = [1])
+            tnoise() = transientnoise(ts, tplan; frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+            grows ? (@test_throws ArgumentError tnoise()) : (@test tnoise().diagnostics.passed)
+        end
+        @test isnothing(JC.stationarystable(tanks(-2.0^-26), Float64[]))
+        loop = transientproblem(Circuit([(:p, 1, 0, Port(1; Z0 = 1e6)), (:c1, 1, 0, Capacitor(1e-12)), (:l1, 1, 0, Inductor(1e-9)),
+            (:r1, 1, 0, Resistor(-1000.0)), (:c2, 2, 0, Capacitor(1e-12)), (:l2, 2, 0, Inductor(1e-9)), (:r2, 2, 0, Resistor(500.0)),
+            (:l12, 1, 2, Inductor(0.1e-9)), (:a, 3, 4, Inductor(1e-9/3)), (:b, 4, 5, Inductor(1e-9/7)), (:d, 3, 5, Inductor(1e-9/23)),
+            (:c23, 2, 3, Capacitor(0.1e-12)), (:c4, 4, 0, Capacitor(0.3e-12)), (:c5, 5, 0, Capacitor(0.2e-12))]))
+        @test !isnothing(JC.passivereason(loop, loop.L, collect(1:5)))
+        @test isnothing(JC.stationarystable(loop, Float64[]))
+        # the kind of the screen's refusal of a circuit nothing splits into
+        # parts, from its modes
+        function screenrefusal(p)
+            found = JC.stationarymodes(p, p.L)
+            return isnothing(found) ? :unresolved : !isempty(found[3]) ? :growing : !isempty(found[4]) ? :unresolved : :accepted
+        end
+        # a tank whose -100 MOhm (1 - 1e-7) shunt outweighs its 100 MOhm port
+        # by 1e-15 S grows at G/2C = 5e-4 s^-1 beside its 3.16e10 s^-1
+        # oscillation, which the rounding of no entry reaches: the capacitance
+        # and the stiffness move a lossless mode along the axis alone
+        highq = Circuit([(:c, 1, 0, Capacitor(1e-12)), (:l, 1, 0, Inductor(1e-9)), (:p, 1, 0, Port(1; Z0 = 1e8)),
+            (:r, 1, 0, Resistor(-1e8*(1 - 1e-7)))])
+        hp = transientproblem(highq)
+        @test -(hp.G[1, 1]/hp.C[1, 1])/2 ≈ 5e-4 rtol = 1e-6
+        @test screenrefusal(hp) === :growing
+        @test_throws ArgumentError JC.stationarystable(hp, Float64[])
+        # a growth of 1 s^-1 beside a node an ohm away whose own rate is 1e18
+        # s^-1, which double precision sets on the axis
+        gs = -(1e-6 + 1/101) - 2e-12
+        slowfast = Circuit([(:c, 1, 0, Capacitor(1e-12)), (:l, 1, 0, Inductor(1e-9)), (:p, 1, 0, Port(1; Z0 = 1e6)),
+            (:r, 1, 0, Resistor(1/gs)), (:rl, 1, 2, Resistor(1.0)), (:cf, 2, 0, Capacitor(1e-2/1e18)), (:rf, 2, 0, Resistor(100.0))])
+        @test maximum(real, hbstability(slowfast).poles) ≈ 1.0 rtol = 0.1
+        @test screenrefusal(transientproblem(slowfast)) === :growing
+        # the growth stated is that of the refined mode
+        @test real(first(JC.stationarymodes(transientproblem(slowfast), transientproblem(slowfast).L)[3])) ≈ 1.0 rtol = 0.1
+        @test_throws ArgumentError JC.stationarystable(transientproblem(slowfast), Float64[])
+        # a stable circuit, every pole left of -2.7e9 s^-1, with a node an
+        # ohm away whose own rate is 1e20 s^-1: the double precision modes
+        # put one right of the axis beyond its first order error, which
+        # the refinement does not, so the circuit is accepted
+        spectator = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:e1, 1, 0, Capacitor(7.943641634700479e-13)),
+            (:e2, 2, 0, Capacitor(4.020477449347416e-12)), (:e3, 2, 0, Resistor(-4340.222168139862)),
+            (:e4, 3, 0, Capacitor(5.708398194306212e-13)), (:e5, 3, 0, Inductor(8.872020932002063e-9)),
+            (:e6, 3, 0, Resistor(80686.41873571738)), (:e7, 1, 2, Inductor(1.9720978259561455e-9)),
+            (:e8, 1, 3, Inductor(1.924887966106717e-9)), (:sr, 1, 4, Resistor(1.0)), (:sc, 4, 0, Capacitor(1e-20)),
+            (:sg, 4, 0, Resistor(100.0))])
+        @test maximum(real, hbstability(spectator).poles) < -2.7e9
+        @test isnothing(JC.stationarystable(transientproblem(spectator), Float64[]))
+        # two nodes without capacitance bridged by 2^40 S, each with -2
+        # Ohm and 1 nH to ground: their common mode, which the bridge does
+        # not load, grows at 2/1 nH = 2e9 s^-1 beside the bridge's mode
+        # 2^40 times faster, beyond the rounding of the conductance
+        bridged = transientproblem(Circuit([(:rb, 1, 2, Resistor(2.0^-40)), (:r1, 1, 0, Resistor(-2.0)), (:r2, 2, 0, Resistor(-2.0)),
+            (:l1, 1, 0, Inductor(1e-9)), (:l2, 2, 0, Inductor(1e-9)), (:p, 1, 2, Port(1; Z0 = 50.0))]))
+        @test screenrefusal(bridged) === :growing
+        @test real(only(JC.stationarymodes(bridged, bridged.L)[3])) ≈ 2e9 rtol = 1e-3
+        # the same with a bridge of 2^49 S, whose entries of the
+        # conductance hold the -1/2 S to ground of each node within four
+        # roundings of themselves: the energy test judges the elements,
+        # those to ground apart from the bridge, and does not pass it
+        twin = transientproblem(Circuit([(:rb, 1, 2, Resistor(2.0^-49)), (:r1, 1, 0, Resistor(-2.0)), (:r2, 2, 0, Resistor(-2.0)),
+            (:l1, 1, 0, Inductor(1e-9)), (:l2, 2, 0, Inductor(1e-9)), (:p, 1, 2, Port(1; Z0 = 50.0))]))
+        @test !JC.elementssemidefinite(twin.G; rtol = JC.SEMIDEFINITERTOL)
+        @test_throws ArgumentError JC.stationarystable(twin, Float64[])
+        # and a positive one, the bridge between two loaded nodes, passes
+        loaded = transientproblem(Circuit([(:rb, 1, 2, Resistor(2.0^-49)), (:r1, 1, 0, Resistor(2.0)), (:r2, 2, 0, Resistor(2.0)),
+            (:l1, 1, 0, Inductor(1e-9)), (:l2, 2, 0, Inductor(1e-9)), (:p, 1, 2, Port(1; Z0 = 50.0))]))
+        @test isnothing(JC.stationarystable(loaded, Float64[]))
+        # a pair of tanks growing at h w0 = 1192 s^-1 in a double pair, joined by 1e18
+        # Ohm to its mirror image decaying at the same rate: the four modes
+        # form one cluster whose mean is at the axis, and no circuit within
+        # the rounding has the growing pair decaying
+        function tankpair(h, base)
+            local kt, wt, ct = 4.0, 1e10, 1e-12
+            parts = Any[(Symbol(:link, base), base + 1, base + 2, Inductor(1/(kt*ct*wt^2)))]
+            for (j, gj) in ((1, 2.0), (2, -2.0))
+                local node = base + j
+                append!(parts, [(Symbol(:c, node), node, 0, Capacitor(ct)),
+                    (Symbol(:l, node), node, 0, Inductor(1/((5 - h*gj + h^2 - kt)*ct*wt^2))),
+                    (Symbol(:p, node), node, 0, Port(node; Z0 = 200.0)), (Symbol(:r, node), node, 0, Resistor(1/((gj - 2h)*ct*wt - 1/200)))])
+            end
+            return parts
+        end
+        mirror = Circuit([tankpair(2.0^-23, 0); tankpair(-2.0^-23, 2); [(:join, 2, 3, Resistor(1e18))]])
+        @test screenrefusal(transientproblem(mirror)) === :growing
+        @test_throws ArgumentError JC.stationarystable(transientproblem(mirror), Float64[])
+        # a rational block c/(s + a) at a = 1e16 s^-1, c/a = 1 + 1e-9, passive
+        # within the tolerance of its assessment, across 1 nH and 1 pF grows
+        # at +4.5 s^-1, as hbstability resolves: the pencil judges it
+        slight = RationalScattering(fill(-1e16, 1, 1), fill(1.0, 1, 1), fill(1e16*(1 + 1e-9), 1, 1), zeros(1, 1); zref = 50.0)
+        slightlyactive = Circuit([(:b, 1, slight), (:l, 1, 0, Inductor(1e-9)), (:c, 1, 0, Capacitor(1e-12)), (:p, 1, 0, Port(1; Z0 = 1e12))])
+        @test maximum(real, hbstability(slightlyactive; method = DenseSpectrum()).poles) > 0
+        @test screenrefusal(transientproblem(slightlyactive)) === :growing
+        @test_throws ArgumentError JC.stationarystable(transientproblem(slightlyactive), Float64[])
+        # an LC island grounded through 1 TOhm alone and coupled by K = 0.5
+        # to the port's inductor decays (closed form: every pole at or left
+        # of -1.8e9 s^-1), its common flux an algebraic direction, so its
+        # cold output is the vacuum
+        island = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:r1, 1, 0, Resistor(100.0)), (:l1, 1, 0, Inductor(2e-9)),
+            (:l2, 2, 3, Inductor(2e-9)), (:c2, 2, 3, Capacitor(1e-12)), (:k, :l1, :l2, MutualInductor(0.5)),
+            (:rt, 3, 0, Resistor(1e12))])
+        Lm = [2e-9 1e-9; 1e-9 2e-9]
+        islandpoles = eigvals([zeros(2, 2) I; -inv(Lm) -Diagonal([0.03, 0.0])], [I zeros(2, 2); zeros(2, 2) Diagonal([0.0, 1e-12])])
+        @test maximum(real, filter(isfinite, islandpoles)) < -1.8e9
+        is = transientsolve(transientproblem(island), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
+        iplan = transientquantumplan(is, is.times, [2pi*3e9])
+        @test transientnoise(is, iplan; frequencies = [2pi*3e9], weights = [2pi/T]).covariance ≈ iplan.vacuum atol = 1e-6
+        # a -200 Ohm resistor beside a 50 Ohm port is a stable reflection
+        # amplifier (poles -7.5e9 +- 3.07e10i), its resistor an inverted
+        # bath, whose output and added noise are the linearized solver's,
+        # cold and warm
+        amp = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)), (:l, 1, 0, Inductor(1e-9)),
+            (:r, 1, 0, Resistor(-200.0))])
+        aprob = transientproblem(amp)
+        as = transientsolve(aprob, (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
+        aplan = transientquantumplan(as, as.times, [2pi*3e9])
+        for temperature in (0.0, 0.3)
+            anoise = transientnoise(as, aplan; frequencies = [2pi*3e9], weights = [2pi/T],
+                baths = transientnoisebaths(aprob; temperature))
+            hbamp = hblinsolve(2pi*[3e9], amp; keyedarrays = false, returnVout = true, returnCnoise = true, temperature)
+            @test anoise.diagnostics.passed
+            @test anoise.covariance ≈ quadratures(hbamp.Vout[:, :, 1]) rtol = 1e-6
+            @test anoise.addedcovariance ≈ quadratures(hbamp.Cnoise[:, :, 1]) rtol = 1e-6
+        end
         @test_throws ArgumentError transientnoise(sol, plan; frequencies = [2pi*2e9], weights = [2pi/T], inputs = plan)
         @test_throws ArgumentError transientnoise(sol, plan; frequencies = [2pi*3e9], weights = [4pi/T], inputs = plan)
         @test_throws ArgumentError transientnoise(sol, plan; frequencies = [2pi*3e9], weights = [2pi/T], method = :other)
         @test_throws ArgumentError transientnoise(sol, plan; frequencies = [2pi*3e9], weights = [2pi/T], baths = transientnoisebaths(transientproblem(hot)))
+    end
+
+    @testset "the stationary screen against routes of its own" begin
+        # a -60 Ohm resistor at the near end of a 50 Ohm line of 0.1 ns
+        # whose far end holds a 1 MOhm port. The reflections at the two
+        # ends, (Y0 + g)/(Y0 - g) and (Y0 - Y2)/(Y0 + Y2), multiply a pulse
+        # by 11 on every round trip, as a kick in time does, so the
+        # circuit grows; the line's characteristic admittance, which the
+        # conductance holds on its terminal, does not hide the resistor
+        # from the passivity a circuit with lines is judged by, and with
+        # +60 Ohm the circuit is accepted
+        Z0, tau, g, Y2 = 50.0, 1e-10, 1/60, 1e-6
+        roundtrip = (1/Z0 + g)/(1/Z0 - g)*(1/Z0 - Y2)/(1/Z0 + Y2)
+        lined = [(:t, 1, 2, TransmissionLine(Z0, tau; vp = 1.0)), (:c, 1, 0, Capacitor(1e-15)), (:r, 1, 0, Resistor(-1/g)),
+            (:p, 2, 0, Port(1; Z0 = 1/Y2))]
+        kick = transientsolve(transientproblem(Circuit(lined); sources = [TransientSource(1, t -> t < 40e-12 ? 1e-12*sinpi(t/40e-12)^2 : 0.0)]),
+            (0.0, 1.2e-9); dt = 2e-12)
+        v, w = abs.(kick.voltage[1, :]), 100
+        @test maximum(v[end - w + 1:end])/maximum(v[end - 2w + 1:end - w]) ≈ roundtrip rtol = 2e-2
+        lp = transientproblem(Circuit(lined))
+        @test_throws ArgumentError JC.stationarystable(lp, Float64[])
+        lq = transientproblem(Circuit([lined[1:2]; (:r, 1, 0, Resistor(1/g)); lined[4:4]]))
+        @test isnothing(JC.stationarystable(lq, Float64[]))
+        # a -2e16 Ohm resistor behind a 0.8 H inductor grows at R/L =
+        # 2.5e16 s^-1, as hbstability finds, beside a cluster whose Schur
+        # form LAPACK cannot reorder: that part is not judged, and the
+        # growing mode is refused
+        fastgrowth = Circuit([(:c, 3, 0, Capacitor(2e-8)), (:rn, 1, 0, Resistor(-2e16)), (:l1, 3, 2, Inductor(0.05)),
+            (:l2, 1, 2, Inductor(0.8)), (:r, 2, 0, Resistor(5e-7))])
+        @test maximum(real, hbstability(fastgrowth).poles) ≈ 2e16/0.8 rtol = 1e-6
+        fp = transientproblem(fastgrowth)
+        @test JC.stationarymodes(fp, fp.L)[3] ≈ [2e16/0.8] rtol = 1e-6
+        # the test of decay of a restricted pencil: fifteen modes over
+        # thirteen orders of magnitude, as an RC network's slow modes far
+        # below its fastest node, one of them growing, behind a
+        # similarity, whose characteristic polynomial's coefficients do
+        # not resolve them at this spread: the growing set is refused,
+        # and the decaying one, all of them negated, accepted
+        rates = [2e-20, -2.5e-19, -1.1e-16, -3.9e-16, -7.4e-16, -4.3e-13, -5.8e-13, -4.3e-12, -1.3e-11, -1.7e-10, -6e-10,
+            -9.4e-10, -2.6e-9, -8.7e-8, -1.3e-7]
+        growing, decaying = setprecision(BigFloat, 256) do
+            V = BigFloat[cospi((i + 2j)/7) + (i == j) for i in 1:15, j in 1:15]
+            V*Diagonal(BigFloat.(rates))/V, V*Diagonal(BigFloat.(-abs.(rates)))/V
+        end
+        @test JC.hurwitzstable(growing; bits = 256, accuracy = exp2(-256)) === false
+        @test JC.hurwitzstable(decaying; bits = 256, accuracy = exp2(-256)) === true
+        # 8 nH beside -7.8 nH on a node is a negative stiffness `k`,
+        # growing at the root of `C s^2 + s/R + k = 0`, 1.6e8 s^-1, as
+        # hbstability finds; an inductor of 4e-18 H to an open node,
+        # coupled to the first at 1 - 4.4e-9, carries no current, and the
+        # energy test of the coupled inductors refuses the part, as it
+        # accepts it with -8.2 nH, a positive stiffness
+        C, R, k = 1e-14, 50.0, 1/8e-9 - 1/7.8e-9
+        growth = (-1/R + sqrt(1/R^2 - 4*C*k))/(2*C)
+        hidden(ln) = Circuit([(:c, 1, 0, Capacitor(C)), (:l, 1, 0, Inductor(8e-9)), (:ln, 1, 0, Inductor(ln)), (:p, 1, 0, Port(1; Z0 = R)),
+            (:ld, 1, 2, Inductor(4e-18)), (:k, :ld, :l, MutualInductor(-0.9999999955664699))])
+        @test maximum(real, hbstability(hidden(-7.8e-9)).poles) ≈ growth rtol = 1e-6
+        hp, hq = transientproblem(hidden(-7.8e-9)), transientproblem(hidden(-8.2e-9))
+        @test !isnothing(JC.passivereason(hp, hp.L, collect(1:size(hp.L, 1))))
+        @test isnothing(JC.passivereason(hq, hq.L, collect(1:size(hq.L, 1))))
+        # two coupled inductors in series with no inductive path to
+        # ground, so a common shift of the node fluxes is a mode at zero
+        # whatever the element values, and a -15 Ohm resistor the 7 Ohm
+        # port outweighs: every other mode decays, as hbstability finds,
+        # and the mode at zero is exact, not one to judge
+        floating = Circuit([(:c1, 1, 0, Capacitor(3.6e-15)), (:c2, 2, 0, Capacitor(3e-11)), (:l4, 2, 1, Inductor(5.3e-11)),
+            (:c5, 3, 0, Capacitor(2.5e-11)), (:l7, 3, 2, Inductor(4e-11)), (:p, 1, 0, Port(1; Z0 = 7.0)),
+            (:k, :l7, :l4, MutualInductor(-0.99)), (:rt, 2, 3, Resistor(-15.0))])
+        @test maximum(real, hbstability(floating).poles) < -1e6
+        gp = transientproblem(floating)
+        @test norm(gp.L*[1, 1, 1, 0, 0]) <= 1e-12*norm(gp.L)
+        gm = JC.stationarymodes(gp, gp.L)
+        @test all(isempty, gm[3:4])
+        @test count(iszero, gm[1]) == 1
     end
 
     @testset "scattering blocks as baths" begin
@@ -328,7 +810,7 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         n, T, tau = 512, 1e-9, 0.3e-9
         c = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)),
             (:line, 1, 2, TransmissionLine(60.0, tau*3e8; vp = 3e8)), (:c2, 2, 0, Capacitor(0.4e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
-        sol = transientsolve(transientproblem(c), (0.0, T*(n - 1)/n); dt = T/n, record = :phases, method = GaussLegendre())
+        sol = transientsolve(transientproblem(c), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
         plan = transientquantumplan(sol, sol.times, [2pi*3e9, 2pi*3e9]; ports = [1, 2])
         adjoint = transientnoise(sol, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan)
         forward = transientnoise(sol, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan, method = :forward)
@@ -339,6 +821,23 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         @test adjoint.gain ≈ quadratures(hb.S[:, :, 1]) rtol=1e-6
         @test forward.covariance ≈ adjoint.covariance rtol=1e-10
         @test forward.gain ≈ adjoint.gain rtol=1e-10
+        # behind the cable a transformer perfectly coupled, k = 1, to a
+        # warm resistor on a node without capacitance: the passivity the
+        # lines need is that of the stiffness on the fluxes the coupling's
+        # constraint allows, and the output and the added noise are the
+        # linearized solver's
+        xf = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:cable, 1, 2, TransmissionLine(60.0, tau*3e8; vp = 3e8)),
+            (:c1, 2, 0, Capacitor(0.2e-12)), (:l1, 2, 0, Inductor(1e-9)), (:l2, 3, 0, Inductor(4e-9)),
+            (:k, :l1, :l2, MutualInductor(1.0)), (:r, 3, 0, Resistor(150.0))])
+        xprob = transientproblem(xf)
+        xsol = transientsolve(xprob, (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
+        xplan = transientquantumplan(xsol, xsol.times, [2pi*3e9])
+        xnoise = transientnoise(xsol, xplan; frequencies = [2pi*3e9], weights = [2pi/T],
+            baths = transientnoisebaths(xprob; temperature = 0.3))
+        xhb = hblinsolve(2pi*[3e9], xf; keyedarrays = false, returnVout = true, returnCnoise = true, temperature = 0.3)
+        @test xnoise.diagnostics.passed
+        @test xnoise.covariance ≈ quadratures(xhb.Vout[:, :, 1]) rtol=1e-6
+        @test xnoise.addedcovariance ≈ quadratures(xhb.Cnoise[:, :, 1]) rtol=1e-6
         jpa = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:cable, 1, 2, TransmissionLine(60.0, tau*3e8; vp = 3e8)),
             (:cc, 2, 3, Capacitor(100e-15)), (:jj, 3, 0, JosephsonJunction(1000e-12)), (:cj, 3, 0, Capacitor(1000e-15))])
         j = pumpednoise(jpa)
@@ -362,6 +861,35 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
             return @allocated run()
         end
         @test prehistorybytes(128) < 2*prehistorybytes(16)
+        # a matched line restarted with a pulse in flight, which arrives
+        # during the record, is no equilibrium and is refused; restarted
+        # once the pulse has left it, the record is the vacuum
+        h = 2e-12
+        matched = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:p2, 2, 0, Port(2; Z0 = 50.0)),
+            (:line, 1, 2, TransmissionLine(50.0, 30h; vp = 1.0))])
+        pulse = transientproblem(matched; sources = [TransientSource(1, t -> 4h < t < 16h ? 1e-6*sinpi((t - 4h)/12h)^4 : 0.0)])
+        quiet = transientproblem(pulse; sources = [TransientSource(1, 0.0)])
+        function restarted(t0)
+            state = transientstate(transientsolve(pulse, (0.0, t0); dt = h))
+            rsol = transientsolve(quiet, (t0, t0 + 63h); dt = h, initialstate = state, record = :phases)
+            w = 2pi/(64h)
+            return () -> transientnoise(rsol, transientquantumplan(rsol, rsol.times, [w]; ports = [2]); frequencies = [w], weights = [w])
+        end
+        @test_throws ArgumentError restarted(24h)()
+        @test restarted(90h)().covariance ≈ Matrix(0.5I, 2, 2) rtol=1e-9
+        # two lines of 32 and 48 steps into one port, opposite pulses in
+        # flight at the restart: they cancel in every departure column,
+        # but arrive apart and move the record, and are refused
+        pair = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:p2, 2, 0, Port(2; Z0 = 50.0)), (:p3, 3, 0, Port(3; Z0 = 50.0)),
+            (:l1, 1, 3, TransmissionLine(50.0, 32h; vp = 1.0)), (:l2, 2, 3, TransmissionLine(50.0, 48h; vp = 1.0))])
+        bump(t) = 4h < t < 16h ? 1e-6*sinpi((t - 4h)/12h)^4 : 0.0
+        driven = transientproblem(pair; sources = [TransientSource(1, bump), TransientSource(2, t -> -bump(t))])
+        still = transientproblem(driven; sources = [TransientSource(1, 0.0), TransientSource(2, 0.0)])
+        psol = transientsolve(still, (24h, 87h); dt = h, initialstate = transientstate(transientsolve(driven, (0.0, 24h); dt = h)),
+            record = :phases)
+        @test maximum(abs, psol.voltage[:, 1]) < 1e-12 < maximum(abs, psol.voltage[3, :])
+        @test_throws ArgumentError transientnoise(psol, transientquantumplan(psol, psol.times, [2pi/(64h)]; ports = [3]);
+            frequencies = [2pi/(64h)], weights = [2pi/(64h)])
     end
 
     @testset "the stationary operator carries the lines on their own rows" begin
@@ -397,12 +925,25 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         jpa = Circuit([(:p1, 1, 0, Port(1)), (:cable, 1, 2, TransmissionLine(60.0, 90e-12; vp = 1.0)),
             (:cc, 2, 3, Capacitor(100e-15)), (:jj, 3, 0, JosephsonJunction(1000e-12)), (:cj, 3, 0, Capacitor(1000e-15))])
         for c in (cascade, behind, lifted, jpa)
-            sys = JC.transientsystem(transientproblem(c), 2e-12, GaussLegendre(), JC.CPU(), JC.transientfactorization(JC.CPU()))
+            sys = JC.transientsystem(transientproblem(c), 2e-12, LobattoIIIA(), JC.CPU(), JC.transientfactorization(JC.CPU()))
             x0 = 0.3 .* sin.(1:length(sys.problem))
             op = JC.stationarystate!(JC.stationaryoperator(sys), x0)
             for f in (1e9, 3e9, 7e9)
                 JC.stationaryfactor!(op, 2pi*f)
                 @test op.F ≈ oracle(sys, x0, 2pi*f) rtol=1e-12
+            end
+            # the values a device assembles for a batch of the frequencies,
+            # the same kernel run on the host's backend, in the row major
+            # order of the device matrix
+            ds = JC.devicestationary(sys, 3, typemax(Int))
+            ws = 2pi .* [1e9, 3e9, 7e9]
+            vals = zeros(ComplexF64, length(ds.cap), 3)
+            JC.stationaryvalueskernel!(JC.CPU(), 64)(vals, ds.base, ds.cap, ds.cond, ds.dcoef, ds.ddelay, ds.jptr, ds.jjunction,
+                ds.jcoef, JC.stationaryslopes(ds, sys, x0), ws; ndrange = size(vals))
+            perm = JC.cscvaluepermutation(op.F)
+            for (k, w) in enumerate(ws)
+                JC.stationaryfactor!(op, w)
+                @test vals[:, k] ≈ nonzeros(op.F)[perm] rtol=1e-12
             end
         end
         # cold and passive, each leaves the vacuum the vacuum and has the
@@ -427,7 +968,7 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
     @testset "the stationary operator is refactorized in place" begin
         # at every frequency of a bath: less than a copy of its values
         c, defs = testchaincircuit(32)
-        sys = JC.transientsystem(transientproblem(c, defs), 2e-12, GaussLegendre(), JC.CPU(), JC.transientfactorization(JC.CPU()))
+        sys = JC.transientsystem(transientproblem(c, defs), 2e-12, LobattoIIIA(), JC.CPU(), JC.transientfactorization(JC.CPU()))
         op = JC.stationarystate!(JC.stationaryoperator(sys), zeros(length(sys.problem)))
         refactorbytes(op, 2pi*1e9); refactorbytes(op, 2pi*2e9)
         @test refactorbytes(op, 2pi*3e9) < sizeof(nonzeros(op.F))
@@ -442,15 +983,16 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
             (:line, 1, 2, TransmissionLine(60.0, 0.09)), (:jj, 2, 0, JosephsonJunction(1000e-12)), (:cj, 2, 0, Capacitor(1000e-15)),
             (:p2, 2, 0, Port(2; Z0 = 50.0))])
         # the tiles within a budget, two baths, two objectives and two
-        # frequencies on four workers: a condition's accumulator and
-        # initial terms take 128 bytes a frequency on the host, and each
-        # worker's scratch as much; the largest tile of conditions which
-        # holds every frequency on its workers, else one condition with
-        # the frequencies that fit
+        # frequencies on four workers: each worker's sums, initial terms,
+        # scratch and amplitudes take 1368 bytes a frequency on the host,
+        # and its buffer of 64 columns with their quadratures 2048 more;
+        # the largest tile of conditions which holds every frequency on
+        # its workers, else one condition with the frequencies that fit,
+        # and none below one condition at one frequency
         tiles(budget) = JC.noisetiling(budget, 2, 2, 64, 2, 4, true, c -> min(c, 4), false)
-        @test (tiles(512).ctile, tiles(512).nft, tiles(512).workers, tiles(512).bytes) == (1, 2, 1, 512)
-        @test (tiles(1024).ctile, tiles(1024).nft, tiles(1024).workers) == (2, 2, 2)
-        @test (tiles(511).ctile, tiles(511).nft) == (1, 1)
+        @test (tiles(4784).ctile, tiles(4784).nft, tiles(4784).workers, tiles(4784).bytes) == (1, 2, 1, 4784)
+        @test (tiles(9568).ctile, tiles(9568).nft, tiles(9568).workers) == (2, 2, 2)
+        @test (tiles(4783).ctile, tiles(4783).nft, tiles(3416).nft, tiles(3415).nft, tiles(1).least) == (1, 1, 1, 0, 3416)
         n, T, fp = 256, 1e-9, 4.75e9
         base = transientproblem(c; sources = [TransientSource(1, t -> 0.0)])
         ramp(t) = t <= 0 ? 0.0 : t >= 0.4e-9 ? 1.0 : (1 - cospi(t/0.4e-9))/2
@@ -460,14 +1002,26 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         args = (; frequencies = 2pi .* [2/T, 3/T, 4/T], weights = fill(2pi/T, 3), inputs = plan)
         whole = transientnoise(batch, plan; args...)
         wholeforward = transientnoise(batch, plan; args..., method = :forward)
-        JC.noisememorybudget[] = 1
-        try
-            tiled = transientnoise(batch, plan; args...)
-            @test tiled.covariance ≈ whole.covariance rtol=1e-10
-            @test tiled.gain ≈ whole.gain rtol=1e-10
-        finally
-            JC.noisememorybudget[] = 0
-        end
+        # the smallest tile, one condition at one frequency, and a byte
+        # less refused
+        least = JC.noisetiling(1, 2, 2, 256, 3, 3, true, c -> 1, false).least
+        tiled = transientnoise(batch, plan; args..., memorybudget = least)
+        @test_throws ArgumentError transientnoise(batch, plan; args..., memorybudget = least - 1)
+        @test tiled.covariance ≈ whole.covariance rtol=1e-10
+        @test tiled.gain ≈ whole.gain rtol=1e-10
+        # the forward method holds every direction at once, and refuses
+        # them beyond the budget, at its count of their bytes: twelve
+        # directions, of two port baths at three frequencies in two
+        # quadratures, over three conditions of two nodes, a junction and
+        # a line's two waves with their prehistory, the line's delay in
+        # steps and six more, and one port's two quadratures on the 256
+        # recorded times, by the workers of the conditions' chunks
+        chunks = JC.conditionchunks(JC.CPU(), 3)
+        need = JC.forwardnoisebytes(12, 256, 3, JC.queueworkers(JC.CPU(), length(chunks)), maximum(length, chunks),
+            2, 1, 2, ceil(Int, 0.09/JC.speed_of_light/(T/n)) + 6, 0, 2, false)
+        @test_throws ArgumentError transientnoise(batch, plan; args..., method = :forward, memorybudget = need - 1)
+        @test transientnoise(batch, plan; args..., method = :forward, memorybudget = need).covariance ==
+            wholeforward.covariance
         @test wholeforward.covariance ≈ whole.covariance rtol=1e-8
         for j in 1:3
             @test transientnoise(batch[j], plan; args...).covariance ≈ whole.covariance[:, :, j] rtol=1e-10
@@ -562,7 +1116,7 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
             zref = 50.0, noise)
         one(b) = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)), (:b, 1, b)])
         function noiseone(c)
-            sol = transientsolve(transientproblem(c), (0.0, T*(n - 1)/n); dt = T/n, record = :phases, method = GaussLegendre())
+            sol = transientsolve(transientproblem(c), (0.0, T*(n - 1)/n); dt = T/n, record = :phases)
             plan1 = transientquantumplan(sol, sol.times, [2pi*3e9]; ports = [1])
             return transientnoise(sol, plan1; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan1), plan1
         end
@@ -600,28 +1154,198 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         line = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, 10.5e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         dc = transientproblem(line; sources = [TransientSource(1, 1e-6)])
         biased = transientstate(dc; voltage = [25e-6, 25e-6], linecurrents = [0.5e-6])
-        ds = transientsolve(dc, (0.0, T*(n - 1)/n); dt, record = :phases, method = GaussLegendre(), initialstate = biased, rtol = 1e-12, atol = 1e-13)
+        ds = transientsolve(dc, (0.0, T*(n - 1)/n); dt, record = :phases, initialstate = biased, rtol = 1e-12, atol = 1e-13)
         @test maximum(abs.(ds.voltage .- 25e-6)) < 1e-15
         plan = transientquantumplan(ds, ds.times, [2pi*3e9, 2pi*3e9]; ports = [1, 2])
         nd = transientnoise(ds, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan)
         @test nd.covariance ≈ plan.vacuum rtol=1e-6
-        @test_throws ArgumentError transientnoise(transientsolve(dc, (0.0, T*(n - 1)/n); dt, record = :phases, method = GaussLegendre(),
+        @test_throws ArgumentError transientnoise(transientsolve(dc, (0.0, T*(n - 1)/n); dt, record = :phases,
             initialstate = transientstate(dc; voltage = [25e-6, 25e-6], linecurrents = [0.0])), plan; frequencies = [2pi*3e9], weights = [2pi/T])
         al = 2pi*2e9
         lossy = RationalScattering(-al .* Matrix(1.0I, 2, 2), al .* Matrix(1.0I, 2, 2), 0.6 .* [0.0 1.0; 1.0 0.0], [0.3 0.0; 0.0 -0.3]; zref = 50.0)
         blockc = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)), (:b, 1, 2, lossy), (:c2, 2, 0, Capacitor(0.3e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         bdc = transientproblem(blockc; sources = [TransientSource(1, 1e-6)])
         # the bias's node voltages from a long settle, then the rest state
-        settled = transientsolve(bdc, (0.0, 20e-9); dt = 2e-12, method = GaussLegendre())
+        settled = transientsolve(bdc, (0.0, 20e-9); dt = 2e-12)
         vb = settled.voltage[:, end]
         rest = transientstate(bdc; voltage = vb)
-        bs = transientsolve(bdc, (0.0, T*(n - 1)/n); dt, record = :phases, method = GaussLegendre(), initialstate = rest, rtol = 1e-12, atol = 1e-13)
+        bs = transientsolve(bdc, (0.0, T*(n - 1)/n); dt, record = :phases, initialstate = rest, rtol = 1e-12, atol = 1e-13)
         @test maximum(abs.(bs.voltage .- vb)) < 1e-6*maximum(abs, vb)
         nb = transientnoise(bs, plan; frequencies = [2pi*3e9], weights = [2pi/T], inputs = plan)
         @test nb.covariance ≈ plan.vacuum rtol=1e-6
         moved = TransientState(rest.flux, rest.rate, rest.waves, rest.wavesdt, rest.blockstates .* 0.5)
-        @test_throws ArgumentError transientnoise(transientsolve(bdc, (0.0, T*(n - 1)/n); dt, record = :phases, method = GaussLegendre(),
+        @test_throws ArgumentError transientnoise(transientsolve(bdc, (0.0, T*(n - 1)/n); dt, record = :phases,
             initialstate = moved), plan; frequencies = [2pi*3e9], weights = [2pi/T])
+        # a 1 nA junction at phase 0.4 without the current that holds it
+        # there is not at rest, whatever stands beside it that nothing
+        # couples to it, here a 1 mA bias on an LC at its own equilibrium;
+        # held by a source of sin(0.4) nA it is, alone and beside it
+        function junctionat(held, spectator)
+            Ic = 1e-9
+            parts = Any[(:p, 1, 0, Port(1; Z0 = 1e4)), (:j, 1, 0, JosephsonJunction(JC.phi0/Ic)), (:c, 1, 0, Capacitor(1e-12))]
+            held && push!(parts, (:ih, 0, 1, CurrentSource(sin(0.4)*Ic)))
+            spectator && append!(parts, [(:lb, 2, 0, Inductor(1e-9)), (:cb, 2, 0, Capacitor(1e-12)), (:ib, 0, 2, CurrentSource(1e-3))])
+            jp = transientproblem(Circuit(parts))
+            js = transientsolve(jp, (0.0, 127e-12); dt = 1e-12, record = :phases,
+                initialstate = transientstate(jp; flux = spectator ? [0.4JC.phi0, 1e-12] : [0.4JC.phi0]))
+            jplan = transientquantumplan(js, js.times, [2pi/128e-12]; ports = [1])
+            return () -> transientnoise(js, jplan; frequencies = [2pi/128e-12], weights = [2pi/128e-12])
+        end
+        for spectator in (false, true)
+            @test_throws ArgumentError junctionat(false, spectator)()
+            @test junctionat(true, spectator)().diagnostics.passed
+        end
+        # 1 pF at 1 uV behind a 10 kOhm port discharges at 100 pA, which
+        # the trajectory resolves, whatever stands beside it: a
+        # disconnected 1 pH tank, which sets the inductance scale to 1 pH,
+        # driven only after the start, leaves it refused even at an atol
+        # of 1e-6, as alone; at 0 V it is at rest
+        function discharging(V)
+            dp = transientproblem(Circuit([(:p, 1, 0, Port(1; Z0 = 1e4)), (:c, 1, 0, Capacitor(1e-12)),
+                (:l, 2, 0, Inductor(1e-12)), (:c2, 2, 0, Capacitor(1e-12)), (:q, 2, 0, Port(2; Z0 = 50.0))]);
+                sources = [TransientSource(2, t -> t <= 0 ? 0.0 : 1e-3*sin(1e10*t))])
+            ds = transientsolve(dp, (0.0, 15e-10); dt = 1e-10, record = :phases, initialstate = transientstate(dp; voltage = [V, 0.0]),
+                atol = 1e-6)
+            dplan = transientquantumplan(ds, ds.times, [2pi/16e-10]; ports = [1])
+            return () -> transientnoise(ds, dplan; frequencies = [2pi/16e-10], weights = [2pi/16e-10])
+        end
+        @test_throws ArgumentError discharging(1e-6)()
+        @test discharging(0.0)().diagnostics.passed
+        # a direct current which an inductor or a junction holds, settled
+        # by a solve and restarted from the state the solve left: the rate
+        # the solve leaves on the flux, which grows with the bias, is
+        # within the tolerance of the state over a step, so the restart is
+        # at rest and its cold port leaves the vacuum; so is the block's
+        # under its bias, the rates of whose port currents a solve does
+        # not carry
+        function restarted(element, Ib)
+            rp = transientproblem(Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)), (:e, 1, 0, element)]);
+                sources = [TransientSource(1, Ib)])
+            left = transientstate(transientsolve(rp, (0.0, 2e-9); dt = 1e-12))
+            rs = transientsolve(rp, (2e-9, 2e-9 + 63e-12); dt = 1e-12, record = :phases, initialstate = left)
+            rplan = transientquantumplan(rs, rs.times, [2pi/64e-12]; ports = [1])
+            return transientnoise(rs, rplan; frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+        end
+        @test restarted(Inductor(1e-9), 1e-3).covariance ≈ Matrix(0.5I, 2, 2) rtol=1e-6
+        @test restarted(JosephsonJunction(1e-9), 0.5*LjtoIc(1e-9)).covariance ≈ Matrix(0.5I, 2, 2) rtol=1e-6
+        br = transientsolve(bdc, (20e-9, 20e-9 + 63*2e-12); dt = 2e-12, record = :phases, initialstate = transientstate(settled))
+        bplan = transientquantumplan(br, br.times, [2pi/128e-12, 2pi/128e-12]; ports = [1, 2])
+        @test transientnoise(br, bplan; frequencies = [2pi/128e-12], weights = [2pi/128e-12]).covariance ≈ bplan.vacuum rtol=1e-6
+        # the rest flux of 1 mA in 1 nH between two nodes which only
+        # capacitors tie to ground, held by a source across it, its
+        # difference moving at four times that tolerance, is not at rest
+        # at a common 10 V, which the inductor does not read, and at rest
+        # it is
+        function restflux(k)
+            mp = transientproblem(Circuit([(:p, 3, 0, Port(1; Z0 = 50.0)), (:c3, 3, 0, Capacitor(1e-12)), (:cc, 3, 1, Capacitor(0.1e-12)),
+                (:c1, 1, 0, Capacitor(1e-12)), (:c2, 2, 0, Capacitor(1e-12)), (:l, 1, 2, Inductor(1e-9)), (:i, 1, 2, CurrentSource(-1e-3))]))
+            ms = transientsolve(mp, (0.0, 63e-12); dt = 1e-12, record = :phases, initialstate = transientstate(mp; flux = [1e-12, 0.0, 0.0],
+                voltage = [10.0 + k*(1e-10*JC.phi0 + 1e-6*1e-12)/1e-12, 10.0, 0.0]))
+            mplan = transientquantumplan(ms, ms.times, [2pi/64e-12])
+            return () -> transientnoise(ms, mplan; frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+        end
+        @test_throws ArgumentError restflux(4.0)()
+        @test restflux(0.0)().diagnostics.passed
+        # a junction holds its phase within one period: biased at twice its
+        # critical current and taken at pi/2 a million turns on, where the
+        # port carries the excess and the drift balances, it runs at 5e10
+        # rad/s and is not at rest, and at half its critical current, at
+        # rest there, it is
+        function turned(ratio, phase, V)
+            tp = transientproblem(Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(10e-15)),
+                (:j, 1, 0, JosephsonJunction(1e-9))]); sources = [TransientSource(1, ratio*LjtoIc(1e-9))])
+            ts = transientsolve(tp, (0.0, 63e-12); dt = 1e-12, record = :phases,
+                initialstate = transientstate(tp; flux = [(phase + 2pi*1e6)*JC.phi0], voltage = [V]))
+            tplan = transientquantumplan(ts, ts.times, [2pi/64e-12])
+            return () -> transientnoise(ts, tplan; frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+        end
+        @test_throws ArgumentError turned(2.0, pi/2, 50.0*LjtoIc(1e-9))()
+        @test turned(0.5, asin(0.5), 0.0)().diagnostics.passed
+        # a junction without bias a million turns on rests at the double
+        # nearest to them, whose sine is the rounding of that flux: the
+        # current it leaves is that rounding through the junction's
+        # stiffness, no drift, and a microradian off its rest is one
+        function wound(off)
+            wp = transientproblem(Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:c, 1, 0, Capacitor(1e-12)), (:j, 1, 0, JosephsonJunction(1e-9))]))
+            ws = transientsolve(wp, (0.0, 63e-12); dt = 1e-12, record = :phases, atol = 1e-14,
+                initialstate = transientstate(wp; flux = [(2pi*1e6 + off)*JC.phi0]))
+            wplan = transientquantumplan(ws, ws.times, [2pi/64e-12])
+            return () -> transientnoise(ws, wplan; frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+        end
+        @test wound(0.0)().diagnostics.passed
+        @test_throws ArgumentError wound(1e-6)()
+        # a junction between two nodes which only capacitors tie to ground
+        # reads their difference: on a common flux of 1e6 rad and a
+        # common 1 mV, which enter no equation, its phase moving at 800
+        # rad/s, eight times the tolerance of its two nodes, is not at
+        # rest, and without that motion it is
+        function floating(rate)
+            fp = transientproblem(Circuit([(:p, 3, 0, Port(1; Z0 = 50.0)), (:c3, 3, 0, Capacitor(1e-12)), (:cc, 3, 1, Capacitor(0.1e-12)),
+                (:c1, 1, 0, Capacitor(1e-12)), (:c2, 2, 0, Capacitor(1e-12)), (:j, 1, 2, JosephsonJunction(1e-9))]))
+            fs = transientsolve(fp, (0.0, 63e-12); dt = 1e-12, record = :phases,
+                initialstate = transientstate(fp; flux = [1e6*JC.phi0, 1e6*JC.phi0, 0.0], voltage = [1e-3 + rate*JC.phi0, 1e-3, 0.0]))
+            fplan = transientquantumplan(fs, fs.times, [2pi/64e-12])
+            return () -> transientnoise(fs, fplan; frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+        end
+        @test_throws ArgumentError floating(800.0)()
+        @test floating(0.0)().diagnostics.passed
+        # an inductor between two such nodes carries the current of the
+        # difference of their fluxes: 1 rad of it in 1 nH, 330 nA which
+        # nothing balances, is no equilibrium on a common flux of 1e6 rad
+        # either, nor with 1 H from one node to ground, and the common
+        # flux alone is
+        function offset(difference, extra = [])
+            op = transientproblem(Circuit(vcat([(:p, 3, 0, Port(1; Z0 = 50.0)), (:c3, 3, 0, Capacitor(1e-12)), (:cc, 3, 1, Capacitor(0.1e-12)),
+                (:c1, 1, 0, Capacitor(1e-12)), (:c2, 2, 0, Capacitor(1e-12)), (:l, 1, 2, Inductor(1e-9))], extra)))
+            os = transientsolve(op, (0.0, 63e-12); dt = 1e-12, record = :phases,
+                initialstate = transientstate(op; flux = [(1e6 + difference)*JC.phi0, 1e6*JC.phi0, 0.0]))
+            oplan = transientquantumplan(os, os.times, [2pi/64e-12])
+            return () -> transientnoise(os, oplan; frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+        end
+        @test_throws ArgumentError offset(1.0)()
+        @test offset(0.0)().diagnostics.passed
+        @test_throws ArgumentError offset(1.0, [(:lg, 1, 0, Inductor(1.0))])()
+        # nor does a conductance read the voltage both of its nodes sit
+        # at: 1 uV across 1 kOhm between the two nodes, 1 nA which nothing
+        # balances, is no equilibrium at a common 1 V either, and the
+        # common voltage alone is, nor with 1 TOhm from one node to
+        # ground; nor at a common 10 V with a block of about 100 kOhm
+        # across the two nodes beside it, whose port current is no part of
+        # the nodes' common rate
+        function common(difference, level = 1.0, extra = [])
+            cp = transientproblem(Circuit(vcat([(:p, 3, 0, Port(1; Z0 = 50.0)), (:c3, 3, 0, Capacitor(1e-12)), (:cc, 3, 1, Capacitor(0.1e-12)),
+                (:c1, 1, 0, Capacitor(1e-12)), (:c2, 2, 0, Capacitor(1e-12)), (:r, 1, 2, Resistor(1e3))], extra)))
+            cs = transientsolve(cp, (0.0, 63e-12); dt = 1e-12, record = :phases,
+                initialstate = transientstate(cp; voltage = [level + difference, level, 0.0]))
+            cplan = transientquantumplan(cs, cs.times, [2pi/64e-12])
+            return () -> transientnoise(cs, cplan; frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+        end
+        @test_throws ArgumentError common(1e-6)()
+        @test common(0.0)().diagnostics.passed
+        @test_throws ArgumentError common(1e-6, 1.0, [(:rg, 1, 0, Resistor(1e12))])()
+        across = [(:a, 1, 2, ScatteringParameters(fill(0.999, 1, 1); zref = 50.0, grounded = false))]
+        @test_throws ArgumentError common(1e-6, 10.0, across)()
+        @test common(0.0, 10.0, across)().diagnostics.passed
+    end
+
+    @testset "a block's port with both terminals on ground" begin
+        # a series resistor as a two port, its second port shorted to
+        # ground: the resistor to ground, its waves and its noise
+        y = 1/2
+        series = ScatteringParameters([1 2y; 2y 1] ./ (1 + 2y); zref = 50.0, grounded = false, noise = Passive())
+        function grounded(element)
+            p = transientproblem(Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-13)), element]);
+                sources = [TransientSource(1, 0.0)])
+            driven = transientproblem(p; sources = [TransientSource(1, t -> 1e-7*sinpi(1e10*t))])
+            s = transientsolve(p, (0.0, 63e-12); dt = 1e-12, record = :phases)
+            noise = transientnoise(s, transientquantumplan(s, s.times, [2pi/64e-12]); frequencies = [2pi/64e-12], weights = [2pi/64e-12])
+            return transientsolve(driven, (0.0, 63e-12); dt = 1e-12).outgoing, noise.covariance
+        end
+        waves, covariance = grounded((:b, 1, 0, 0, 0, series))
+        wavesr, covariancer = grounded((:r, 1, 0, Resistor(100.0)))
+        @test maximum(abs, wavesr) > 0
+        @test waves ≈ wavesr rtol = 1e-10
+        @test covariance ≈ covariancer rtol = 1e-8
     end
 
     @testset "a fitted block has the noise of the circuit it was fitted to" begin
@@ -670,6 +1394,10 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         @test warmfront.noise.diagnostics.passed
         @test warmfront.metrics.gain ≈ warmfront.gain rtol=1e-4
         @test warmfront.metrics.QE ≈ warmfront.QE rtol=1e-4
+        # the ideal amplifier of the same gain, which the loss keeps the
+        # efficiency below
+        @test warmfront.metrics.QEideal ≈ warmfront.QEideal rtol=1e-4
+        @test warmfront.metrics.QE < 0.9*warmfront.metrics.QEideal
         # the warm block's excess: the same circuit with the block cold
         cold = RationalScattering(ScatteringParameters((2pi .* fs, hblinsolve(2pi .* fs, rlc; keyedarrays = false).S); nports = 2, zref = 50.0), 4)
         frontcold = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line1, 1, 2, TransmissionLine(60.0, 0.09)), (:b, 2, 3, cold),
@@ -714,16 +1442,16 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         warm = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0, termination = MatchedTermination(temperature = 0.05))),
             (:c1, 1, 0, Capacitor(0.3e-12)), (:r, 1, 0, Resistor(500.0; temperature = 0.1)), (:b, 1, 2, amp([1.5 0.0; 0.0 2.5G])),
             (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0, termination = MatchedTermination(temperature = 0.3)))])
-        wsol = transientsolve(transientproblem(warm), (0.0, 1e-9*511/512); dt = 1e-9/512, record = :phases, method = GaussLegendre())
+        wsol = transientsolve(transientproblem(warm), (0.0, 1e-9*511/512); dt = 1e-9/512, record = :phases)
         wplan = transientquantumplan(wsol, wsol.times, [2pi*3e9, 2pi*3e9]; ports = [1, 2])
         args = (; frequencies = 2pi .* [2.9e9, 3e9, 3.1e9], weights = fill(2pi*1e9, 3))
         whole = transientnoise(wsol, wplan; args...)
-        JC.noisememorybudget[] = 1
-        tiled = try
-            transientnoise(wsol, wplan; args...)
-        finally
-            JC.noisememorybudget[] = 0
-        end
+        wbaths = transientnoisebaths(wsol.problem)
+        least = JC.noisetiling(1, length(wbaths), 4, length(wsol.times), 3, 1, true, c -> 1, false;
+            groups = f -> JC.groupbytes(wbaths, 4, args.frequencies[1:f])).least
+        tiled = transientnoise(wsol, wplan; args..., memorybudget = least)
+        @test_throws ArgumentError transientnoise(wsol, wplan; args..., memorybudget = least - 1)
+        @test_throws ArgumentError transientnoise(wsol, wplan; args..., memorybudget = 0)
         @test tiled.addedcovariance ≈ whole.addedcovariance rtol=1e-10
         @test tiled.covariance ≈ whole.covariance rtol=1e-10
         @test transientnoise(wsol, wplan; args..., method = :forward).addedcovariance ≈ whole.addedcovariance rtol=1e-8

@@ -24,6 +24,15 @@ using Test
             JosephsonCircuits.calcspicesortperms(Dict("A" => ["l2#branch", "v1#branch", "l1#branch"])),
             Dict("A" => [3, 1, 2]),
             )
+        # a node named by a word with digits is a word, after the numbers
+        @test isequal(
+            JosephsonCircuits.calcspicesortperms(Dict("V" => ["v(out2)", "v(3)", "v(1)", "v(2)"])),
+            Dict("V" => [3, 4, 2, 1]),
+            )
+        # and a leading word of characters of several bytes is read whole
+        @test JosephsonCircuits.parsespicevariable("φ1(5)") == ("φ1", 5)
+        @test JosephsonCircuits.parsespicevariable("αβγ(5)") == ("αβγ", 5)
+        @test JosephsonCircuits.parsespicevariable("αβ1") == ("αβ", 1)
     end
 
     @testset "spice_raw_load" begin

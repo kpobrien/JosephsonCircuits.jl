@@ -158,11 +158,11 @@ end
 @testset "a cache over definitions keyed by Num" begin
     defs = Dict(Lj => 1000.0e-12, Cc => 100.0e-15)
     c = symjpa(50.0, Cc, Lj, 1000.0e-15)
-    cache = hbcache(sym_wp, (4,), sym_src, c, defs; atol = 1e-12)
+    cache = hbcache(sym_wp, (4,), sym_src, c, defs; rtol = 1e-12)
     moved = hbsolve!(cache, (Lj = 900.0e-12,))
     @test cache.converged
     fresh = JosephsonCircuits.hbnlsolve(sym_wp, (4,), sym_src, c,
-        Dict(Lj => 900.0e-12, Cc => 100.0e-15); atol = 1e-12,
+        Dict(Lj => 900.0e-12, Cc => 100.0e-15); rtol = 1e-12,
         keyedarrays = false)
     @test isapprox(vec(collect(moved.nodeflux)), vec(collect(fresh.nodeflux));
         rtol = 1e-8)
@@ -245,11 +245,14 @@ end
 end
 
 @testset "the static stiffness of a symbolic inductance" begin
-    # a symbolic value is taken to provide finite, nonzero stiffness
-    @test isnothing(JosephsonCircuits.checkstaticstiffnessvalues(
-        [:P,:R,:L,:L], Any[1, 50.0, 1e-9, Lj]))
-    @test JosephsonCircuits.calcstaticfluxcomponents(
-        [:P,:R,:L],[2 2 2;1 1 1],Any[1,50.0,Lj],2) == Vector{Int64}[]
+    # a symbolic value is taken to provide finite, nonzero stiffness, and
+    # passes the check of the bound values
+    cc = compile(Circuit([(:p1, 1, 0, Port(1)), (:l, 1, 0, Inductor(1e-9)),
+        (:lj, 1, 0, Inductor(Lj))]))
+    @test isnothing(JosephsonCircuits.checkboundvalues(cc,
+        Any[cc.componentvalues...]))
+    @test isempty(JosephsonCircuits.subnetworks(cc,
+        Any[cc.componentvalues...]).inductive.groups)
 end
 
 @testset "the value handling methods" begin

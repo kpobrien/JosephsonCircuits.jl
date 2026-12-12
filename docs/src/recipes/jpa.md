@@ -105,3 +105,14 @@ small = hbsolve(2pi .* [4.6e9, 4.75e9, 4.9e9], wp, sources,
 @assert maximum(abs.(abs.(small.linearized.CM) .- 1)) < 1e-8
 round.(10 .* log10.(abs2.(small.linearized.S((0,), 1, (0,), 1, :))); digits = 2)
 ```
+
+With the pump off the circuit is linear, and its reflection has a closed
+form, the junction its inductance at zero phase:
+
+```@example jpa
+reflection(w) = (Z = 1/(im*w*Cc) + 1/(im*w*Cj + 1/(im*w*Lj)); (Z - R)/(Z + R))
+wcheck = 2pi .* [4.6e9, 4.75e9, 4.9e9]
+S11 = hblinsolve(wcheck, circuit).S((0,), 1, (0,), 1, :)
+@assert isapprox(S11, reflection.(wcheck); atol = 1e-12)
+(solver = S11, closed = reflection.(wcheck))
+```

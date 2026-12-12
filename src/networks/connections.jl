@@ -1130,10 +1130,11 @@ function cascadeS!(S::AbstractMatrix, Sa::AbstractMatrix, Sb::AbstractMatrix)
 end
 
 """
-    PassiveNetwork(network_name, scattering_parameters; noise = false)
+    PassiveNetwork(network_name, scattering_parameters; noise = false,
+        atol = passivitytolerance(scattering_parameters))
     PassiveNetwork(network_name, scattering_parameters, noise_covariances)
     PassiveNetwork(network_name, scattering_parameters, port_names;
-        noise = false)
+        noise = false, atol = passivitytolerance(scattering_parameters))
     PassiveNetwork(network_name, scattering_parameters, noise_covariances,
         port_names)
 
@@ -1143,8 +1144,19 @@ by default. Without noise covariances, `noise = false` leaves an empty
 array in their place, which [`connectS!`](@ref) and [`solveS!`](@ref)
 replace with the passive covariance `(I - S*S')/2` of the scattering
 parameters `S` as they are when noise is connected, and `noise = true`
-computes that covariance at construction. The `noise` keyword of the
-constructors given noise covariances has no effect.
+computes that covariance at construction. A network with gain has no
+passive covariance and is refused there (see
+[`calc_noise_covariances`](@ref)). The `noise` keyword of the constructors
+given noise covariances has no effect. With `noise = true`, `atol`
+bounds how far below zero the smallest eigenvalue of `I - S*S'` may be
+before the network is refused; it is the `atol` of
+[`ScatteringParameters`](@ref), which holds a block's data passive the
+same way, and defaults to the square root of the machine epsilon of the
+element type (see [`passivitytolerance`](@ref)). Scattering parameters in
+an array of an abstract element type are held as an array of the type
+their entries promote to (see [`narrowed`](@ref)), and with `noise = true`
+integer ones as floating point ones, which hold the half quantum of the
+vacuum (see [`halvingtype`](@ref)).
 """
 struct PassiveNetwork{T,N}
     network_name::T
@@ -1153,12 +1165,16 @@ struct PassiveNetwork{T,N}
     port_names::Vector{Tuple{T, Int}}
 
     # 1. network_name, scattering_parameters
-    function PassiveNetwork(network_name::T, scattering_parameters::N; noise = false) where {T,N}
-        new{T,N}(
+    function PassiveNetwork(network_name::T, scattering_parameters::AbstractArray; noise = false,
+            atol::Real = passivitytolerance(scattering_parameters)) where {T}
+        S = narrowed(scattering_parameters)
+        noise && (S = halvable(S))
+        new{T,typeof(S)}(
             network_name,
-            scattering_parameters,
-            calc_noise_covariances(scattering_parameters;noise = noise),
-            calc_port_names(network_name,scattering_parameters),
+            S,
+            calc_noise_covariances(S; noise = noise,
+                network = lazy"network $(network_name)", atol = atol),
+            calc_port_names(network_name,S),
             )
     end
 
@@ -1173,11 +1189,15 @@ struct PassiveNetwork{T,N}
     end
 
     # 3. network_name, scattering_parameters, port_names
-    function PassiveNetwork(network_name::T, scattering_parameters::N, port_names::Vector{Tuple{T, Int}}; noise = false) where {T,N}
-        new{T,N}(
+    function PassiveNetwork(network_name::T, scattering_parameters::AbstractArray, port_names::Vector{Tuple{T, Int}}; noise = false,
+            atol::Real = passivitytolerance(scattering_parameters)) where {T}
+        S = narrowed(scattering_parameters)
+        noise && (S = halvable(S))
+        new{T,typeof(S)}(
             network_name,
-            scattering_parameters,
-            calc_noise_covariances(scattering_parameters;noise = noise),
+            S,
+            calc_noise_covariances(S; noise = noise,
+                network = lazy"network $(network_name)", atol = atol),
             port_names,
             )
     end
@@ -1194,25 +1214,189 @@ struct PassiveNetwork{T,N}
 end
 
 """
-    calc_noise_covariances(scattering_parameters; noise = true)
+    calc_noise_covariances(scattering_parameters; noise = true,
+        network = "the network",
+        atol = passivitytolerance(scattering_parameters))
 
 Return the noise covariances `(I - S*S')/2` of a passive network at every
 frequency of its scattering parameters `S` (Bosma's theorem), or, with
 `noise = false`, an empty array of their type, which stands for that
 covariance where networks are connected: see [`PassiveNetwork`](@ref).
+A network with gain has no passive covariance: an eigenvalue of
+`I - S*S'` below `-atol` throws an `ArgumentError` naming `network` (see
+[`checkpassivecovariance`](@ref)), and such a network is given with its
+noise covariances instead.
 """
-function calc_noise_covariances(scattering_parameters::AbstractArray;noise = true)
+function calc_noise_covariances(scattering_parameters::AbstractArray;
+        noise = true, network::AbstractString = "the network",
+        atol::Real = passivitytolerance(scattering_parameters))
     if !noise
         # an empty array of the type of the scattering parameters, which
         # `similar` with other dimensions does not give for every array type
         return scattering_parameters[ntuple(i -> 1:0,
             ndims(scattering_parameters))...]
     end
-    noise_covariances = similar(scattering_parameters)
+    noise_covariances = similar(scattering_parameters,
+        halvingtype(eltype(scattering_parameters)))
     for i in CartesianIndices(axes(scattering_parameters)[3:end])
         calcCnoise!(view(noise_covariances,:,:,i),view(scattering_parameters,:,:,i))
     end
+    checkpassivecovariance(noise_covariances, network; atol = atol)
     return noise_covariances
+end
+
+"""
+    narrowed(S::AbstractArray)
+    narrowed(networks::AbstractVector)
+
+The scattering parameters `S` as an array of the type their entries
+promote to, where it is held as an array of an abstract element type, a
+`Matrix{Real}` of numbers say; otherwise `S` itself. For `networks`, the
+networks with the scattering parameters and the covariances given with
+them so converted. A connection then computes in the type of the values
+it holds, and a network is held passive by those values (see
+[`checkpassivecovariance`](@ref)), whatever type of array they came in.
+
+# Examples
+```jldoctest
+julia> JosephsonCircuits.narrowed(Real[0 1; 1 0.5])
+2×2 Matrix{Float64}:
+ 0.0  1.0
+ 1.0  0.5
+```
+"""
+function narrowed(S::AbstractArray)
+    isconcretetype(eltype(S)) && return S
+    T = valuetype(S)
+    return isconcretetype(T) ? convert(AbstractArray{T}, S) : S
+end
+function narrowed(networks::AbstractVector)
+    all(n -> narrowed(n[2]) === n[2], networks) && return networks
+    return [(n[1], narrowed(n[2]), (x isa AbstractArray{<:Number} ?
+        narrowed(x) : x for x in n[3:end])...) for n in networks]
+end
+
+# the type the values of the array `X` promote to: its element type where
+# that is concrete, and otherwise the promotion of the types of its entries,
+# or its element type where it has none
+function valuetype(X::AbstractArray)
+    isconcretetype(eltype(X)) && return eltype(X)
+    T = mapreduce(typeof, promote_type, X; init = Union{})
+    return T === Union{} ? eltype(X) : T
+end
+
+# the type the values of the arrays `arrays` promote to, an empty array
+# having none
+function commonvaluetype(arrays::AbstractVector)
+    E = eltype(eltype(arrays))
+    isconcretetype(E) && return E
+    return mapreduce(X -> isempty(X) ? Union{} : valuetype(X), promote_type,
+        arrays; init = Union{})
+end
+
+"""
+    halvingtype(T::Type)
+
+The element type in which the noise covariance `(I - S*S')/2` of scattering
+parameters of element type `T` is held: `T` where it holds the half of the
+vacuum, a floating point, rational or symbolic type, and the floating point
+type an integer one divides into, `Float64` for `Int` or `Complex{Float64}`
+for `Complex{Int}`. An abstract `T` is kept.
+
+# Examples
+```jldoctest
+julia> JosephsonCircuits.halvingtype(Int8), JosephsonCircuits.halvingtype(Rational{Int}), JosephsonCircuits.halvingtype(Real)
+(Float64, Rational{Int64}, Real)
+```
+"""
+halvingtype(::Type{T}) where {T} =
+    isconcretetype(T) && T <: Number ? typeof(one(T)/2) : T
+
+# the scattering parameters `S`, or those of each network of `networks`
+# and the covariances given with them, in the type of `halvingtype`, so
+# that a connection with noise computes and holds its covariances there;
+# the arrays are returned as they are where that is their own type
+halvable(S::AbstractArray) = halvingtype(eltype(S)) === eltype(S) ? S :
+    convert(AbstractArray{halvingtype(eltype(S))}, S)
+function halvable(networks::AbstractVector)
+    all(n -> halvable(n[2]) === n[2], networks) && return networks
+    return [(n[1], halvable(n[2]), (x isa AbstractArray{<:Number} ?
+        halvable(x) : x for x in n[3:end])...) for n in networks]
+end
+
+"""
+    passivitytolerance(S::AbstractArray)
+    passivitytolerance(T::Type)
+
+The default tolerance `atol` to which the scattering parameters `S`, or
+those of element type `T`, of a network given without noise covariances
+are held passive: the square root of the machine epsilon of a floating
+point type, and zero for others, exact and symbolic ones say (see
+[`checkpassivecovariance`](@ref)). That of `S` is that of the type its
+values promote to, which it is held in (see [`narrowed`](@ref)), so that
+a `Matrix{Number}` of complex floating point numbers has the tolerance
+of a `Matrix{ComplexF64}`.
+"""
+passivitytolerance(S::AbstractArray) = passivitytolerance(valuetype(S))
+passivitytolerance(::Type{T}) where {T<:Union{AbstractFloat,Complex{<:AbstractFloat}}} =
+    sqrt(eps(real(T)))
+passivitytolerance(::Type) = 0.0
+
+# the exact numbers, whose passivity is decided by their values
+const ExactNumber = Union{Integer,Rational,Complex{<:Integer},Complex{<:Rational}}
+
+# the numbers whose passivity is compared, by their double precision values
+const ComparableNumber = Union{AbstractFloat,Complex{<:AbstractFloat},ExactNumber}
+
+"""
+    checkpassivecovariance(C, network; atol = passivitytolerance(C))
+
+Throw an `ArgumentError` naming `network` where, at a frequency, `I - S*S'`,
+twice the passive covariances `C = (I - S*S')/2` of its scattering
+parameters `S`, is not positive semidefinite to `atol` of the scale of
+each port, `max(1, sum_l |S[p,l]|^2)` (see [`passivitymet!`](@ref)): the
+network then emits more power than reaches it for some input, in a
+combination of its ports if not from one of them, so it has gain, and `C`
+is not a covariance. This is the passivity a
+[`ScatteringParameters`](@ref) block is held to. The default tolerance,
+the square root of the machine epsilon of the element type (see
+[`passivitytolerance`](@ref)), is well above the rounding of a lossless
+network. The verdict is a Cholesky factorization in double precision,
+whose pivots are resolved to the rounding of each port's terms. Exact
+numbers, integer and rational ones, are compared as their double
+precision values, to that rounding; covariances of other numbers,
+symbolic ones say, which have no value to compare, are not. The entries
+of an array of an abstract element type, a `Matrix{Real}` say, are
+compared where they are such numbers.
+"""
+function checkpassivecovariance(C::AbstractArray, network::AbstractString;
+        atol::Real = passivitytolerance(C))
+    # numbers which have no value to compare, symbolic ones say, are not
+    # compared; those of an array of an abstract element type are compared
+    # by their values
+    eltype(C) <: ComparableNumber ||
+        (!isconcretetype(eltype(C)) && all(x -> x isa ComparableNumber, C)) ||
+        return nothing
+    n = size(C, 1)
+    # a network without ports has nothing to hold passive
+    n == 0 && return nothing
+    # twice the Hermitian part of `C` at a frequency, in double precision
+    K = Vector{Complex{Float64}}(undef, n*n)
+    for i in CartesianIndices(axes(C)[3:end])
+        finite = true
+        for b in 1:n, a in b:n
+            k = Complex{Float64}(C[a, b, i] + conj(C[b, a, i]))
+            K[(b-1)*n + a] = k
+            finite &= isfinite(k)
+        end
+        # an entry which is not finite is refused as gain is
+        finite && psdcholesky!(K, 0, n, atol) && continue
+        at = isempty(Tuple(i)) ? "" : lazy" at frequency index $(Tuple(i))"
+        H = [Complex{Float64}(C[a, b, i] + conj(C[b, a, i])) for a in 1:n, b in 1:n]
+        margin = finite ? scaledmargin(H, [max(1.0, 1 - real(H[p, p])) for p in 1:n]) : NaN
+        throw(ArgumentError(lazy"The scattering parameters of $(network) have gain$(at): the smallest eigenvalue of I - S*S', each port in units of its own scale, is $(margin), below -$(atol), so its passive noise covariance (I - S*S')/2 is not a covariance. Give the network with its noise covariances, (name, S, C), which are zero for a lossless parametric amplifier given with its idler modes."))
+    end
+    return nothing
 end
 
 # a noise covariance left empty, which stands for the passive covariance of
@@ -1222,9 +1406,12 @@ isdefaultcovariance(C::AbstractArray) = ndims(C) > 0 && all(iszero, size(C))
 # the noise covariances of the networks, with each empty one, that of a
 # network given without noise covariances, computed from the network's
 # scattering parameters as they are now, once for networks which share
-# their scattering parameters
+# their scattering parameters, and held passive to `atol`. A network
+# refused for gain is named by `names[i]` where the caller knows the names,
+# and otherwise by its position; the splitters after the networks named
+# carry their covariances.
 function passivecovariances(scattering_parameters::AbstractVector,
-        noise_covariances::AbstractVector)
+        noise_covariances::AbstractVector, names = nothing; atol::Real)
     covariances = copy(noise_covariances)
     computed = IdDict{Any,Int}()
     for i in eachindex(covariances)
@@ -1232,7 +1419,10 @@ function passivecovariances(scattering_parameters::AbstractVector,
         S = scattering_parameters[i]
         j = get(computed, S, 0)
         if j == 0
-            covariances[i] = calc_noise_covariances(S)
+            network = isnothing(names) || !checkbounds(Bool, names, i) ?
+                lazy"the network at position $(i)" : lazy"network $(names[i])"
+            covariances[i] = calc_noise_covariances(S; network = network,
+                atol = atol)
             computed[S] = i
         else
             covariances[i] = covariances[j]
@@ -1918,7 +2108,8 @@ end
 """
     connectS!(plan::ConnectionPlan, scattering_parameters::AbstractVector,
         noise_covariances::AbstractVector; noise::Bool = false,
-        nbatches::Int = Base.Threads.nthreads())
+        nbatches::Int = Base.Threads.nthreads(),
+        atol = passivitytolerance(first(scattering_parameters)))
 
 Apply the merges of the [`ConnectionPlan`](@ref) `plan` to the networks of
 scattering parameters `scattering_parameters` and noise covariances
@@ -1929,7 +2120,18 @@ connections join. The networks must have the numbers of ports the plan was
 made for. The noise covariances are propagated only when `noise = true`,
 and those of the networks given without covariances are then computed from
 their scattering parameters at each call, so the scattering parameter
-arrays of the networks can be updated in place between calls.
+arrays of the networks can be updated in place, or replaced, between
+calls; a network with gain has no such covariance and is refused, named by
+its position. At each call the arrays are taken as arrays of the type
+their values promote to, as [`connectS`](@ref) takes them (see
+[`narrowed`](@ref)), and with `noise = true` in the floating point type
+which holds the half quantum of the vacuum where they hold integers (see
+[`halvingtype`](@ref)).
+`atol` bounds how far below zero the smallest eigenvalue of `I - S*S'`
+of such a network may be before it is refused; it is the `atol`
+of [`ScatteringParameters`](@ref), which holds a block's data passive the
+same way, and defaults to the square root of the machine epsilon of the
+element type (see [`checkpassivecovariance`](@ref)).
 
 # Examples
 ```jldoctest
@@ -1944,23 +2146,48 @@ JosephsonCircuits.connectS!(init...)
 """
 function connectS!(plan::ConnectionPlan, scattering_parameters::AbstractVector,
     noise_covariances::AbstractVector; noise::Bool = false,
-    nbatches::Int = Base.Threads.nthreads())
+    nbatches::Int = Base.Threads.nthreads(),
+    atol::Real = passivitytolerance(first(scattering_parameters)))
 
     nports = [size(S, 1) for S in scattering_parameters]
     if nports != plan.nports
         throw(DimensionMismatch(lazy"The connection plan is for networks of $(plan.nports) ports, not $(nports)."))
     end
-    # the networks' arrays as the `Array`s the connections make: an `Array`
-    # as it is, never modified, and another array type, a `KeyedArray` say,
-    # as an `Array` of its values, taken at each call so that the networks
-    # can be updated in place between calls
-    S = [convert(Array, X) for X in scattering_parameters]
-    C = [convert(Array, X) for X in noise_covariances]
+    S, C = connectionarrays(scattering_parameters, noise_covariances, noise)
     # the passive covariances of networks given without noise covariances
     # are computed now, from their scattering parameters as they are
     if noise
-        C = passivecovariances(S, C)
+        C = passivecovariances(S, C; atol = atol)
     end
+    return mergenetworks!(plan, S, C, noise, nbatches)
+end
+
+# the networks' arrays as the `Array`s the connections make, all of the
+# type their values promote to, with `noise` together with the covariances
+# given and in the type which holds the half quantum of the vacuum (see
+# `halvingtype`): an `Array` of that type as it is, never modified, and
+# another array, a `KeyedArray` or a `Matrix{Real}` say, as an `Array` of
+# its values, taken at each call so that the networks can be updated in
+# place, or replaced, between calls
+function connectionarrays(scattering_parameters::AbstractVector,
+        noise_covariances::AbstractVector, noise::Bool)
+    V = commonvaluetype(scattering_parameters)
+    T = noise ? halvingtype(promote_type(V, commonvaluetype(noise_covariances))) : V
+    if !isconcretetype(T)
+        return [convert(Array, X) for X in scattering_parameters],
+            [convert(Array, X) for X in noise_covariances]
+    end
+    S = [convert(Array{T}, X) for X in scattering_parameters]
+    # without noise the covariances are not read, and are left as they are
+    C = noise ? [convert(Array{T}, X) for X in noise_covariances] :
+        [convert(Array, X) for X in noise_covariances]
+    return S, C
+end
+
+# the merges of the plan `plan` applied to the networks of the arrays `S`
+# and `C`, which `connectS!` returns
+function mergenetworks!(plan::ConnectionPlan, S::AbstractVector,
+        C::AbstractVector, noise::Bool, nbatches::Int)
     # the arrays the merges of two networks make, which once merged in turn
     # are spare, kept by their numbers of ports for a later merge of two
     # networks to write over. A network joined to itself is merged into a
@@ -2015,7 +2242,8 @@ end
 """
     connectS(networks, connections; small_splitters::Bool = true,
         noise::Bool = false, Nmodes::Integer = 1,
-        nbatches::Int = Base.Threads.nthreads())
+        nbatches::Int = Base.Threads.nthreads(),
+        atol = passivitytolerance(networks[1][2]))
 
 Return the networks and ports resulting from connecting the networks in
 `networks` according to the connections in `connections`. `networks` is a
@@ -2032,17 +2260,31 @@ ports to connect, or a vector of pairwise connections
 "network2name",1,2)]. The scattering parameters of all the networks are
 arrays of one type, such as `Array`s, and the connections work on
 `Array`s of their values; as for [`solveS`](@ref), wrapped arrays such as
-`KeyedArray`s are taken when no connection joins more than two ports. A
+`KeyedArray`s are taken when no connection joins more than two ports. An
+array of an abstract element type, a `Matrix{Real}` say, is taken as one
+of the type its entries promote to (see [`narrowed`](@ref)), and with
+`noise = true` one of integers as one of the floating point type which
+holds the half quantum of the vacuum (see [`halvingtype`](@ref)). A
 noise covariance of another array type than the scattering parameters of
 its network, a real `Matrix` for complex ones say, is taken as one of
-theirs.
+theirs. A given covariance is connected as it is: it is not held to the
+commutation relations of its scattering parameters, so the covariance of
+an amplifier is the user's to form, in the convention of their choosing
+(the half quantum of [`hblinsolve`](@ref) for its `Cnoise`, with the
+idler modes it has). [`hblinsolve`](@ref) and [`hbsolve`](@ref) hold a
+block's stated noise to the commutation relations.
 
 The ports joined by a connection must share one real reference impedance.
 This function supports connections between more than two ports by
 automatically adding splitters, ideal lossless junctions for that
 impedance (see [`S_splitter!`](@ref)). With `noise = true` the noise covariance
 matrices are connected as well, the passive covariance `(I - S S')/2` being
-used for a network given without one; with `Nmodes > 1` the scattering
+used for a network given without one and a network with gain refused there,
+by name; `atol` bounds how far below zero the smallest eigenvalue of
+`I - S S'` of such a network may be before it is refused, the `atol`
+of [`ScatteringParameters`](@ref), which holds a block's data passive the
+same way, by default the square root of the machine epsilon of the element
+type (see [`checkpassivecovariance`](@ref)). With `Nmodes > 1` the scattering
 matrices are multi-mode and `connections` names physical ports, each
 expanded to its `Nmodes` modes (see [`add_modes`](@ref)). The frequencies
 are split into `nbatches` batches run on threads when there are more of
@@ -2080,10 +2322,20 @@ JosephsonCircuits.connectS(networks,connections)
 """
 function connectS(networks, connections; noise::Bool = false,
     small_splitters::Bool = true, Nmodes::Integer = 1,
-    nbatches::Int = Base.Threads.nthreads())
-    init = connectS_initialize(networks,connections;
+    nbatches::Int = Base.Threads.nthreads(),
+    atol::Real = passivitytolerance(networks[1][2]))
+    # an integer network's noise is computed in a type holding its halves
+    networks = noise ? halvable(narrowed(networks)) : narrowed(networks)
+    plan, S, C = connectS_initialize(networks,connections;
         small_splitters = small_splitters, Nmodes = Nmodes)
-    return connectS!(init...;noise = noise, nbatches = nbatches)
+    # the passive covariances are computed here, where the names of the
+    # networks are known to name one refused for gain
+    if noise
+        C = passivecovariances(S, C, [network[1] for network in networks];
+            atol = atol)
+    end
+    return connectS!(plan, S, C; noise = noise, nbatches = nbatches,
+        atol = atol)
 end
 
 """
@@ -2095,7 +2347,7 @@ Return the indices of the internal ports `porti_indices`, the external ports
 networks' scattering parameters and noise covariances, the connection
 matrix `gamma`, the sparse matrix `Sindices` of the indices into the
 networks' arrays of its entries, and a sparse matrix `S` of that
-structure with its values unset. `S` holds the networks' scattering
+structure with zero values. `S` holds the networks' scattering
 parameters at one frequency as a block diagonal matrix.
 
 # References
@@ -2215,16 +2467,20 @@ function parse_connections_sparse(networks::AbstractVector{PassiveNetwork{T,N}},
     # same coordinates
     Sindices = sparse(Iindices,Jindices,Vindices,m,m,error)
 
-    # compute an empty block diagonal scattering parameter matrix to be
+    # compute a block diagonal scattering parameter matrix of zeros to be
     # populated later. we can reuse the sparsity structure from Sindices.
-    S = SparseMatrixCSC(Sindices.m,Sindices.n,copy(Sindices.colptr),copy(Sindices.rowval),Vector{eltype(N)}(undef,M))
+    # its values are zeros rather than unset, because the blocks sliced
+    # from it before the networks' values are copied in read them, and a
+    # value of an element type which is not a bits type, a `BigFloat` or
+    # one of an abstract type, does not exist until it is assigned
+    S = SparseMatrixCSC(Sindices.m,Sindices.n,copy(Sindices.colptr),copy(Sindices.rowval),zeros(eltype(N),M))
 
     return porti_indices, porte_indices, ports, scattering_parameters, noise_covariances, gamma, Sindices, S
 end
 
 """
     solveS_initialize(networks, connections; small_splitters = true,
-        noise = false, factorization = KLUfactorization(),
+        noise = false, factorization = KLUFactorization(),
         internal_ports = false, Nmodes = 1,
         nbatches = Base.Threads.nthreads())
 
@@ -2232,26 +2488,42 @@ Build the arrays [`solveS!`](@ref) works on, from the same arguments as
 [`solveS`](@ref): the external and internal port lists and scattering and
 covariance outputs, the connection matrix `gammaii` with the index maps
 into the networks' matrices, the networks' scattering parameters and
-noise covariances, and the fill reducing ordering of the connection
-matrix. Returned as a tuple to be splatted into `solveS!`.
+noise covariances, as the arrays they were given in, and the fill
+reducing ordering of the connection matrix. Returned as a tuple to be
+splatted into `solveS!`.
 """
 function solveS_initialize(networks::AbstractVector,
         connections::AbstractVector; small_splitters::Bool = true,
-        noise::Bool = false, factorization = KLUfactorization(),
+        noise::Bool = false, factorization = KLUFactorization(),
         internal_ports::Bool = false, Nmodes::Integer = 1,
         nbatches::Integer = Base.Threads.nthreads())
 
-    networks_flat, connections_flat = flattennetworks(networks, connections;
+    # the plan is made for the type the networks' values promote to, and
+    # with noise one which holds the half quantum (an integer network's
+    # noise is computed in a type holding its halves)
+    held = noise ? halvable(narrowed(networks)) : narrowed(networks)
+    networks_flat, connections_flat = flattennetworks(held, connections;
         small_splitters = small_splitters, Nmodes = Nmodes)
-
-    return solveS_initialize(networks_flat, connections_flat;
+    init = solveS_initialize(networks_flat, connections_flat;
         noise = noise, factorization = factorization,
         internal_ports = internal_ports, nbatches = nbatches)
+    held === networks && return init
+
+    # but holds the arrays the networks were given in, which solveS! takes
+    # by their values at every call, so that an update in place is seen
+    given = IdDict{Any,Any}()
+    for (h, n) in zip(held, networks), k in 2:length(n)
+        n[k] isa AbstractArray{<:Number} && (given[h[k]] = n[k])
+    end
+    k = length(init) - 6
+    return Base.setindex(Base.setindex(init,
+        [get(given, X, X) for X in init[k]], k),
+        [get(given, X, X) for X in init[k + 1]], k + 1)
 end
 
 function solveS_initialize(networks::AbstractVector{PassiveNetwork{T,N}},
         connections::AbstractVector{Tuple{T,T,Int,Int}};
-        noise::Bool = false, factorization = KLUfactorization(),
+        noise::Bool = false, factorization = KLUFactorization(),
         internal_ports::Bool = false,
         nbatches::Integer = Base.Threads.nthreads()) where {T,N}
 
@@ -2520,7 +2792,8 @@ end
     solveS!(Se, Si, Ce, Ci, portse, portsi, gammaii, See, Sei, Sie, Sii,
         See_indices, Sei_indices, Sie_indices, Sii_indices, gammaii_indexmap,
         Sii_indexmap, scattering_parameters, noise_covariances, nbatches,
-        factorization, internal_ports, noise, ordering)
+        factorization, internal_ports, noise, ordering;
+        atol = passivitytolerance(first(scattering_parameters)))
 
 In place version of [`solveS`](@ref), taking the arrays returned by
 [`solveS_initialize`](@ref), which it is meant to be called with as
@@ -2528,10 +2801,22 @@ In place version of [`solveS`](@ref), taking the arrays returned by
 connection matrix, chosen once by `solveS_initialize` (see
 [`fillordering`](@ref)), which every batch's factorization takes. It
 allows a network connection to be updated in place: change the arrays referenced by `networks`, then recompute the scattering
-parameters of the connected system. With noise, the passive covariances of
-the networks given without covariances are computed from their scattering
-parameters at each call. The arrays returned are those of the tuple, which
-the next call overwrites: copy a result to keep it.
+parameters of the connected system. The tuple holds those arrays, of
+whatever type, and so do arrays given in place of its arrays: at each
+call, those which hold numbers of another type than the results, a
+`Matrix{Real}`, integers or another precision say, are taken as arrays of
+their values in the element type of the results. With noise, the passive
+covariances of the networks given without covariances are computed at
+each call from the values of their scattering parameters, in the type
+those promote to (see [`narrowed`](@ref)), so that a network is held
+passive in its own precision, and a network with gain is refused, named
+by its position. `atol` bounds how far below zero the smallest
+eigenvalue of `I - S*S'` of such a network may be before it is refused,
+the `atol`
+of [`ScatteringParameters`](@ref), which holds a block's data passive the
+same way, by default the square root of the machine epsilon of the element
+type (see [`checkpassivecovariance`](@ref)). The arrays returned are those
+of the tuple, which the next call overwrites: copy a result to keep it.
 
 # Examples
 ```jldoctest
@@ -2552,7 +2837,8 @@ in IEEE Transactions on Microwave Theory and Techniques, vol. 22, no. 3, pp.
 function solveS!(Se, Si, Ce, Ci, portse, portsi, gammaii, See, Sei, Sie, Sii,
     See_indices, Sei_indices, Sie_indices, Sii_indices, gammaii_indexmap,
     Sii_indexmap, scattering_parameters, noise_covariances, nbatches,
-    factorization, internal_ports, noise, ordering)
+    factorization, internal_ports, noise, ordering;
+    atol::Real = passivitytolerance(first(scattering_parameters)))
 
     # solve the linear system for the specified frequencies. the response for
     # each frequency is independent, so the frequencies are split into
@@ -2560,9 +2846,14 @@ function solveS!(Se, Si, Ce, Ci, portse, portsi, gammaii, See, Sei, Sie, Sii,
     # and arrays across its frequencies
     indices = CartesianIndices(axes(scattering_parameters[1])[3:end])
     # the passive covariances of networks given without noise covariances
-    # are computed now, from their scattering parameters as they are
-    covariances = noise ? passivecovariances(scattering_parameters,
-        noise_covariances) : noise_covariances
+    # are computed now, from the values of their scattering parameters as
+    # they are, in the type those promote to, before they are taken in the
+    # element type of the results; the networks' arrays are taken in that
+    # type, as arrays of their values where they are of another
+    covariances = valuesin(eltype(Se), noise ? passivecovariances(
+        [halvable(narrowed(S)) for S in scattering_parameters],
+        valuesin(eltype(Se), noise_covariances); atol = atol) : noise_covariances)
+    scattering_parameters = valuesin(eltype(Se), scattering_parameters)
     # fewer than one batch is one batch, as for the connections
     runchunks(batchviews(indices, cld(length(indices), max(nbatches, 1)))) do _, batch
         solveS_inner!(Se, Si, Ce, Ci, gammaii, See, Sei, Sie, Sii,
@@ -2578,11 +2869,18 @@ function solveS!(Se, Si, Ce, Ci, portse, portsi, gammaii, See, Sei, Sie, Sii,
     end
 end
 
+# the arrays `arrays`, each as it is where it holds numbers of type `T` and
+# otherwise as an `Array` of its values in that type
+valuesin(::Type{T}, arrays::AbstractVector{<:AbstractArray{T}}) where {T} = arrays
+valuesin(::Type{T}, arrays::AbstractVector) where {T} =
+    [X isa AbstractArray{T} ? X : convert(Array{T}, X) for X in arrays]
+
 """
     solveS(networks, connections; small_splitters::Bool = true,
-        noise::Bool = false, factorization = KLUfactorization(),
+        noise::Bool = false, factorization = JosephsonCircuits.KLUFactorization(),
         internal_ports::Bool = false, Nmodes::Integer = 1,
-        nbatches::Integer = Base.Threads.nthreads())
+        nbatches::Integer = Base.Threads.nthreads(),
+        atol = passivitytolerance(networks[1][2]))
 
 Perform the connections between the networks in `networks` specified by the
 vector of vectors of tuples `connections` by solving one sparse linear
@@ -2601,7 +2899,11 @@ a connection of more than two ports is an ideal lossless junction for it
     `Array`s; views of arrays are not supported. Other wrapped arrays, such
     as `KeyedArray`s, are supported only when no connection joins more than
     two ports, since the splitter of such a junction is built as an
-    `Array`.
+    `Array`. An array of an abstract element type, a `Matrix{Real}` say,
+    is taken as one of the type its entries promote to (see
+    [`narrowed`](@ref)), and with `noise = true` one of integers as one of
+    the floating point type which holds the half quantum of the vacuum
+    (see [`halvingtype`](@ref)).
 - `connections`: a vector of vectors of tuples of networks names and ports
     such as [[("S1",1),("S2",2)]] or [[("network1name",1),("network2name",2)]]
     where network1 and network2 are the two networks being connected and 1
@@ -2615,15 +2917,22 @@ a connection of more than two ports is an ideal lossless junction for it
     splitter and connect the components to it.
 - `noise::Bool = false`: also connect the noise covariance matrices of the
     networks. A network given as `(name, S)` gets the passive covariance
-    `(I - S S')/2`; one given as `(name, S, C)` uses `C`, taken as an array
-    of the type of `S` if it is of another, a real `Matrix` for a complex
-    `S` say.
-- `factorization = KLUfactorization()`: the sparse factorization of the
-    connection system; [`LUfactorization`](@ref) is another good choice.
+    `(I - S S')/2`, and is refused if it has gain, which a passive
+    covariance cannot describe (see [`checkpassivecovariance`](@ref)); one
+    given as `(name, S, C)` uses `C`, taken as an array of the type of `S`
+    if it is of another, a real `Matrix` for a complex `S` say. `C` is
+    connected as it is, not held to the commutation relations of `S`:
+    the covariance of an amplifier is the user's to form, in the
+    convention of their choosing, its added noise, zero for a lossless
+    parametric amplifier given with its idler modes.
+    [`hblinsolve`](@ref) and [`hbsolve`](@ref) hold a block's stated
+    noise to the commutation relations.
+- `factorization = JosephsonCircuits.KLUFactorization()`: the sparse factorization of the
+    connection system; [`LUFactorization`](@ref) is another good choice.
     The connection system is singular when the connections close a
     lossless loop of zero length, such as two ports of a lossless junction
     joined to each other, which [`connectS`](@ref) resolves;
-    [`QRfactorization`](@ref) solves such a system. Near it, as for a
+    [`QRFactorization`](@ref) solves such a system. Near it, as for a
     resonator between nearly lossless mirrors, both `solveS` and
     `connectS` lose accuracy as the machine epsilon over the distance to
     singularity, the noise covariances as well as the scattering
@@ -2638,6 +2947,12 @@ a connection of more than two ports is an ideal lossless junction for it
 - `nbatches::Integer = Base.Threads.nthreads()`: the number of batches to run
     on threads, one or fewer being one. Defaults to the number of threads
     with which Julia was launched.
+- `atol = passivitytolerance(networks[1][2])`: how far below zero the
+    smallest eigenvalue of `I - S S'` of a network given without noise
+    covariances may be before it is refused with `noise = true`;
+    the `atol` of [`ScatteringParameters`](@ref), which holds a block's
+    data passive the same way, by default the square root of the machine
+    epsilon of the element type (see [`checkpassivecovariance`](@ref)).
 
 # Returns
 A named tuple of:
@@ -2681,15 +2996,25 @@ in IEEE Transactions on Microwave Theory and Techniques, vol. 22, no. 3, pp.
 """
 function solveS(networks::AbstractVector, connections::AbstractVector;
     small_splitters::Bool = true, noise::Bool = false,
-    factorization = KLUfactorization(), internal_ports::Bool = false,
-    Nmodes::Integer = 1, nbatches::Integer = Base.Threads.nthreads())
+    factorization = KLUFactorization(), internal_ports::Bool = false,
+    Nmodes::Integer = 1, nbatches::Integer = Base.Threads.nthreads(),
+    atol::Real = passivitytolerance(networks[1][2]))
 
     init = solveS_initialize(networks,connections;
         noise = noise, small_splitters = small_splitters,
         factorization = factorization, internal_ports = internal_ports,
         Nmodes = Nmodes, nbatches = nbatches)
 
-    return solveS!(init...)
+    # the passive covariances are computed here, where the names of the
+    # networks are known to name one refused for gain; the networks'
+    # scattering parameters and covariances are the seventh and sixth
+    # arguments of solveS! from its last
+    if noise
+        k = length(init) - 5
+        init = Base.setindex(init, passivecovariances(init[k-1], init[k],
+            [network[1] for network in networks]; atol = atol), k)
+    end
+    return solveS!(init...; atol = atol)
 end
 
 # === the 2 by 2 solves of a connection ===

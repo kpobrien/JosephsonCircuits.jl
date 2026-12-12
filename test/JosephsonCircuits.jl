@@ -59,8 +59,23 @@ end
              Net("0", [("P1",2), ("Lj1",2), ("C2",2), Ground])])
         ref = hbsolve(2*pi*(4.5:0.5:5.0)*1e9, (2*pi*4.75001*1e9,),
             [(mode=(1,),port=1,current=0.00565e-6)], (2,), (4,), circuit;
-            atol = 1e-12)
+            rtol = 1e-12)
         @test JosephsonCircuits.compare(ref, JosephsonCircuits.warmup())
+        # on a host reporting 300 MB free, below the 1 GiB margin, as a
+        # platform counting only the pages nothing holds can: the margin
+        # takes half, so the workload's sweeps run, and a default sweep in
+        # two batches gives KLU's scattering parameters
+        JosephsonCircuits.hostfreememory[] = 300*2^20
+        try
+            @test JosephsonCircuits.compare(ref, JosephsonCircuits.warmup())
+            @test JosephsonCircuits.warmuptwotone().nonlinear.solverinfo.converged
+            ws = 2*pi*(4.5:0.5:5.0)*1e9
+            S = hblinsolve(ws, circuit; nbatches = 2, keyedarrays = false).S
+            @test S ≈ hblinsolve(ws, circuit; nbatches = 2, keyedarrays = false,
+                factorization = JosephsonCircuits.KLUFactorization()).S
+        finally
+            JosephsonCircuits.hostfreememory[] = 0
+        end
     end
 
     @testset verbose=true "warmupcompile" begin
@@ -78,7 +93,7 @@ end
     end
 
     @testset verbose=true "warmupnumericmatrices" begin
-        out1 = JosephsonCircuits.CircuitMatrices(sparse([1, 2, 1, 2], [1, 1, 2, 2], [1.0e-13, -1.0e-13, -1.0e-13, 1.1e-12], 2, 2), sparse([1], [1], [0.02], 2, 2), sparsevec(Int64[], Float64[], 2), sparsevec([2], [1.0e-9], 2), sparsevec([2], [1.0e-9], 2), sparse(Int64[], Int64[], Float64[], 2, 2), sparse(Int64[], Int64[], Float64[], 2, 2), sparse([1, 2], [1, 2], [1, 1], 2, 2), [1], [1], [50.0], [2], 1.0e-9, [50.0, 50.0, 1.0e-13, 1.0e-9, 1.0e-12])
+        out1 = JosephsonCircuits.CircuitMatrices(sparse([1, 2, 1, 2], [1, 1, 2, 2], [1.0e-13, -1.0e-13, -1.0e-13, 1.1e-12], 2, 2), sparse([1], [1], [0.02], 2, 2), sparsevec(Int64[], Float64[], 2), sparsevec([2], [1.0e-9], 2), sparsevec([2], [1.0e-9], 2), sparse(Int64[], Int64[], Float64[], 0, 0), Int64[], sparse(Int64[], Int64[], Float64[], 2, 2), sparse([1, 2], [1, 2], [1, 1], 2, 2), [1], [1], [50.0], [2], 1.0e-9, [50.0, 50.0, 1.0e-13, 1.0e-9, 1.0e-12])
         out2 = warmupnumericmatrices()
         @test JosephsonCircuits.compare(out1,out2)
 

@@ -8,7 +8,7 @@ using Test
 
     @testset "hbsolve-hbnlsolve comparison" begin
 
-        atol = 5e-17
+        rtol = 5e-17
 
         circuit, jpadefs = testjpacircuit()
 
@@ -27,7 +27,7 @@ using Test
             Npumpharmonics = (6,)
             Nmodulationharmonics = (6,)
             sol1 = hbsolve(ws, (wp,), sources, Nmodulationharmonics,
-                Npumpharmonics, circuit, circuitdefs, atol = atol)
+                Npumpharmonics, circuit, circuitdefs, rtol = rtol)
             S1ss = sol1.linearized.S((0,),1,(0,),1,1)
             S1is = sol1.linearized.S((-2,),1,(0,),1,1)
 
@@ -35,7 +35,7 @@ using Test
             w = (wp,ws)
             Nharmonics = (6,6)
             sources = [(mode=(1,0),port=1,current=Ip),(mode=(0,1),port=1,current=Is)]
-            sol2 = hbnlsolve(w, Nharmonics, sources, circuit, circuitdefs, atol = atol)
+            sol2 = hbnlsolve(w, Nharmonics, sources, circuit, circuitdefs, rtol = rtol)
             S2ss = sol2.S((0,1),1,(0,1),1)
             S2is = sol2.S((2,-1),1,(0,1),1)
 
@@ -43,7 +43,7 @@ using Test
             w = (ws,wp)
             Nharmonics = (6,6)
             sources = [(mode=(0,1),port=1,current=Ip),(mode=(1,0),port=1,current=Is)]
-            sol3 = hbnlsolve(w, Nharmonics, sources, circuit, circuitdefs, atol = atol)
+            sol3 = hbnlsolve(w, Nharmonics, sources, circuit, circuitdefs, rtol = rtol)
             S3ss = sol3.S((1,0),1,(1,0),1)
             S3is = sol3.S((1,-2),1,(1,0),1)
 
@@ -60,6 +60,27 @@ using Test
 
     end
 
+    # the default pump solve, whose preconditioner factorizes in single
+    # precision, against Newton's method with exact KLU steps: within the
+    # `1e-5` the documentation of `Automatic` states for scattering
+    # parameters near the pump limit, at the operating point of the
+    # documentation's JPA (13 dB) and at a stronger pump near its limit
+    # (27 dB)
+    @testset "the default pump solve within its documented accuracy" begin
+        circuit, jpadefs = testjpacircuit()
+        ws = 2pi .* (4.7:0.05:4.8) .* 1e9
+        for Ip in (0.00565e-6, 1.02*0.00565e-6)
+            src = [(mode = (1,), port = 1, current = Ip)]
+            d = hbsolve(ws, (2pi*4.75001e9,), src, (8,), (16,), circuit, jpadefs;
+                keyedarrays = false)
+            e = hbsolve(ws, (2pi*4.75001e9,), src, (8,), (16,), circuit, jpadefs;
+                keyedarrays = false, method = Newton())
+            @test d.nonlinear.solverinfo.converged && e.nonlinear.solverinfo.converged
+            S, Se = d.linearized.S, e.linearized.S
+            @test maximum(abs.(S .- Se)) <= 1e-5*maximum(abs.(Se))
+        end
+    end
+
     @testset "uncommon options give the same numbers" begin
 
         circuit, circuitdefs = testjpacircuit()
@@ -68,13 +89,13 @@ using Test
         sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
         base = hbsolve(ws, wp, sources, (8,), (16,), circuit, circuitdefs;
-            atol = 1e-12, returnnodeflux = true, returnvoltage = true,
+            rtol = 1e-12, returnnodeflux = true, returnvoltage = true,
             keyedarrays = false)
         # four batches and every output flag the other way round must give
         # the same numbers where both computed them, and nothing where they
         # were not asked for
         other = hbsolve(ws, wp, sources, (8,), (16,), circuit, circuitdefs;
-            atol = 1e-12, returnS = false,
+            rtol = 1e-12, returnS = false,
             returnSnoise = true, returnQE = false, returnnodeflux = true,
             returnnodefluxadjoint = true, returnCM = false,
             returnvoltage = true, returnvoltageadjoint = true,
@@ -140,9 +161,10 @@ using Test
             circuit,circuitdefs;dc=true,odd=true,even=false,
             x0 = out1.nodeflux[:]);
         @test isapprox(out1.nodeflux[:],out2.nodeflux[:])
-        # it starts at the point it was handed, which is converged already
+        # it starts at the point it was handed, which meets the tolerance,
+        # and the one step from it shows it a root
         @test out2.solverinfo.initialresidual < 1e-8
-        @test out2.solverinfo.stages[end].iterations == 0
+        @test out2.solverinfo.stages[end].iterations == 1
     end
 
 
@@ -275,9 +297,8 @@ using Test
     end
 
     @testset "a relative tolerance with and without gauge rows" begin
-        # the Kirchhoff check of the accepted point holds it to the
-        # tolerance the solve stopped at, so a solve which meets `rtol` is
-        # converged whether or not a zero frequency mode adds gauge rows
+        # a solve which meets `rtol` is converged whether or not a zero
+        # frequency mode adds gauge rows
         circuit, defs = testjpacircuit()
         src = [(mode = (1,), port = 1, current = 1e-8)]
         for dc in (false, true)
@@ -418,6 +439,31 @@ using Test
 
     end
 
+    @testset "a port source drives the port's first terminal" begin
+        # a direct current into a floating port between the junction's node
+        # and an inductor to ground, beside a current source of the same
+        # current into the junction's node: the junction carries both or
+        # neither as the port is written, and the inductor returns the
+        # port's current, whether the other node sorts after the junction's
+        # or before it
+        phi0 = JosephsonCircuits.phi0
+        Lj, L, I = 1e-9, 1e-9, 100e-9
+        for other in (:z, Symbol("0b")), terminals in ((:a, other), (other, :a))
+            c = Circuit([(:p, terminals..., Port(1)),
+                (:ib, 0, :a, CurrentSource(I)),
+                (:j, :a, 0, JosephsonJunction(Lj)),
+                (:l, other, 0, Inductor(L)), (:c, :a, 0, Capacitor(1e-12))])
+            nl = hbnlsolve((2pi*5e9,), (1,), [(mode = (0,), port = 1, current = I)],
+                c; dc = true, rtol = 1e-12, keyedarrays = false)
+            names = compile(c).nodenames
+            flux = reshape(real.(nl.nodeflux), length(nl.modes), :)
+            phase(n) = flux[findfirst(==((0,)), nl.modes), findfirst(==(String(n)), names) - 1]
+            into = terminals[1] == :a ? 1 : -1
+            @test phase(:a) ≈ (into == 1 ? asin(2I*Lj/phi0) : 0.0) atol = 1e-10
+            @test phase(other) ≈ -into*I*L/phi0 atol = 1e-10
+        end
+    end
+
     # The adjoint solutions the noise, quantum efficiency and commutation
     # relation calculations require are the solutions of the linearized
     # system with the complex conjugate of the pump modulation matrix. That
@@ -489,6 +535,10 @@ using Test
                     signalfreq; nonlinear=nonlinear, debuglsys=true)
                 lsys = d.lsys
 
+                # the system with the pump modulation conjugated, assembled
+                # as the forward one is
+                conjugatedpump(lsys) = (c = deepcopy(lsys);
+                    c.AoLjnmnzval .= conj.(c.AoLjnmnzval); c)
                 # the diagonal of the similarity transformation is the
                 # identity: resistors are node conductances rather than
                 # promoted currents, and the rows of the promoted coupled
@@ -499,8 +549,8 @@ using Test
                     Aconj = copy(lsys.Asparse)
                     wmodes = wsi .+ lsys.wpumpmodes
                     JosephsonCircuits.assemblesystemmatrix!(A, lsys, wmodes)
-                    JosephsonCircuits.assemblesystemmatrix!(Aconj, lsys,
-                        wmodes; conjugatepump = true)
+                    JosephsonCircuits.assemblesystemmatrix!(Aconj,
+                        conjugatedpump(lsys), wmodes)
                     @test isapprox(Matrix(Aconj), Matrix(transpose(A)),
                         rtol = 1e-10, norm = v->maximum(abs,v))
 
@@ -520,8 +570,8 @@ using Test
                     returnnodefluxadjoint=true, returnSnoise=true, returnQE=true)
                 for (i, wsi) in enumerate(ws)
                     Aconj = copy(lsys.Asparse)
-                    JosephsonCircuits.assemblesystemmatrix!(Aconj, lsys,
-                        wsi .+ lsys.wpumpmodes; conjugatepump = true)
+                    JosephsonCircuits.assemblesystemmatrix!(Aconj,
+                        conjugatedpump(lsys), wsi .+ lsys.wpumpmodes)
                     xconj = Matrix(Aconj)\Matrix(d.bnm)
                     @test isapprox(sol.nodefluxadjoint[:,:,i],
                         xconj[1:size(sol.nodefluxadjoint,1),:], rtol = 1e-8,
@@ -687,7 +737,7 @@ using Test
             names = ["C1","C2","Lj1","P1/termination"]
             syms = Dict("C1"=>:Cc,"C2"=>:Cj,"Lj1"=>:Lj,"P1/termination"=>:Rleft)
             solve(d; op=false) = hbsolve(ws, wp, sources, (4,), (8,),
-                circuit, d; keyedarrays=false, atol=1e-13,
+                circuit, d; keyedarrays=false, rtol=1e-13,
                 sensitivitynames=names, returnSsensitivity=true,
                 sensitivityoperatingpoint=op)
 
@@ -770,7 +820,7 @@ using Test
             for (label, wp, sources, Nsig, Npump) in pumps
                 @testset "$label" begin
                     solve(d, m) = hbsolve(ws, wp, sources, Nsig, Npump,
-                        circuit, d; keyedarrays=false, atol=1e-13,
+                        circuit, d; keyedarrays=false, rtol=1e-13,
                         sensitivitynames=names, returnSsensitivity=true,
                         sensitivityoperatingpoint=true, sensitivitymode=m)
 
@@ -786,9 +836,9 @@ using Test
                     dp = copy(defs); dp[Cg1v] *= (1+h)
                     dm = copy(defs); dm[Cg1v] *= (1-h)
                     Sp = hbsolve(ws, wp, sources, Nsig, Npump, circuit, dp;
-                        keyedarrays=false, atol=1e-13).linearized.S
+                        keyedarrays=false, rtol=1e-13).linearized.S
                     Sm = hbsolve(ws, wp, sources, Nsig, Npump, circuit, dm;
-                        keyedarrays=false, atol=1e-13).linearized.S
+                        keyedarrays=false, rtol=1e-13).linearized.S
                     fd = (Sp .- Sm)./(2*h)
                     for wi in eachindex(ws)
                         for sol in (fwd, rev)
@@ -820,14 +870,20 @@ using Test
             wp = (2*pi*4.75001e9,)
             sources = [(mode=(1,),port=1,current=0.00565e-6)]
             ws = 2*pi*[4.5e9, 4.75e9]
-            solve(m; kw...) = hbsolve(ws, wp, sources, (2,), (8,), circuit,
+            whole(m; kw...) = hbsolve(ws, wp, sources, (2,), (8,), circuit,
                 defs; keyedarrays=false, sensitivitynames=["C1", "Lj1"],
-                returnSsensitivity=true, sensitivitymode=m,
-                kw...).linearized.Ssensitivity
-            single(m) = solve(m; method = NewtonKrylov(precision = Float32))
-            forward = single(:forward)
-            @test isapprox(single(:reverse), forward; rtol = 1e-10)
+                returnSsensitivity=true, sensitivitymode=m, kw...)
+            solve(m; kw...) = whole(m; kw...).linearized.Ssensitivity
+            single(m) = whole(m; method = NewtonKrylov(precision = Float32))
+            pumped = single(:forward)
+            forward = pumped.linearized.Ssensitivity
+            @test isapprox(single(:reverse).linearized.Ssensitivity, forward;
+                rtol = 1e-10)
             @test isapprox(forward, solve(:forward); rtol = 1e-2)
+            # the single precision pump is a root to the rounding of its
+            # arithmetic, which its record says
+            info = pumped.nonlinear.solverinfo
+            @test info.converged && info.stages[end].reason === :floor
         end
 
         @testset "the reverse order allocates little per frequency" begin
@@ -851,10 +907,178 @@ using Test
             touched = length(sol.linearized.modes)^2*
                 prod(sol.nonlinear.frequencies.Nt)*n
             # measured in a function: `@allocated` compiles the whole
-            # expression it stands in, which here would be this testset
+            # expression it stands in, which here would be this testset; the
+            # least of three differences, since a one-time allocation in
+            # either call, outside the frequency loop, is no per frequency
+            # cost and boxing shows in every one
             allocations(nf) = @allocated solve(nf)
-            perfrequency = (allocations(4) - allocations(2)) ÷ 2
+            perfrequency = minimum(allocations(4) - allocations(2) for _ in 1:3) ÷ 2
             @test perfrequency < 8*touched
+        end
+
+        @testset "the reverse order within a byte budget" begin
+            # buffers for one input and one output pair at a time, which
+            # take the inputs in groups and the pairs in chunks of one,
+            # against the forward order's contraction of the operating point
+            # stamps, on random solutions of the port modes
+            circuit, defs = testchaincircuit(4)
+            ws = [2*pi*5.0e9]
+            nl = hbnlsolve((2*pi*7e9,), (8,), [(mode=(1,),port=1,current=1e-8)],
+                circuit, defs; returnoperatingpoint = true)
+            op = nl.operatingpoint
+            psc = compile(circuit)
+            lsys = hblinsolve(ws, circuit, defs; Nmodulationharmonics = (2,),
+                nonlinear = nl, debuglsys = true).lsys
+            dFr = JosephsonCircuits.calcresidualsensitivity(op, psc,
+                JosephsonCircuits.numericmatrices(psc, defs; Nmodes = op.Nmodes),
+                [psc.componentnamedict[n] for n in ("Lj2", "C3")])
+            # one port, so the port modes are the signal modes
+            NPM = lsys.Nmodes
+            n = size(lsys.Asparse, 1)
+            phin, lam = randn(ComplexF64, n, NPM), randn(ComplexF64, n, NPM)
+            gamma, beta = randn(ComplexF64, NPM), randn(ComplexF64, NPM)
+            rev = JosephsonCircuits.ReverseSensitivity(op, lsys, dFr, [1, 2])
+            cache = JosephsonCircuits.FactorizationCache()
+            JosephsonCircuits.tryfactorize!(cache,
+                JosephsonCircuits.KLUFactorization(),
+                JosephsonCircuits.sensitivityjacobian(op))
+            bufs = JosephsonCircuits.ReverseSensitivityBuffers(rev, NPM; bytes = 1)
+            @test size(bufs.phib, 1) == 1 && length(bufs.pairs) == 1 && NPM > 1
+            # a worker's arrays take at most its budget wherever the budget
+            # holds those of one input and one pair
+            held(b) = sum(f -> sizeof(getfield(b, f)), fieldnames(typeof(b)))
+            least = held(bufs)
+            for bytes in (least, 3*least, 30*least)
+                @test held(JosephsonCircuits.ReverseSensitivityBuffers(rev,
+                    NPM; bytes)) <= bytes
+            end
+            reverse = zeros(ComplexF64, NPM, NPM, 2)
+            JosephsonCircuits.calcSsensitivityreverse!(reverse, rev, phin, lam,
+                gamma, beta, cache, bufs)
+            stamps = JosephsonCircuits.calcoperatingpointstamps(op, lsys,
+                JosephsonCircuits.calcnodefluxsensitivity(op, dFr))
+            dA = copy(lsys.Asparse)
+            forward = similar(reverse)
+            for k in 1:2
+                copyto!(nonzeros(dA), stamps[k])
+                forward[:, :, k] = -(gamma .* (transpose(lam)*dA*phin)) .*
+                    transpose(beta)
+            end
+            @test isapprox(reverse, forward; rtol = 1e-10)
+        end
+
+        @testset "a sweep's batch bytes bound a reverse order worker" begin
+            # the reproduction of review A, finding 4, and of review B's
+            # second pass, finding A: a worker of a host sweep which
+            # contracts the reverse sensitivities holds its buffers, a copy
+            # of the forward solution and a KLU factorization of the pump
+            # Jacobian beside its factors. The bytes its batch is sized by
+            # bound the arrays it holds once it has solved, beside those it
+            # shares, with KLU's own count of its memory.
+            function arraybytes(x, seen)
+                x isa Union{Task,Module} && return 0
+                if !isbits(x)
+                    haskey(seen, x) && return 0
+                    seen[x] = nothing
+                end
+                x isa Array && isbitstype(eltype(x)) && return sizeof(x)
+                x isa Array && return sum(i -> isassigned(x, i) ?
+                    arraybytes(x[i], seen) : 0, eachindex(x); init = 0)
+                return sum(f -> isdefined(x, f) ? arraybytes(getfield(x, f), seen) : 0,
+                    fieldnames(typeof(x)); init = 0)
+            end
+            circuit, defs = testchaincircuit(24)
+            nl = hbnlsolve((2*pi*7e9,), (8,), [(mode=(1,),port=1,current=1e-7)],
+                circuit, defs; returnoperatingpoint = true)
+            op = nl.operatingpoint
+            psc = compile(circuit)
+            lsys = hblinsolve([2*pi*5.0e9], circuit, defs; Nmodulationharmonics = (2,),
+                nonlinear = nl, debuglsys = true).lsys
+            dFr = JosephsonCircuits.calcresidualsensitivity(op, psc,
+                JosephsonCircuits.numericmatrices(psc, defs; Nmodes = op.Nmodes),
+                [psc.componentnamedict[n] for n in ("Lj2", "C3")])
+            rev = JosephsonCircuits.ReverseSensitivity(op, lsys, dFr, [1, 2])
+            ordering = JosephsonCircuits.fillordering(JosephsonCircuits.KLUFactorization(),
+                JosephsonCircuits.sensitivityjacobian(op))
+            Nm = lsys.Nmodes
+            A = lsys.Asparse
+            f = JosephsonCircuits.factorizationlayout(StructuredFactorization(), Nm)
+            symbolic = JosephsonCircuits.factorizationplan(f, A)
+            requests = JosephsonCircuits.LinearizedRequests(S = true,
+                Snoise = false, Cnoise = false, Vout = false, Ssensitivity = true,
+                QE = false, CM = false, nbar = false, nodeflux = false,
+                nodefluxadjoint = false, voltage = false, voltageadjoint = false)
+            arrays = JosephsonCircuits.LinearizedArrays(requests; Nports = 1,
+                Nmodes = Nm, Nnoisechannels = 0, Ncomponents = 2,
+                Nnodes = psc.Nnodes, Nfrequencies = 1)
+            sensitivity = (stamps = JosephsonCircuits.SensitivityStamp[],
+                dAop = Vector{ComplexF64}[], reverse = rev, blockentries = [])
+            ws = JosephsonCircuits.LinearizedWorkspace(arrays, sensitivity, lsys,
+                1, Nm, 0, length(nl.frequencies.modes), f;
+                pumpordering = ordering, symbolic)
+            JosephsonCircuits.refactorize!(f, ws.cache.factorization, ws.Asparsecopy)
+            B = randn(ComplexF64, size(A, 1), Nm)
+            X = similar(B)
+            JosephsonCircuits.myldiv!(X, ws.cache.factorization, B)
+            @test norm(A*X - B)/norm(B) < 1e-12
+            shared = IdDict{Any,Nothing}()
+            arraybytes((lsys, symbolic, rev, ordering, arrays, X, B), shared)
+            held = arraybytes(ws, shared) +
+                Int(ws.sensitivitycache.factorization.common.memusage)
+            bytes = JosephsonCircuits.sweepbatchbytes(f, symbolic, A, Nm, Nm, 0,
+                JosephsonCircuits.sensitivityworkerbytes(sensitivity.stamps, rev,
+                    true, false, A, Nm, ordering), 0)
+            @test held <= bytes
+        end
+
+        @testset "a sweep's batch bytes bound a worker which recovered" begin
+            # a structured worker whose solve failed its check holds the KLU
+            # factorization of its recovery to the end of its batch, beside
+            # its factors, its check work and its copy of the matrix; the
+            # bytes they are sized by bound what it holds, with KLU's own
+            # count of its memory, on a mesh of two modes a node
+            function arraybytes(x, seen)
+                x isa Union{Task,Module} && return 0
+                if !isbits(x)
+                    haskey(seen, x) && return 0
+                    seen[x] = nothing
+                end
+                x isa Array && isbitstype(eltype(x)) && return sizeof(x)
+                x isa Array && return sum(i -> isassigned(x, i) ?
+                    arraybytes(x[i], seen) : 0, eachindex(x); init = 0)
+                return sum(f -> isdefined(x, f) ? arraybytes(getfield(x, f), seen) : 0,
+                    fieldnames(typeof(x)); init = 0)
+            end
+            side, Nm = 12, 2
+            grid = spdiagm(0 => fill(5.0, side^2))
+            for i in 1:side^2
+                i % side != 0 && (grid[i, i+1] = grid[i+1, i] = -1.0)
+                i + side <= side^2 && (grid[i, i+side] = grid[i+side, i] = -1.0)
+            end
+            A = kron(complex.(grid), sparse(ComplexF64[2 1; 1 2]))
+            f = JosephsonCircuits.factorizationlayout(
+                StructuredFactorization(check = true), Nm)
+            p = JosephsonCircuits.factorizationplan(f, A)
+            W = JosephsonCircuits.factorizationmatrix(p, A)
+            F = JosephsonCircuits.factorizationworkspace(p, W)
+            JosephsonCircuits.refactorize!(f, F, W)
+            B = ones(ComplexF64, size(A, 1), 2Nm)
+            X = similar(B)
+            JosephsonCircuits.myldiv!(X, F, B)
+            JosephsonCircuits.StructuredLU.recover!(F)
+            JosephsonCircuits.myldiv!(X, F, B)
+            @test norm(A*X - B)/norm(B) < 1e-12
+            shared = IdDict{Any,Nothing}()
+            arraybytes((p, A, X, B), shared)
+            K = F.fallback
+            held = arraybytes((F, W), shared) + Int(K.common.memusage)
+            @test held <= JosephsonCircuits.sweepfactorbytes(f, p, A, Nm, 2Nm) +
+                JosephsonCircuits.sweeprecoverybytes(f, p, A, 2Nm)
+            # a recovery which does not pivot across nodes holds as many
+            # entries as the structured blocks store, and the diagonal again
+            @test K.common.noffdiag == 0
+            @test K.lnz + K.unz + K.nzoff ==
+                sum(prod, p.symbolic.shapes) + size(A, 1)
         end
 
         @testset "operating point input validation" begin
@@ -959,7 +1183,7 @@ using Test
             names = ["C2","Lj1"]
             syms = Dict("C2"=>Cj,"Lj1"=>Lj)
             solve(d, m) = hbsolve(ws, wp, sources, (4,), (8,), circuit, d;
-                dc=true, keyedarrays=false, atol=1e-13,
+                dc=true, keyedarrays=false, rtol=1e-13,
                 sensitivitynames=names, returnSsensitivity=true,
                 sensitivityoperatingpoint=true, sensitivitymode=m)
             fwd = solve(defs, :forward)
@@ -974,9 +1198,9 @@ using Test
                 dp = copy(defs); dp[syms[name]] *= (1+h)
                 dm = copy(defs); dm[syms[name]] *= (1-h)
                 Sp = hbsolve(ws, wp, sources, (4,), (8,), circuit, dp;
-                    dc=true, keyedarrays=false, atol=1e-13).linearized.S
+                    dc=true, keyedarrays=false, rtol=1e-13).linearized.S
                 Sm = hbsolve(ws, wp, sources, (4,), (8,), circuit, dm;
-                    dc=true, keyedarrays=false, atol=1e-13).linearized.S
+                    dc=true, keyedarrays=false, rtol=1e-13).linearized.S
                 fd = (Sp .- Sm)./(2*h)
                 for sol in (fwd, rev)
                     @test isapprox(sol.linearized.Ssensitivity[:,:,k,1],
@@ -1043,12 +1267,11 @@ using Test
         end
     end
 
-    @testset verbose=true "block factorization of the linearized solve" begin
-        # the dense node-block direct solve against KLU: every output of
+    @testset verbose=true "structured factorization of the linearized solve" begin
+        # the node-block direct solve against KLU: every output of
         # the linearized sweep, on a chain with two tones and a direct
         # current mode (the modulation harmonics coupling every mode), with
-        # exact factors, with single precision factors refined against the
-        # double residual, and across host batches
+        # one host batch and across three
         circuit, defs = testchaincircuit()
         w1 = 2*pi*5.0e9; w2 = 2*pi*1.19e9
         src = [(mode=(1,0), port=1, current=1.0e-6),
@@ -1057,16 +1280,17 @@ using Test
         kw = (; dc = true, threewavemixing = true, fourwavemixing = true,
             returnSnoise = true, returnnodeflux = true, keyedarrays = false)
         ra = hbsolve(ws, (w1,w2), src, (2,2), (8,4), circuit, defs;
-            factorization = KLUfactorization(), kw...)
-        for (f, tol, nb) in ((BlockFactorization(), 1e-10, 1),
-                (BlockFactorization(), 1e-10, 3),
-                (BlockFactorization(precision = Float32), 1e-8, 1))
+            factorization = JosephsonCircuits.KLUFactorization(), kw...)
+        for nb in (1, 3)
             rb = hbsolve(ws, (w1,w2), src, (2,2), (8,4), circuit, defs;
-                factorization = f, nbatches = nb, kw...)
+                factorization = StructuredFactorization(), nbatches = nb, kw...)
             for name in (:S, :Snoise, :QE, :CM, :nodeflux)
                 a = getfield(ra.linearized, name); b = getfield(rb.linearized, name)
-                @test isapprox(a, b; rtol = tol)
+                @test isapprox(a, b; rtol = 1e-10)
             end
+            # the double precision factors solve every frequency, each solve
+            # checked, without a recovery
+            @test rb.linearized.solverinfo.recovered == 0
         end
         # on a meshed circuit too: a 10x10 junction lattice, driven at one
         # corner and loaded at the other, near 11.5599 GHz, where a
@@ -1087,24 +1311,124 @@ using Test
             lattice = Circuit(netlist)
             latticesrc = [(mode=(1,0), port=1, current=0.3e-6),
                 (mode=(0,1), port=1, current=0.3e-6)]
-            latticeS(f) = hbsolve(2*pi*[11.55984e9, 11.55986e9, 11.55988e9],
+            latticesweep(f) = hbsolve(2*pi*[11.55984e9, 11.55986e9, 11.55988e9],
                 (2*pi*7.0e9, 2*pi*7.3e9), latticesrc, (2,2), (4,4), lattice,
-                defs; factorization = f, keyedarrays = false).linearized.S
-            @test isapprox(latticeS(BlockFactorization()),
-                latticeS(KLUfactorization()); rtol = 1e-10)
+                defs; factorization = f, keyedarrays = false).linearized
+            @test isapprox(latticesweep(StructuredFactorization()).S,
+                latticesweep(JosephsonCircuits.KLUFactorization()).S; rtol = 1e-10)
         end
         # A node block can be singular in a nonsingular matrix: in the
         # resonator, node 1's own elements resonate at w = 1 with node 2 held
-        # at zero. A block factorization the sweep chose itself gives way to
-        # the sparse one; one given explicitly throws
+        # at zero. The default structured factorization solves the
+        # frequency
         let (resonator, rdefs) = testresonatorcircuit()
-            resonatorS(f) = hbsolve([1.0], (2.3, 3.7), src, (1,1), (1,1), resonator,
-                rdefs; factorization = f, keyedarrays = false).linearized.S
-            @test isapprox(resonatorS(nothing), resonatorS(KLUfactorization());
-                rtol = 1e-12)
-            @test_throws SingularException resonatorS(BlockFactorization())
+            resonatorsweep(f) = hbsolve([1.0], (2.3, 3.7), src, (1,1), (1,1),
+                resonator, rdefs; factorization = f,
+                keyedarrays = false).linearized
+            reference = resonatorsweep(JosephsonCircuits.KLUFactorization()).S
+            @test isapprox(resonatorsweep(nothing).S, reference; rtol = 1e-12)
         end
-        # batches of a block factorization run with one BLAS thread, which
+        # A small pivot which needs a row interchange across nodes, in an
+        # active network whose nodal admittance with the terminations is
+        # well conditioned: the default factorization pivots within each
+        # node. Two nodes, Y = [2^-48 1; 1 1.3] (condition 3.4, a negative
+        # resistance between them); three, node 1 coupled to 2 and 3 by 2
+        # ohms, its diagonal 2^-52, the exact sum of dyadic conductances,
+        # Y = [2^-52 -1/2 -1/2; -1/2 0.05 0; -1/2 0 0.13] (condition 8.4),
+        # each in both labellings. S against the dense nodal solve
+        # `2 G Y^-1 G - I`, G the inverse square roots of the ports'
+        # impedances; the transposed system, solved for the adjoint node
+        # fluxes, is the system itself in a reciprocal circuit
+        let
+            pair(swapped) = (n = swapped ? ("2", "1") : ("1", "2");
+                Circuit([(:r12, n[1], n[2], Resistor(-1.0)),
+                    (:r1, n[1], "0", Resistor(1/(0.5 + 2.0^-48))),
+                    (:r2, n[2], "0", Resistor(1/1.3)),
+                    (:p1, n[1], "0", Port(1; Z0 = 2.0)),
+                    (:p2, n[2], "0", Port(2; Z0 = 1.0))]))
+            star(swapped) = (n = swapped ? ("3", "1") : ("1", "3");
+                Circuit([(:r12, n[1], "2", Resistor(2.0)),
+                    (:r13, n[1], n[2], Resistor(2.0)),
+                    (:p1, n[1], "0", Port(1; Z0 = 4.0)),
+                    (:n1, n[1], "0", Resistor(-1.0)),
+                    (:n2, n[1], "0", Resistor(-4.0)),
+                    (:rs, n[1], "0", Resistor(2.0^52)),
+                    (:p2, "2", "0", Port(2; Z0 = 4.0)),
+                    (:g2, "2", "0", Resistor(1/(0.05 - 0.75))),
+                    (:g3, n[2], "0", Resistor(1/(0.13 - 0.5)))]))
+            nodal(Y, Z0) = (G = Diagonal(1 ./ sqrt.(Z0));
+                2G*inv(Y)[1:2, 1:2]*G - I)
+            pairsweep(c) = hblinsolve([1.0], c; keyedarrays = false,
+                returnQE = false, returnCM = false, returnnodeflux = true,
+                returnnodefluxadjoint = true, nonlinear = hbnlsolve((2.0, 3.0),
+                    (1, 1), [], c; keyedarrays = false),
+                Nmodulationharmonics = (0, 0))
+            for (network, reference) in (
+                    (pair, nodal([2.0^-48 1; 1 1.3], [2.0, 1.0])),
+                    (star, nodal([2.0^-52 -0.5 -0.5; -0.5 0.05 0; -0.5 0 0.13],
+                        [4.0, 4.0]))),
+                    swapped in (false, true)
+                sweep = pairsweep(network(swapped))
+                @test isapprox(sweep.S[:, :, 1], reference; rtol = 1e-12)
+                @test isapprox(sweep.nodefluxadjoint, sweep.nodeflux;
+                    rtol = 1e-12)
+            end
+        end
+        # A frequency's result does not depend on the frequencies its worker
+        # solved before it: a well conditioned linear circuit, a mutual
+        # inductor and an active block, swept on one worker in either order,
+        # against KLU
+        let
+            S = ComplexF64[0.003611170174581946-0.011483529931879753im -0.034731067741184084+0.001606736261092872im;
+                1.9598081795566762+3.6351740022699808im -0.039271935770431365+0.030594964034043288im]
+            V = ComplexF64[0.5196908875841538 -0.004406588056186765-0.009448812056159646im;
+                -0.004406588056186765+0.009448812056159646im 8.041974249456844]
+            c = Circuit([(:p1, 4, 0, Port(1; Z0 = 30.233204092718076)),
+                (:p2, 5, 0, Port(2; Z0 = 50.0)),
+                (:p3, 1, 4, Port(3; Z0 = 9.605510379954659)),
+                (:r1, 0, 1, Resistor(0.09089062787370215)),
+                (:l3, 1, 3, Inductor(0.000202604829386972)),
+                (:c6, 3, 6, Capacitor(5.589749662228562e-10)),
+                (:l7, 1, 5, Inductor(8.464466923770088e-13)),
+                (:a9, 5, 3, ScatteringParameters(S; zref = 50.0,
+                    noise = NoiseCovariance(V))),
+                (:k10, :l3, :l7, MutualInductor(-0.030416732952397062))])
+            wa = [5.357652550167308e6, 6.44743405528596e9]
+            reference = hblinsolve(wa, c; keyedarrays = false, returnVout = true,
+                factorization = JosephsonCircuits.KLUFactorization())
+            for order in ([1, 2], [2, 1])
+                sweep = hblinsolve(wa[order], c; keyedarrays = false,
+                    returnVout = true, nbatches = 1)
+                for name in (:S, :Vout, :QE, :CM)
+                    a = getfield(reference, name); b = getfield(sweep, name)
+                    @test isapprox(selectdim(b, ndims(b), invperm(order)), a; rtol = 1e-12)
+                end
+            end
+        end
+        # a tank whose node's diagonal cancels exactly at the middle frequency:
+        # the plan made at another frequency fails there and the recovery
+        # solves it, in either order, against KLU. The node numbering forces
+        # the failure; a record of (0,0,0) here is lost coverage, not a fix
+        let
+            c = Circuit([(:p1, 2, 0, Port(1; Z0 = 50.0)),
+                (:lc, 2, 1, Inductor(2.0^-29)),
+                (:c2, 1, 0, Capacitor(2.0^-30)),
+                (:l2, 1, 0, Inductor(2.0^-29))])
+            wa = [2.0^29, 2.0^30, 3*2.0^28]
+            reference = hblinsolve(wa, c; keyedarrays = false, returnVout = true,
+                factorization = JosephsonCircuits.KLUFactorization())
+            for order in ([1, 2, 3], [3, 2, 1])
+                sweep = hblinsolve(wa[order], c; keyedarrays = false,
+                    returnVout = true, nbatches = 1)
+                @test sweep.solverinfo == JosephsonCircuits.RefinementInfo(
+                    recovered = 1, checked = length(wa), unresolved = 0)
+                for name in (:S, :Vout, :QE, :CM)
+                    a = getfield(reference, name); b = getfield(sweep, name)
+                    @test isapprox(selectdim(b, ndims(b), invperm(order)), a; rtol = 1e-12)
+                end
+            end
+        end
+        # batches of a structured factorization run with one BLAS thread, which
         # is a setting of the whole process: two sweeps at once leave it
         # as they found it
         let threads = BLAS.get_num_threads()
@@ -1114,8 +1438,7 @@ using Test
                 both = [Threads.@spawn hbsolve(2*pi*[4.5e9, 4.7e9, 4.9e9],
                     (2*pi*4.75001e9,), [(mode = (1,), port = 1,
                     current = 0.00565e-6)], (2,), (8,), jpa, jpadefs;
-                    factorization = BlockFactorization(), nbatches = 3,
-                    keyedarrays = false) for _ in 1:2]
+                    nbatches = 3, keyedarrays = false) for _ in 1:2]
                 foreach(fetch, both)
                 @test BLAS.get_num_threads() == 2
             finally
@@ -1145,46 +1468,17 @@ using Test
         sb = hbsolve(wsm, wp, sources, (4,), (8,), circuitm, defsm;
             keyedarrays = false, sensitivitynames = ["P1/termination"],
             returnSsensitivity = true, returnSnoise = true,
-            factorization = BlockFactorization())
+            factorization = JosephsonCircuits.KLUFactorization())
         for name in (:S, :Snoise, :QE, :CM, :Ssensitivity)
             @test isapprox(getfield(sa.linearized, name),
                 getfield(sb.linearized, name); rtol = 1e-9)
         end
-        # single precision solutions: the whole solve in single, no
-        # refinement, single precision agreement with the double solve
-        rs = hbsolve(ws, (w1,w2), src, (2,2), (8,4), circuit, defs;
-            factorization = BlockFactorization(precision = Float32,
-                refine = false), kw...)
-        # the accuracy of a single precision block elimination on this
-        # chain: 3e-4 of the norm of S, 1e-4 of the quantum efficiency
-        for (name, tol) in ((:S, 2e-3), (:Snoise, 1e-3), (:QE, 1e-3), (:CM, 1e-4))
-            @test isapprox(getfield(ra.linearized, name),
-                getfield(rs.linearized, name); rtol = tol)
-        end
-        @test !isapprox(ra.linearized.S, rs.linearized.S; rtol = 1e-12)
-        # the refined single precision factorization is double accurate
-        rr = hbsolve(ws, (w1,w2), src, (2,2), (8,4), circuit, defs;
-            factorization = BlockFactorization(precision = Float32), kw...)
-        @test isapprox(ra.linearized.S, rr.linearized.S; rtol = 1e-8)
+        # the sweep takes no precision of its own
         @test_throws MethodError hbsolve(ws, (w1,w2), src, (2,2), (8,4),
             circuit, defs; precision = Float32, kw...)
-        # the automatic choice on the host: the sparse factorization for one
-        # tone, the block factorization for two or more when its factors, a
-        # set per host batch, fit the budget (the device's is tested in
+        # the choice on the host, through the sweep: the structured
+        # factorization at every tone count (the device's is tested in
         # test/gpu)
-        lf = JosephsonCircuits.linearizedfactorization
-        @test lf(sprand(ComplexF64, 20, 20, 0.3) + I, 5, 1, JosephsonCircuits.CPU()) isa KLUfactorization
-        Asp = sparse(ComplexF64[1 1 0 0; 1 1 1 0; 0 1 1 1; 0 0 1 1])
-        @test lf(Asp, 2, 2, JosephsonCircuits.CPU()) isa BlockFactorization
-        @test lf(Asp, 2, 2, JosephsonCircuits.CPU(); budget = 0) isa KLUfactorization
-        bytes = JosephsonCircuits.blocksystembytes(ComplexF64,
-            JosephsonCircuits.blocksymbolic(Asp, 2))
-        @test lf(Asp, 2, 2, JosephsonCircuits.CPU(); nbatches = 4,
-            budget = 4*bytes) isa BlockFactorization
-        @test lf(Asp, 2, 2, JosephsonCircuits.CPU(); nbatches = 4,
-            budget = 4*bytes - 1) isa KLUfactorization
-        # the choice hblinsolve itself makes, through the sweep: the block
-        # factorization for two tones and the sparse one for one tone
         function resolved(wp, Npump, Nmod, sources)
             freq = JosephsonCircuits.removeconjfreqs(JosephsonCircuits.truncfreqs(
                 JosephsonCircuits.calcfreqsrdft(map(i -> 2i, Npump)); dc = true,
@@ -1200,17 +1494,23 @@ using Test
             return JosephsonCircuits.hblinsolve(ws[1:1], psc, nm.vvn, sf;
                 nonlinear = nl, debuglsys = true).factorization
         end
-        @test resolved((w1,w2), (8,4), (2,2), src) isa BlockFactorization
-        @test resolved((w1,), (8,), (4,), [(mode=(1,), port=1, current=1.0e-6)]) isa KLUfactorization
+        @test resolved((w1,w2), (8,4), (2,2), src) isa StructuredFactorization
+        @test resolved((w1,), (8,), (4,), [(mode=(1,), port=1, current=1.0e-6)]) isa StructuredFactorization
+        # the host batches which run at once: as many as the budget holds,
+        # never fewer than one, and a refusal when one exceeds the memory
+        cb = JosephsonCircuits.concurrentbatches
+        @test cb(nothing, 8; budget = 0) == 8
+        @test cb(10^6, 8; budget = 3*10^6) == 3
+        @test cb(10^6, 2; budget = 3*10^6) == 2
+        @test cb(10^6, 8; budget = 10^6 - 1, capacity = 10^6) == 1
+        @test cb(10^6, 1; capacity = 10^6) == 1
+        @test_throws ArgumentError cb(10^6, 8; budget = 0, capacity = 10^6 - 1)
+        @test_throws ArgumentError cb(10^6, 1; capacity = 10^6 - 1)
     end
 
-    # the block factorization of the linearized solve on its own, beside
-    # the sweeps through it above, which compile the same factorization
-    @testset "block factorization of a sparse matrix" begin
+    @testset "the structured factorization's sweep bytes" begin
         # a random complex matrix with dense node blocks on a random node
-        # graph and three trailing auxiliary rows (a short last block):
-        # vector, matrix and transposed solves, refactorization on the
-        # pattern, and single precision factors refined to double
+        # graph
         rng = Random.default_rng()
         Nm = 7; Nn = 30
         pairs = [(i, i+1) for i in 1:Nn-1]
@@ -1224,124 +1524,39 @@ using Test
         end
         for a in 1:Nn; addblock!(a, a); end
         for (a, b) in pairs; a == b && continue; addblock!(a, b); addblock!(b, a); end
-        n = Nn*Nm + 3
-        for r in 1:3
-            push!(I_, Nn*Nm+r); push!(J_, Nn*Nm+r); push!(V_, 5.0+0im)
-            push!(I_, Nn*Nm+r); push!(J_, r); push!(V_, randn(rng, ComplexF64))
-            push!(I_, r+Nm); push!(J_, Nn*Nm+r); push!(V_, randn(rng, ComplexF64))
-        end
-        A = sparse(I_, J_, V_, n, n) + 10I
-        F = JosephsonCircuits.factorize(BlockFactorization(), A; blocksize = Nm)
-        @test F isa JosephsonCircuits.SparseBlockFactorization
-        @test !F.refine
-        B = randn(rng, ComplexF64, n, 5); X = similar(B)
-        JosephsonCircuits.myldiv!(X, F, B)
-        @test norm(A*X - B)/norm(B) < 1e-12
-        JosephsonCircuits.myldiv!(X, transpose(F), B)
-        @test norm(transpose(A)*X - B)/norm(B) < 1e-12
-        JosephsonCircuits.trysolvetranspose!(X, F, B)
-        @test norm(transpose(A)*X - B)/norm(B) < 1e-12
-        A2 = copy(A); nonzeros(A2) .*= (1 .+ 0.1*randn(rng, nnz(A)))
-        @test JosephsonCircuits.refactorize!(BlockFactorization(), F, A2) === F
-        JosephsonCircuits.myldiv!(X, F, B)
-        @test norm(A2*X - B)/norm(B) < 1e-12
-        cache = JosephsonCircuits.FactorizationCache()
-        JosephsonCircuits.tryfactorize!(cache, BlockFactorization(), A; blocksize = Nm)
-        @test cache.factorization isa JosephsonCircuits.SparseBlockFactorization
-        JosephsonCircuits.tryfactorize!(cache, BlockFactorization(), A2; blocksize = Nm)
-        JosephsonCircuits.myldiv!(X, cache.factorization, B)
-        @test norm(A2*X - B)/norm(B) < 1e-12
-        F32 = JosephsonCircuits.factorize(BlockFactorization(precision = Float32), A;
-            blocksize = Nm)
-        @test F32.refine
-        @test eltype(F32.lu.D[1]) == ComplexF32
-        JosephsonCircuits.myldiv!(X, F32, B)
-        @test norm(A*X - B)/norm(B) < 1e-12
-        JosephsonCircuits.myldiv!(X, transpose(F32), B)
-        @test norm(transpose(A)*X - B)/norm(B) < 1e-12
-        # the pattern is checked on refactorization
-        @test_throws DimensionMismatch JosephsonCircuits.refactorize!(
-            BlockFactorization(), F, A[1:n-3, 1:n-3])
-        @test_throws DimensionMismatch JosephsonCircuits.factorize(
-            BlockFactorization(), A[:, 1:n-1]; blocksize = Nm)
-        # refinement judges each system of a batch on its own residual:
-        # a moderately conditioned system next to a badly conditioned one
-        # reaches the accuracy it reaches alone
-        r5 = (4*Nm+1):(5*Nm); c6 = (5*Nm+1):(6*Nm)
-        scaled(s) = (D1 = ones(n); D1[r5] .= s; D2 = ones(n); D2[c6] .= s;
-            sparse(Diagonal(D1)*A*Diagonal(D2)))
-        A1 = scaled(1e-3); Abad = scaled(1e-9)
-        Fb = JosephsonCircuits.factorize(BlockFactorization(precision = Float32),
-            A1; blocksize = Nm, nb = 2)
-        JosephsonCircuits.fillandfactorize!(Fb, hcat(nonzeros(A1), nonzeros(Abad)))
-        Xb = zeros(ComplexF64, n, 3, 2)
-        JosephsonCircuits.refinedsolve!(Xb, Fb, B[:, 1:3])
-        F1 = JosephsonCircuits.factorize(BlockFactorization(precision = Float32),
-            A1; blocksize = Nm)
-        X1 = zeros(ComplexF64, n, 3, 1)
-        JosephsonCircuits.refinedsolve!(X1, F1, B[:, 1:3])
-        r1 = norm(A1*Xb[:, :, 1] - B[:, 1:3])/norm(B[:, 1:3])
-        @test r1 < 1e-12
-        @test r1 <= 2*norm(A1*X1[:, :, 1] - B[:, 1:3])/norm(B[:, 1:3]) + 1e-15
-        @test norm(Abad*Xb[:, :, 2] - B[:, 1:3])/norm(B[:, 1:3]) < 1e-6
-
-        # and not only by size and nonzero count: the same count in a
-        # different place is a different pattern
-        Amoved = copy(A); Amoved[Nn*Nm+1, 1] = 0; Amoved[Nn*Nm+1, 2] = 1.0
-        Amoved = dropzeros!(Amoved)
-        @test nnz(Amoved) == nnz(A)
-        @test_throws DimensionMismatch JosephsonCircuits.refactorize!(
-            BlockFactorization(), F, Amoved)
-
-        # the linearized solve eliminates node by node, on a chain as on a
-        # lattice, whose separators the preconditioner's clusters merge
-        # (test/solvers/modecoupling.jl). Both solve to KLU's accuracy
-        function nodeblockmatrix(edges, Nn)
-            Ib = Int[]; Jb = Int[]; Vb = ComplexF64[]
-            for (a, b) in [[(a, a) for a in 1:Nn]; edges; reverse.(edges)],
-                    r in 1:Nm, c in 1:Nm
-                push!(Ib, (a-1)*Nm+r); push!(Jb, (b-1)*Nm+c)
-                push!(Vb, randn(rng, ComplexF64))
+        As = sparse(I_, J_, V_, Nn*Nm, Nn*Nm) + 10I
+        Bs = randn(rng, ComplexF64, Nn*Nm, 5); Xs = similar(Bs)
+        # the bytes a sweep's worker holds, as its memory budget counts them
+        # from the analysis, against those of the arrays its factors hold
+        # once solved and checked, beside those `shared` with the other
+        # workers
+        function arraybytes(x, seen = IdDict{Any,Nothing}())
+            x isa Union{Task,Module} && return 0
+            if !isbits(x)
+                haskey(seen, x) && return 0
+                seen[x] = nothing
             end
-            return sparse(Ib, Jb, Vb, Nn*Nm, Nn*Nm) + 10I
+            x isa Array && isbitstype(eltype(x)) && return sizeof(x)
+            x isa Array && return sum(i -> isassigned(x, i) ?
+                arraybytes(x[i], seen) : 0, eachindex(x); init = 0)
+            return sum(f -> isdefined(x, f) ? arraybytes(getfield(x, f), seen) : 0,
+                fieldnames(typeof(x)); init = 0)
         end
-        lattice = [(4(i-1)+j, 4(i-1)+j+k) for i in 1:4 for j in 1:4
-            for k in (1, 4) if (k == 1 ? j < 4 : i < 4)]
-        # the bytes the refactorization and the forward and transposed
-        # solves of one frequency allocate
-        function frequencybytes(X, F, A, B)
-            step!() = (JosephsonCircuits.refactorize!(BlockFactorization(),
-                F, A); JosephsonCircuits.myldiv!(X, F, B);
-                JosephsonCircuits.myldiv!(X, transpose(F), B))
-            step!()
-            return @allocated step!()
-        end
-        bytes = Dict{Tuple{Bool,Bool},Int}()
-        for (edges, Nn, islattice) in (([(i, i+1) for i in 1:11], 12, false),
-                (lattice, 16, true))
-            Ab = nodeblockmatrix(edges, Nn)
-            Fb = JosephsonCircuits.factorize(BlockFactorization(), Ab;
-                blocksize = Nm)
-            @test Fb.lu.N == Nn
-            Bb = randn(rng, ComplexF64, Nn*Nm, 3); Xb = similar(Bb)
-            JosephsonCircuits.myldiv!(Xb, Fb, Bb)
-            Xk = JosephsonCircuits.factorize(KLUfactorization(), Ab) \ Bb
-            @test norm(Xb - Xk) <= 1e-12*norm(Xk)
-            for G in (Fb, JosephsonCircuits.factorize(
-                    BlockFactorization(precision = Float32), Ab; blocksize = Nm))
-                bytes[(islattice, G.refine)] = frequencybytes(Xb, G, Ab, Bb)
-            end
-        end
-        # on the host a frequency allocates nothing that grows with the
-        # circuit, in double as in refined single precision: the lattice
-        # no more than the smaller chain. Julia 1.11 allocates the view
-        # wrappers each `mul!` of a slice is handed, which later releases
-        # elide
-        if VERSION >= v"1.12"
-            for refine in (false, true)
-                @test bytes[(true, refine)] <= bytes[(false, refine)]
-            end
-        end
+        fs = JosephsonCircuits.factorizationlayout(
+            StructuredFactorization(check = true), Nm)
+        ps = JosephsonCircuits.factorizationplan(fs, As)
+        Aw = JosephsonCircuits.factorizationmatrix(ps, As)
+        Fs = JosephsonCircuits.factorizationworkspace(ps, Aw)
+        JosephsonCircuits.refactorize!(fs, Fs, Aw)
+        JosephsonCircuits.myldiv!(Xs, Fs, Bs)
+        @test norm(As*Xs - Bs)/norm(Bs) < 1e-12
+        @test Fs.check !== nothing
+        # the count holds a refinement's buffers, allocated at its first step
+        JosephsonCircuits.StructuredLU.refinementbuffers!(Fs.check)
+        shared = IdDict{Any,Nothing}()
+        arraybytes(ps, shared)
+        @test isapprox(JosephsonCircuits.sweepfactorbytes(fs, ps, As, Nm,
+            size(Bs, 2)), arraybytes(Fs, shared); rtol = 0.1)
     end
 
     @testset "outputs do not depend on whether S is retained" begin
@@ -1397,9 +1612,19 @@ end
     # a temperature below zero
     @test_throws ArgumentError hblinsolve(ws, circuit, circuitdefs;
         temperature = -0.05)
-    # a factorization without a transposed solve
-    @test_throws ArgumentError hblinsolve(ws, circuit, circuitdefs;
-        factorization = QRfactorization())
+    # a factorization without a transposed solve, refused with advice that
+    # runs as written after `using JosephsonCircuits`
+    refusal = try
+        hblinsolve(ws, circuit, circuitdefs; factorization = JosephsonCircuits.QRFactorization())
+    catch e
+        e
+    end
+    @test refusal isa ArgumentError
+    advice = [m.match for m in eachmatch(r"[\w.]*Factorization\(\)", refusal.msg)]
+    user = Module()
+    Core.eval(user, :(using JosephsonCircuits))
+    @test length(advice) == 3 && all(a -> Core.eval(user, Meta.parse(a)) isa
+        JosephsonCircuits.AbstractFactorization, advice)
     # an operating point of another circuit, with fewer junctions
     nl = hbnlsolve(wp, (4,), sources, circuit, circuitdefs)
     other = Circuit([(:P1, 1, 0, Port(1; Z0 = 50.0)), (:C1, 1, 2, Capacitor(100e-15)),
@@ -1413,10 +1638,20 @@ end
     # a complex junction inductance, under every method
     lossyjunction = Circuit([(:P1, 1, 0, Port(1; Z0 = 50.0)), (:C1, 1, 2, Capacitor(100e-15)),
         (:Lj1, 2, 0, JosephsonJunction(1000e-12 + 1e-12im)), (:C2, 2, 0, Capacitor(1000e-15))])
-    for method in (NewtonKrylov(), Newton(), QuasiNewton())
+    for method in (NewtonKrylov(), Newton())
         @test_throws ArgumentError hbnlsolve(wp, (4,), sources, lossyjunction;
             method = method)
     end
+    # a negative residual tolerance, which no residual meets, under a
+    # plain and a staged solve, through hbsolve, and where a cache is made
+    @test_throws ArgumentError hbnlsolve(wp, (4,), sources, circuit,
+        circuitdefs; rtol = -1e-8)
+    @test_throws ArgumentError hbnlsolve(wp, (4,), sources, circuit,
+        circuitdefs; rtol = -1e-8, method = Staged())
+    @test_throws ArgumentError hbsolve(ws, wp, sources, (2,), (4,), circuit,
+        circuitdefs; rtol = -1e-8)
+    @test_throws ArgumentError hbcache(wp, (4,), sources, circuit,
+        circuitdefs; rtol = -1e-8)
     # a truncation which retains no pump mode, however it is reached
     @test_throws ArgumentError hbnlsolve(wp, (4,), sources, circuit,
         circuitdefs; odd = false, even = false)
@@ -1431,7 +1666,7 @@ end
     # one iteration would warn that it did not converge
     for bad in ((temperature = -1.0,), (temperature = NaN,),
             (factorization = CUDSSFactorization(),),
-            (factorization = QRfactorization(),),
+            (factorization = JosephsonCircuits.QRFactorization(),),
             (sensitivitymode = :sideways,),
             (sensitivitynames = ["P1"], returnSsensitivity = true),
             (sensitivitypairs = [("C1", 1, 1.0)], returnSsensitivity = true),

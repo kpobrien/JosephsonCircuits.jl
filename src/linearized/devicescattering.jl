@@ -41,7 +41,7 @@ has destination `dest[k]`.
 This is what lets `scatteringstampkernel!` accumulate without an atomic:
 distinct groups write distinct addresses.
 """
-function groupdestinations(destinations::AbstractVector{Int})
+function groupdestinations(destinations::AbstractVector{<:Integer})
     order = sortperm(destinations)
     dest = Int[]
     segptr = Int[]
@@ -57,26 +57,6 @@ function groupdestinations(destinations::AbstractVector{Int})
 end
 
 """
-    sweepdestinations(A::SparseMatrixCSC, Aindex, adjoint::Bool)
-
-The destination of each scattering contribution in the stored order a
-[`FrequencySweepPlan`](@ref) uses, given its destinations in the stored order
-of `A`.
-
-A plan built for the transpose stores its values in `A`'s own order, so the
-indices pass through; one built for the matrix itself stores them permuted
-into compressed sparse row order, so they must be permuted the same way.
-"""
-function sweepdestinations(A::SparseMatrixCSC, Aindex::AbstractVector,
-    adjoint::Bool)
-    adjoint && return collect(Int, Aindex)
-    # cscvaluepermutation carries a compressed sparse row slot to the stored
-    # entry it holds; this is the other direction
-    tocsr = invperm(cscvaluepermutation(A))
-    return Int[tocsr[j] for j in Aindex]
-end
-
-"""
     DeviceScatteringStamps
 
 The scattering block contribution to a batch of system matrices on a backend.
@@ -86,12 +66,6 @@ the signal frequency, which the scattering blocks are not: each is evaluated
 through its own provider, an arbitrary callable or an interpolation of
 tabulated data, so its values have to be computed on the host. What is left
 is a gather-add into the stored entries, which is this.
-
-The values serve both directions of a sweep: a block's contribution does not
-depend on the direction the system is assembled in, only on where in that
-system's stored order each scalar lands. So they are computed and sent once,
-and the adjoint direction gets a second view of them with its own
-destinations (see [`transposedestinations`](@ref)).
 
 The values are computed on the host, because a callable provider is an
 arbitrary Julia function. A block whose data is tabulated or constant needs
@@ -112,43 +86,25 @@ struct DeviceScatteringStamps{VI,M,H,B}
 end
 
 """
-    plandevicescattering(ssys, Aindexcsr, nzA, nbatch, backend, Nmodes)
+    plandevicescattering(ssys, Aindex, nzA, nbatch, backend, Nmodes)
 
-Build a [`DeviceScatteringStamps`](@ref) from a scattering stamp system whose
-destination indices have already been mapped into the stored order the batch
-uses, or `nothing` when `ssys` is `nothing`.
+Build a [`DeviceScatteringStamps`](@ref) from a scattering stamp system with
+the destinations `Aindex` of its contributions in the stored order of the
+system matrix, which the batch uses, or `nothing` when `ssys` is `nothing`.
 """
-function plandevicescattering(ssys, Aindexcsr::AbstractVector{Int},
+function plandevicescattering(ssys, Aindex::AbstractVector{<:Integer},
     nzA::Integer, nbatch::Integer, backend, Nmodes::Integer)
 
     isnothing(ssys) && return nothing
-    n = length(Aindexcsr)
+    n = length(Aindex)
     Ti = nzA*nbatch < typemax(Int32) ? Int32 : Int
     values = KernelAbstractions.allocate(backend, Complex{Float64}, n, nbatch)
     host = Matrix{Complex{Float64}}(undef, n, nbatch)
-    order, dest, segptr = groupdestinations(Aindexcsr)
+    order, dest, segptr = groupdestinations(Aindex)
     d = x -> tobackend(backend, convert(Vector{Ti}, x))
     return DeviceScatteringStamps(ssys, d(dest), d(order), d(segptr),
         values, host,
         zeros(Float64, Nmodes), ScatteringWorkspace(), backend, Int(nzA))
-end
-
-"""
-    transposedestinations(st::DeviceScatteringStamps, Aindexcsr, backend)
-
-A view of the same scattering stamp values with different destinations, for
-the transposed (adjoint) system: the contribution of a block does not depend
-on the direction the system is assembled in, only on where in the stored
-order of that system each scalar lands. Sharing `values` is what lets the
-providers be evaluated once for both directions.
-"""
-function transposedestinations(st::DeviceScatteringStamps,
-    Aindexcsr::AbstractVector{Int}, backend)
-    Ti = eltype(st.dest)
-    order, dest, segptr = groupdestinations(Aindexcsr)
-    d = x -> tobackend(backend, convert(Vector{Ti}, x))
-    return DeviceScatteringStamps(st.ssys, d(dest), d(order), d(segptr),
-        st.values, st.host, st.wmodes, st.work, backend, st.nzA)
 end
 
 # compute the values of the batch beginning at `lo` into host buffer `buf`.
@@ -214,8 +170,8 @@ end
 # interpolant, and are zero where the block holds its end values; a block
 # which is zero beyond its band (`zeroout`) is zero there, and a block whose
 # data must not leave the band was checked on the host, because a kernel
-# cannot raise. A frequency within roundoff of an end knot is on it, by
-# the tolerance the host admits (see `edgetolerance`).
+# cannot raise. A frequency within roundoff of an end knot is on it, as
+# on the host (see `ontoedge`).
 @inline function tableentry(freqs, vals, curv, eslopes, foff, nf, voff, soff,
         n, p, q, w, zeroout::Bool)
     @inbounds begin
@@ -230,6 +186,7 @@ end
         if nf == 1
             return vals[voff + e]
         end
+        w = ontoedge(w, f1, fn)
         if w <= f1
             return vals[voff + e] + eslopes[soff + e]*(w - f1)
         elseif w >= fn
@@ -260,15 +217,18 @@ end
 # the value one contribution adds, from the scattering entry it reads. It
 # serves the sweep alone, whose mode frequencies are nonzero, so the zero
 # frequency rows `i = 0` of `hybridcoefficients!` have no counterpart here.
+# With `derivative` the entry is that of dS/dtheta and the value is the
+# derivative of the contribution, which the identity of the coefficients
+# does not reach (see `evaluatehybrid!`).
 @inline function hybridcontribution(S, wm, samepq::Bool, zrefq, coeffc,
-        sgnc, scale, iscale)
+        sgnc, scale, iscale, derivative::Bool = false)
     # the impedance of the column port q, whose voltage or current the
     # entry multiplies
     r2 = sqrt(zrefq)
     rinv2 = one(r2)/r2
     Bpq = -rinv2*S
     Cpq = r2*S
-    if samepq
+    if samepq && !derivative
         Bpq += rinv2
         Cpq += r2
     end
@@ -284,7 +244,7 @@ end
         @Const(freqoff), @Const(nfreq), @Const(freqs), @Const(valoff),
         @Const(vals), @Const(curv), @Const(slopeoff), @Const(eslopes),
         @Const(conjsym), @Const(zeroout), @Const(wpump), @Const(ws), scale,
-        iscale, ncontrib)
+        iscale, ncontrib, derivative)
     gid = @index(Global)
     @inbounds begin
         g = gid - 1
@@ -303,7 +263,8 @@ end
             S = conj(S)
         end
         values[c, f] = hybridcontribution(S, wm, p == q,
-            zref[Int(zrefoff[bi]) + q], coeff[c], sgn[c], scale, iscale)
+            zref[Int(zrefoff[bi]) + q], coeff[c], sgn[c], scale, iscale,
+            derivative)
     end
 end
 
@@ -322,7 +283,10 @@ host does nothing per frequency at all.
 A constant block is stored as a one point table, so it needs no separate path.
 Which frequency a block is evaluated at still depends on its negative
 frequency rule, and a range which must not be extrapolated is checked on the
-host before each batch, because a kernel cannot raise.
+host before each batch, because a kernel cannot raise. With `derivative`
+the blocks hold the derivatives `dS/dtheta` of a block parameter and the
+values are the derivatives of the contributions, as
+[`scatteringvalues!`](@ref) gives them with `derivative`.
 """
 struct DeviceProviders{VI,VZ,VR,VC,B}
     nports::VI
@@ -359,6 +323,7 @@ struct DeviceProviders{VI,VZ,VR,VC,B}
     strict::Vector{Bool}
     conjhost::Vector{Bool}
     names::Vector{String}
+    derivative::Bool
     backend::B
 end
 
@@ -435,36 +400,24 @@ function copymatrix!(dest::Vector{Complex{Float64}}, off::Int,
 end
 
 """
-    plandeviceproviders(ssys, nbatch, backend, wpumpmodes, scale)
+    plandeviceproviders(ssys, nbatch, backend, wpumpmodes, scale;
+        derivative = false)
 
 Build a [`DeviceProviders`](@ref) for a stamp system whose blocks can all be
-evaluated by a kernel, or `nothing` otherwise.
+evaluated by a kernel, or `nothing` otherwise; with `derivative` its blocks
+hold the derivatives of scattering matrices, as a block parameter's
+derivative system does (see [`targetstampsystems`](@ref)).
 """
 function plandeviceproviders(ssys, nbatch::Integer, backend, wpumpmodes,
-    scale::Real)
+    scale::Real; derivative::Bool = false)
 
     candeviceevaluate(ssys) || return nothing
     nb = length(ssys.blocks)
     nports = Int32[sb.block.nports for sb in ssys.blocks]
     # size everything first and fill it in place: a line whose every cell is
     # its own block has hundreds of thousands of table points, and growing
-    # the flat arrays a block at a time would be slow. A definition's data
-    # is laid out once, at its first instance, and its other instances
-    # read it there
-    ntot = 0; vtot = 0; ztot = 0; stot = 0
-    for (bi, sb) in enumerate(ssys.blocks)
-        ssys.firstof[bi] == bi || continue
-        p = sb.block.provider
-        n = sb.block.nports
-        ztot += n
-        stot += 2*n*n
-        if p isa ConstantMatrixProvider
-            ntot += 1; vtot += n*n
-        else
-            nf = length(p.frequencies)
-            ntot += nf; vtot += n*n*nf
-        end
-    end
+    # the flat arrays a block at a time would be slow
+    ntot, vtot, ztot, stot = providertablesizes(ssys)
     zrefoff = Vector{Int32}(undef, nb); zref = Vector{Float64}(undef, ztot)
     freqoff = Vector{Int32}(undef, nb); nfreq = Vector{Int32}(undef, nb)
     freqs = Vector{Float64}(undef, ntot)
@@ -553,8 +506,58 @@ function plandeviceproviders(ssys, nbatch::Integer, backend, wpumpmodes,
         d(zeros(Float64, nbatch)), zeros(Float64, nbatch),
         collect(Float64, wpumpmodes), Float64(scale),
         Float64(ssys.iscale),
-        ncontrib, ranges, strict, conjhost, names, backend)
+        ncontrib, ranges, strict, conjhost, names, derivative, backend)
 end
+
+# The lengths of the flat tables of a [`DeviceProviders`](@ref): the
+# frequencies, the values (and the curvatures, laid out alike), the port
+# reference impedances and the edge slopes. A definition's data is laid out
+# once, at its first instance, and its other instances read it there.
+function providertablesizes(ssys)
+    ntot = 0; vtot = 0; ztot = 0; stot = 0
+    for (bi, sb) in enumerate(ssys.blocks)
+        ssys.firstof[bi] == bi || continue
+        p = sb.block.provider
+        n = sb.block.nports
+        ztot += n
+        stot += 2*n*n
+        if p isa ConstantMatrixProvider
+            ntot += 1; vtot += n*n
+        else
+            nf = length(p.frequencies)
+            ntot += nf; vtot += n*n*nf
+        end
+    end
+    return ntot, vtot, ztot, stot
+end
+
+# The device bytes of the [`DeviceProviders`](@ref) of `ssys` which do not
+# depend on the batch, `nmodes` pump mode offsets among them, or `0` when
+# its blocks are evaluated on the host; a batch adds the `Float64` of each
+# system's frequency.
+function providerbytes(ssys, nmodes::Integer)
+    candeviceevaluate(ssys) || return 0
+    ntot, vtot, ztot, stot = providertablesizes(ssys)
+    nb = length(ssys.blocks)
+    # six Int32 offsets and counts and two Int8 flags a block, the tables,
+    # four Int32 indices and two Int8 factors a contribution
+    return 26*nb + 8*(ntot + ztot) + 16*(2*vtot + stot) +
+        4*(length(ssys.modeindex) + length(ssys.blockindex) +
+            length(ssys.pindex) + length(ssys.qindex)) +
+        length(ssys.coeff) + length(ssys.sign) + 8*nmodes
+end
+
+# the arrays a provider table holds on the backend; the names, ranges and
+# host copies stay on the host
+foreacharray(f, p::DeviceProviders) = foreacharray(f, (p.nports,
+    p.zrefoff, p.zref, p.freqoff, p.nfreq, p.freqs, p.valoff, p.vals, p.curv,
+    p.slopeoff, p.eslopes, p.conjsym, p.zeroout, p.modeindex, p.blockindex,
+    p.pindex, p.qindex, p.coeff, p.sgn, p.wpump, p.ws))
+
+# the arrays scattering stamps hold on the backend; the stamp system and
+# the host buffers are not the stamps' to give back
+foreacharray(f, st::DeviceScatteringStamps) =
+    foreacharray(f, (st.dest, st.order, st.segptr, st.values))
 
 # a kernel cannot raise, so a block whose data must not be extrapolated has
 # its range checked here, before the batch runs
@@ -608,7 +611,7 @@ function stagedeviceproviders!(values::AbstractMatrix, dp::DeviceProviders,
         dp.blockindex, dp.pindex, dp.qindex, dp.coeff, dp.sgn, dp.nports,
         dp.zrefoff, dp.zref, dp.freqoff, dp.nfreq, dp.freqs, dp.valoff,
         dp.vals, dp.curv, dp.slopeoff, dp.eslopes, dp.conjsym, dp.zeroout,
-        dp.wpump, dp.ws, dp.scale, dp.iscale, dp.ncontrib;
+        dp.wpump, dp.ws, dp.scale, dp.iscale, dp.ncontrib, dp.derivative;
         ndrange = length(values))
     KernelAbstractions.synchronize(dp.backend)
     return values

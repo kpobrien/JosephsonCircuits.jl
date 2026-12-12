@@ -92,13 +92,19 @@ default `frequencywindow`, since a window would retain other modes as the
 frequency moves, and the frequency of no mode
 may change its sign along the sweep (see [`HBReuse`](@ref)).
 
+Direct Newton solves also reuse the canonical Jacobian plan, factors and
+state buffers for explicit DC unknowns. Their coefficients are refreshed
+at each point; a change in the canonical pattern or reference rebuilds
+that workspace. `warmstart = false` resets the starting state while keeping
+compatible symbolic work.
+
 The harmonic selection keywords match [`hbnlsolve`](@ref); the remaining
 keywords are stored and forwarded to every solve as keywords of
 `hbnlsolve` on the compiled circuit, so they are the solver keywords
 (`method`, `atol`, `rtol`, `iterations`, `backend`, ...) and are validated
 here: a keyword the compiled circuit solve does not accept is an
 `ArgumentError` at construction rather than a failure at the first solve,
-as are `x0` and `reuse`, which the cache manages itself (the warm start
+as are a negative `atol`, and `x0` and `reuse`, which the cache manages itself (the warm start
 through `warmstart`, the reuse object internally), `keyedarrays = true`,
 since the state is kept as plain vectors (`false` is accepted as what the
 cache does anyway), `returnsystem = true` and `debugJacobian = true`,
@@ -127,7 +133,7 @@ for Ip in (1:10)*1e-9
     cache.converged || break
 end
 for wp in 2*pi*(4.70:0.01:4.80)*1e9
-    sol = hbsolve!(cache, (wp = wp,))
+    sol = hbsolve!(cache, (Ip = 10e-9, wp = wp))
     cache.converged || break
 end
 ```
@@ -151,9 +157,11 @@ function hbcache(w::NTuple{N,Any}, Nharmonics::NTuple{N,Int}, sources,
     isnothing(givenw) || frequencywindow == (0, Inf) || throw(ArgumentError(
         lazy"a tone frequency of $(w) is written as a name, and moves the modes `frequencywindow` = $(frequencywindow) retains; give the default window."))
     w = tonefrequencies(w, definitions)
-    given = sources
+    # collected once, so that an iterable which can be iterated once only
+    # gives the same sources to the table and to the parameter detection
+    given = collect(Any, sources)
     sources = sourcetable(given, w, definitions)
-    givensources = parametricsources(given) ? collect(Any, given) : nothing
+    givensources = parametricsources(given) ? given : nothing
     frequencies, indices = pumpmodeset(w, Nharmonics, Nevaluationharmonics;
         dc = dc, odd = odd, even = even, maxintermodorder = maxintermodorder,
         frequencywindow = frequencywindow)
@@ -164,8 +172,14 @@ function hbcache(w::NTuple{N,Any}, Nharmonics::NTuple{N,Int}, sources,
         # `Pairs{Symbol,Any}`, and splatting that into every solve hands the
         # solver keywords of unknown type
         frequencies, indices, Nmodes, w, givenw, sources, givensources,
-        NamedTuple(kwargs), nothing, false, 0, HBReuse(), nothing, nothing)
+        cachekwargs(kwargs), nothing, false, 0, HBReuse(), nothing, nothing)
 end
+
+# the solver keywords the cache stores, with the attempts the caller's
+# method runs (`withfallback`)
+cachekwargs(kwargs) = haskey(kwargs, :method) ?
+    merge(NamedTuple(kwargs), (method = withfallback(kwargs[:method]),)) :
+    NamedTuple(kwargs)
 
 # The values of the circuit at its definitions, every one a number, as one
 # real or complex vector, which is how the assembly takes them. The table
@@ -224,7 +238,7 @@ end
 # the keywords the compiled circuit solve accepts, read off its method so
 # the check cannot drift from the signature
 function compiledsolvekwargs()
-    m = which(hbnlsolve, (NTuple{1,Float64}, Vector{SourceTuple{1}},
+    m = which(solvemethod, (NTuple{1,Float64}, Vector{SourceTuple{1}},
         Frequencies{1}, FourierIndices{1}, CompiledCircuit,
         CircuitMatrices))
     return Base.kwarg_decl(m)
@@ -240,7 +254,8 @@ accepted); so are `returnsystem = true` and `debugJacobian = true`, whose
 solves return the system rather than a solution; so is `method =
 Staged()`, which the compiled circuit solve does not take; and so is any
 keyword that solve does not accept, which would otherwise fail at the
-first [`hbsolve!`](@ref) with a method error.
+first [`hbsolve!`](@ref) with a method error; and so is a negative `atol`,
+which that solve refuses.
 """
 function checkcachekwargs(kwargs)
     for k in (:x0, :reuse)
@@ -259,6 +274,19 @@ function checkcachekwargs(kwargs)
         throw(ArgumentError(
             "`method = Staged()` is not supported through the cache, since the continuation builds its own systems at its own truncations; solve with `hbnlsolve` instead."))
     end
+    if haskey(kwargs, :method) && kwargs[:method] isa Fallback &&
+            hasstaged(kwargs[:method])
+        throw(ArgumentError(
+            "a `Fallback` with a `Staged` method is not supported through the cache, since the continuation builds its own systems at its own truncations; solve with `hbnlsolve` instead."))
+    end
+    if haskey(kwargs, :method) && hascontinuation(kwargs[:method])
+        throw(ArgumentError(
+            "a `Continuation` method, alone or in a `Fallback`, walks the drive from zero, which the cache's warm started points at full drive have no use for; solve with `hbnlsolve` instead."))
+    end
+    haskey(kwargs, :atol) && !(kwargs[:atol] >= 0) && throw(ArgumentError(
+        lazy"`atol` = $(kwargs[:atol]) must be nonnegative."))
+    haskey(kwargs, :rtol) && !(0 <= kwargs[:rtol] < Inf) && throw(ArgumentError(
+        lazy"`rtol` = $(kwargs[:rtol]) must be finite and nonnegative."))
     allowed = compiledsolvekwargs()
     for k in keys(kwargs)
         k in allowed || throw(ArgumentError(
@@ -274,7 +302,7 @@ function refillable(nm::CircuitMatrices, b::BoundCircuit)
         eltype(nm.Gnm) === eltype(b.resistors) &&
         eltype(nm.Lb) === eltype(b.inductors) &&
         eltype(nm.Ljb) === eltype(b.junctions) &&
-        eltype(nm.Mb) === promote_type(eltype(b.inductors),
+        eltype(nm.Lc) === promote_type(eltype(b.inductors),
             eltype(b.mutualinductors))
 end
 
@@ -282,10 +310,9 @@ end
     reset!(cache::HBCache)
 
 Discard the stored operating point, so the next [`hbsolve!`](@ref) starts
-cold, and with it what the previous solves taught the preconditioner: a
-coupling set grown by escalation or by measurement, and the deflation
-candidates of a [`Floquet`](@ref) preconditioner, so the next solve builds
-the preconditioner its method asks for. A warm start which fails is
+cold, and with it what the previous solves taught the preconditioner, a
+coupling set grown by escalation or by measurement, so the next solve
+builds the preconditioner its method asks for. A warm start which fails is
 retried cold without discarding any of this (see [`hbsolve!`](@ref)); use
 it when the parameters jump far enough that the previous solution is a
 worse starting point than zero, which saves that failed attempt, when
@@ -295,8 +322,10 @@ preconditioner grew.
 function reset!(cache::HBCache)
     cache.x = nothing
     cache.converged = false
+    # the preconditioner's factors released, which nothing uses again
+    isnothing(cache.reuse.preconditioner) ||
+        releasefactors!(cache.reuse.preconditioner)
     cache.reuse.preconditioner = nothing
-    cache.reuse.recycling = nothing
     return cache
 end
 
@@ -314,7 +343,7 @@ cache do not hold is an `ArgumentError`.
 The compiled circuit and the mode grid are reused, and so are the system
 of the previous solve and what its method solves with, rebound to the new
 component values, drive and tone frequencies (see [`HBReuse`](@ref)): under `NewtonKrylov` the
-preconditioner and the Krylov vectors, under `Newton` and `QuasiNewton`
+preconditioner and the Krylov vectors, under `Newton`
 the assembled Jacobian and its factorization, whose fill reducing ordering
 and symbolic analysis are kept, except for a circuit which injects direct
 current, whose canonical Jacobian `Newton` plans, orders and factorizes
@@ -329,7 +358,11 @@ so a warm started solve which does not converge is retried once from a
 cold start, the solve `warmstart = false` makes, keeping what the cache
 reuses. The warm attempt's messages reach the caller only when it is the
 outcome, so a retried point warns as its cold solve does, and a point
-costs at most the two solves, each within the solver's own budget. A
+costs at most two solves of its method, the warm and the cold, each
+within the solver's own budget and each running the attempts of a
+[`Fallback`](@ref) as far as they stall: under the default method or a
+bare `Newton()`, which run two (see [`withfallback`](@ref)), at most
+four attempts. A
 retried point returns the cold solve, with the warm attempt's record
 ahead of its own in `solverinfo.stages`; where the circuit has several
 operating points, it is the one a cold start reaches, which need not be
@@ -354,13 +387,11 @@ function hbsolve!(cache::HBCache, p::NamedTuple; warmstart::Bool = true)
     # the previous point's when they hold the element types the values
     # assemble to, and assembled anew otherwise
     bound = bindvalues(cache.compiled, vvn)
-    nm = if isnothing(cache.nm) || !refillable(cache.nm, bound)
-        matrices = assemblematrices(cache.plan, bound)
-        cache.matrixworkspace = CircuitMatrixWorkspace(cache.plan, matrices)
-        matrices
-    else
-        assemblematrices!(cache.nm, cache.plan, bound, cache.matrixworkspace)
+    if isnothing(cache.nm) || !refillable(cache.nm, bound)
+        cache.nm = matrixstorage(cache.plan, bound)
+        cache.matrixworkspace = CircuitMatrixWorkspace(cache.plan, cache.nm)
     end
+    nm = assemblematrices!(cache.nm, cache.plan, bound, cache.matrixworkspace)
     cache.nm = nm
     nl = if warmstart && !isnothing(cache.x)
         # a jump of the parameters can leave the warm start outside
@@ -369,7 +400,7 @@ function hbsolve!(cache::HBCache, p::NamedTuple; warmstart::Bool = true)
         # is known to be the outcome, so that only the outcome's reach the
         # caller.
         held = HeldMessages(Base.CoreLogging.current_logger())
-        warm = Base.CoreLogging.with_logger(held) do
+        warm = withheld(held) do
             cachesolve(cache, nm, initialguess(cache.x))
         end
         if warm.solverinfo.converged
@@ -393,10 +424,12 @@ end
 # A solve of the cache's problem with the matrices `nm` from the start
 # `x0`, cold when it is empty. Keyed arrays are a presentation convenience
 # and pure overhead in a loop, and the stored state has to be a plain
-# vector for the warm start.
+# vector for the warm start. The matrices' type depends on the values of
+# the point, so the solve takes them through `invokelatest`, a barrier
+# inference does not cross, as `hbsolve` hands over its own.
 cachesolve(cache::HBCache, nm::CircuitMatrices, x0::Vector{ComplexF64}) =
-    hbnlsolve(cache.w, cache.sources, cache.frequencies, cache.indices,
-        cache.compiled, nm; x0 = x0, keyedarrays = false,
+    Base.invokelatest(solvemethod, cache.w, cache.sources, cache.frequencies,
+        cache.indices, cache.compiled, nm; x0 = x0, keyedarrays = false,
         reuse = cache.reuse, cache.kwargs...)
 
 # The log messages of an attempt held until it is known to be the outcome
@@ -424,4 +457,15 @@ function release!(h::HeldMessages)
         Base.CoreLogging.handle_message(h.logger, args...; kwargs...)
     end
     return nothing
+end
+
+# `f()` with its messages held in `held`; an attempt which throws is the
+# outcome, and its messages are released before the error goes on
+function withheld(f, held::HeldMessages)
+    try
+        return Base.CoreLogging.with_logger(f, held)
+    catch
+        release!(held)
+        rethrow()
+    end
 end

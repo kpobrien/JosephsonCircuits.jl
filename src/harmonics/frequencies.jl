@@ -41,24 +41,72 @@ Base.@propagate_inbounds Base.getindex(D::ModeDifferences, i::Int,
     j::Int) = D.modes[i] .- D.modes[j]
 
 """
+    FourierPairMap{N} <: AbstractMatrix{Int}
+
+The signed position on the sampled grid of the sum (`conjugate`) or the
+difference of every pair of `modes`, aliased back onto the grid, computed
+when an entry is read rather than stored. The residual and the matrix-free
+products read no pair and a restricted coupling reads the pairs it retains;
+an assembly of every pair reads the matrix [`denseindices`](@ref) builds
+once and holds in `dense`.
+"""
+mutable struct FourierPairMap{N} <: AbstractMatrix{Int}
+    const modes::Vector{NTuple{N,Int}}
+    const axes::NTuple{N,UnitRange{Int}}
+    const Nt::NTuple{N,Int}
+    const conjugate::Bool
+    const lock::ReentrantLock
+    dense::Union{Nothing,Matrix{Int}}
+end
+
+FourierPairMap(f::Frequencies, conjugate::Bool, modes = f.modes) =
+    FourierPairMap(modes, fullmodeaxes(f), f.Nt, conjugate, ReentrantLock(), nothing)
+
+Base.size(a::FourierPairMap) = (length(a.modes), length(a.modes))
+Base.@propagate_inbounds function Base.getindex(a::FourierPairMap, i::Int, j::Int)
+    m, n = a.modes[i], a.modes[j]
+    return storedmodeindex(a.axes, a.conjugate ? m .+ n : m .- n, a.Nt, true)
+end
+
+"""
+    denseindices(a::AbstractMatrix)
+
+The mode coupling index matrix `a` as a `Matrix`: `a` itself when it is
+one, and for a [`FourierPairMap`](@ref) the matrix of its entries, built
+on the first call and held by the map for the next.
+"""
+denseindices(a::AbstractMatrix) = Matrix(a)
+denseindices(a::Matrix) = a
+function denseindices(a::FourierPairMap)
+    # one `FourierIndices` may serve several problems on several tasks; the
+    # matrix is filled before it is published, and an assembly reads the
+    # matrix it was handed, never the map
+    return lock(a.lock) do
+        isnothing(a.dense) && (a.dense = Matrix(a))
+        a.dense::Matrix{Int}
+    end
+end
+
+"""
     FourierIndices(vectomatmap::Vector{Int}, conjsourceindices::Vector{Int},
         conjtargetindices::Vector{Int}, hbmatmodes::ModeDifferences{N},
-        hbconjmatindices::Matrix{Int})
+        hbconjmatindices::FourierPairMap{N})
 
 A simple structure to hold time and frequency domain information for the
 signals, particularly the indices for converting between the node flux vectors
 and matrices. The `hbmatmodes` matrix holds the differences of the modes,
 which describe the coupling between the modes (the derivative of the residual
-with respect to the node fluxes), while the `hbconjmatindices` matrix is built
-from the sums of the modes, aliased back onto the sampled grid, and describes
-the coupling between the modes and the complex conjugates of the modes (the
-derivative of the residual with respect to the complex conjugates of the node
-fluxes).
+with respect to the node fluxes), while `hbconjmatindices` indexes the sums
+of the modes, aliased back onto the sampled grid, and describes the coupling
+between the modes and the complex conjugates of the modes (the derivative of
+the residual with respect to the complex conjugates of the node fluxes).
 
 The differences are computed entry by entry when read
 ([`ModeDifferences`](@ref)): a solve places them on the sampled grid with
 [`hbmatindices`](@ref), with aliasing for the exact Jacobian and without it
-for the holomorphic one, and selects the preconditioner's bands by them.
+for the holomorphic one, and the preconditioner counts the tones by them.
+The sum indices are computed when read as well ([`FourierPairMap`](@ref)),
+and an assembly of every mode pair reads them from a matrix built once.
 See also [`fourierindices`](@ref).
 """
 struct FourierIndices{N}
@@ -66,7 +114,7 @@ struct FourierIndices{N}
     conjsourceindices::Vector{Int}
     conjtargetindices::Vector{Int}
     hbmatmodes::ModeDifferences{N}
-    hbconjmatindices::Matrix{Int}
+    hbconjmatindices::FourierPairMap{N}
 end
 
 """
@@ -84,7 +132,7 @@ function fourierindices(freq::Frequencies)
         calcphiindices(freq, conjsym(freq))
     # the differences of the modes, computed when an entry is read
     Amatrixmodes = ModeDifferences(freq.modes)
-    Amatrixconjindices = hbconjmatind(freq)
+    Amatrixconjindices = FourierPairMap(freq, true)
 
     return FourierIndices(
         freqindexmap,
@@ -374,6 +422,79 @@ function calcmodefreqs(w::NTuple{N,Any},modes::Vector{NTuple{N,Int}}) where N
 end
 
 """
+    coincidentmodes(modes, w; conjugates)
+
+The first pair of distinct `modes` of the tones `w` found at the same
+frequency, or `nothing`: two modes `m` and `n` whose frequencies
+`dot(w, m)` and `dot(w, n)` differ by no more than the rounding of their
+sums ([`isnumericallyzero`](@ref), with the terms of both). With
+`conjugates`, the modes stand for their conjugates too, as those of a pump
+solve do, so two modes at opposite frequencies coincide as well. Tones
+which are commensurate only through modes which are not retained have no
+such pair.
+
+# Examples
+```jldoctest
+julia> JosephsonCircuits.coincidentmodes([(1, 0), (3, 0), (0, 1)], (1.0, 3.0); conjugates = true)
+((3, 0), (0, 1))
+
+julia> JosephsonCircuits.coincidentmodes([(1, 0), (0, 1)], (1.0, 3.0); conjugates = true) === nothing
+true
+
+julia> JosephsonCircuits.coincidentmodes([(1, 0, 0), (-2, 0, 1), (0, 1, 0)], (1.0, sqrt(2), 3.0); conjugates = false)
+((1, 0, 0), (-2, 0, 1))
+```
+"""
+function coincidentmodes(modes::Vector{NTuple{N,Int}}, w::NTuple{N,Real};
+        conjugates::Bool) where {N}
+    # the harmonics of one tone are distinct frequencies
+    N > 1 || return nothing
+    wmodes = calcmodefreqs(w, modes)
+    frequency(i) = conjugates ? abs(wmodes[i]) : wmodes[i]
+    scales = [sum(j -> abs(float(mode[j]*w[j])), 1:N) for mode in modes]
+    largest = maximum(scales; init = 0.0)
+    order = sortperm(eachindex(modes); by = frequency)
+    # in the order of the frequencies, the modes which can coincide with
+    # one follow it up to the gap the largest scale allows
+    for a in eachindex(order)
+        i = order[a]
+        for b in a+1:length(order)
+            j = order[b]
+            gap = frequency(j) - frequency(i)
+            isnumericallyzero(gap, scales[i] + largest, 2N) || break
+            if isnumericallyzero(gap, scales[i] + scales[j], 2N)
+                # the pair in the order of the modes
+                return i < j ? (modes[i], modes[j]) : (modes[j], modes[i])
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    checkcoincidentmodes(modes, w; conjugates)
+
+Throw an `ArgumentError` when two of the retained `modes` of the tones `w`
+are at the same frequency ([`coincidentmodes`](@ref)), naming the pair and
+the combination of the tones which vanishes: harmonic balance over
+independent tones would carry that frequency as two independent unknowns,
+which is not the periodic state of commensurate tones.
+"""
+function checkcoincidentmodes(modes::Vector{NTuple{N,Int}}, w::NTuple{N,Real};
+        conjugates::Bool) where {N}
+    pair = coincidentmodes(modes, w; conjugates)
+    isnothing(pair) && return nothing
+    a, b = pair
+    wa, wb = sum(a .* w), sum(b .* w)
+    # the two are at one frequency, or at opposite ones
+    relation = conjugates && signbit(wa) != signbit(wb) ? a .+ b : a .- b
+    # in lowest terms, with its first tone counted positively
+    relation = relation .÷ gcd(relation...)
+    relation[findfirst(!iszero, relation)] < 0 && (relation = .-relation)
+    throw(ArgumentError(lazy"The modes $(a) and $(b) are at the same frequency, $(max(abs(wa), abs(wb))) rad/s, for the tone frequencies $(w) rad/s: the tones are commensurate, their combination $(relation) vanishing to rounding, so harmonic balance over independent tones would carry one frequency as two unknowns. Write commensurate tones as one tone at their common fundamental frequency with a source on each driven harmonic, a one tone solve when all of them are, or offset a tone."))
+end
+
+"""
     conjsym(Nw::NTuple{N, Int}, Nt::NTuple{N, Int})
 
 Calculate the conjugate symmetries in the multi-dimensional frequency domain
@@ -645,11 +766,13 @@ fd
  -0.143268+0.0im  -0.143268+0.0im
 ```
 """
-function applynl!(fd::AbstractArray{Complex{T}}, td::AbstractArray{T}, f, irfftplan,
-    rfftplan) where T
+function applynl!(fd::AbstractArray{Complex{T}}, td::AbstractArray{T}, f::F,
+    irfftplan, rfftplan) where {T,F}
 
     applyifft!(td, fd, irfftplan)
-    # broadcasting keeps this device generic
+    # broadcasting keeps this device generic; specialized on `f`, which the
+    # broadcast only passes on, so that its style is inferred and a device
+    # package's broadcast methods leave the host's compiled code valid
     td .= f.(td)
     applyfft!(fd, td, rfftplan)
     return nothing
@@ -733,13 +856,39 @@ JosephsonCircuits.hbmatindices(pumpfreq,
 """
 function hbmatindices(frequencies::Frequencies{N},
     Amatrixmodes::AbstractMatrix{NTuple{N,Int}}; alias::Bool = false) where N
-    modesdict = modeindexdict(frequencies)
-    Nt = frequencies.Nt
-    return [storedmodeindex(modesdict, mode, Nt, alias) for mode in Amatrixmodes]
+    return differenceindices(modeindexdict(frequencies), frequencies.Nt, Amatrixmodes, alias)
 end
 
-# the position of each mode of the untruncated grid in the frequency domain
-# array
+differenceindices(grid, Nt, differences, alias) =
+    [storedmodeindex(grid, mode, Nt, alias) for mode in differences]
+
+# The full array that calcfreqs enumerates has one contiguous signed range
+# per axis. In storage the nonnegative modes come first, then the negative
+# ones. Truncating the retained modes does not change this lookup.
+function fullmodeaxes(f::Frequencies{N}) where N
+    return ntuple(Val(N)) do d
+        n = f.Nw[d]
+        hi = clamp(f.Nharmonics[d], -1, n - 1)
+        (hi - n + 1):hi
+    end
+end
+
+@inline function modeposition(grid::NTuple{N,UnitRange{Int}}, mode::NTuple{N,Int}) where N
+    index, stride = 1, 1
+    for d in 1:N
+        m, axis = mode[d], grid[d]
+        m in axis || return 0
+        n = length(axis)
+        index += stride * (m < 0 ? m + n : m)
+        stride *= n
+    end
+    return index
+end
+
+# An explicitly supplied list may omit modes or present them in another order.
+modeposition(grid::AbstractDict, mode) = get(grid, mode, 0)
+
+# The positions in the supplied mode list, in its own storage order.
 function modeindexdict(frequencies::Frequencies)
     modesdict = Dict{eltype(frequencies.modes),Int}()
     for (i, mode) in enumerate(frequencies.modes)
@@ -749,20 +898,20 @@ function modeindexdict(frequencies::Frequencies)
 end
 
 # The signed position of `mode` in the frequency domain array whose modes
-# `modesdict` indexes: negative for the complex conjugate of a stored mode
+# `grid` indexes: negative for the complex conjugate of a stored mode
 # and zero for a mode which is not stored. With `alias`, a mode which falls
 # outside the grid is first taken back onto it by the periodicity of the
 # transform.
-function storedmodeindex(modesdict, mode::NTuple{N,Int}, Nt::NTuple{N,Int},
+function storedmodeindex(grid, mode::NTuple{N,Int}, Nt::NTuple{N,Int},
     alias::Bool) where N
     if alias
         aliasedmode, conjflag = aliasmode(mode, Nt)
-        k = get(modesdict, aliasedmode, 0)
+        k = modeposition(grid, aliasedmode)
         return conjflag ? -k : k
     end
-    k = get(modesdict, mode, 0)
+    k = modeposition(grid, mode)
     iszero(k) || return k
-    return -get(modesdict, map(-, mode), 0)
+    return -modeposition(grid, map(-, mode))
 end
 
 
@@ -839,57 +988,4 @@ function selfconjmodes(frequencies::Frequencies)
     Nt = frequencies.Nt
     return [all(d -> mod(2*m[d], Nt[d]) == 0, 1:length(Nt))
         for m in frequencies.modes]
-end
-
-"""
-    hbconjmatind(truncfrequencies::Frequencies{N})
-
-Returns a matrix describing which indices of the frequency domain matrix
-(from the RFFT) to pull out and use in the conjugate harmonic balance
-matrix, which is built from the sums of the modes, aliased back onto the
-sampled grid, and describes the coupling between the modes and the
-complex conjugates of the modes (the derivative of the residual with
-respect to the complex conjugates of the node fluxes). A negative index
-means we take the complex conjugate of that element. A zero index means
-that term is not present, so skip it. See also [`hbmatindices`](@ref).
-
-# Examples
-```jldoctest
-julia> freq = JosephsonCircuits.calcfreqsrdft((3,));JosephsonCircuits.hbconjmatind(JosephsonCircuits.removeconjfreqs(JosephsonCircuits.truncfreqs(freq;dc=true,odd=true,even=true,maxintermodorder=2)))
-4×4 Matrix{Int64}:
- 1   2   3   4
- 2   3   4  -4
- 3   4  -4  -3
- 4  -4  -3  -2
-```
-"""
-function hbconjmatind(truncfrequencies::Frequencies{N}) where N
-    frequencies = calcfreqs(truncfrequencies.Nharmonics,
-        truncfrequencies.Nw, truncfrequencies.Nt)
-    return hbconjmatind(frequencies, truncfrequencies)
-end
-
-"""
-    hbconjmatind(frequencies::Frequencies{N},
-        truncfrequencies::Frequencies{N})
-
-Returns a matrix describing which indices of the frequency domain matrix
-(from the RFFT) to pull out and use in the conjugate harmonic balance
-matrix, which is built from the sums of the modes
-`truncfrequencies.modes[i] + truncfrequencies.modes[j]`, aliased back
-onto the sampled grid described by `frequencies`. A negative index means
-we take the complex conjugate of that element. A zero index means that
-term is not present, so skip it. See also [`hbmatindices`](@ref).
-"""
-function hbconjmatind(frequencies::Frequencies{N},
-    truncfrequencies::Frequencies{N}) where N
-
-    truncmodes = truncfrequencies.modes
-    modesdict = modeindexdict(frequencies)
-    Nt = frequencies.Nt
-    # the coupling between the modes and the complex conjugates of the
-    # modes involves the sums of the modes, aliased back onto the sampled
-    # grid of the untruncated frequencies; the sums are read and not kept
-    return [storedmodeindex(modesdict, truncmodes[i] .+ truncmodes[j], Nt, true)
-        for i in eachindex(truncmodes), j in eachindex(truncmodes)]
 end

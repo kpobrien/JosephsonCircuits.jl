@@ -51,7 +51,7 @@ drive(Ip, fp) = t -> 2Ip*rise(t)*cospi(2fp*t)
 problem = transientproblem(circuit; sources = [TransientSource(1, drive(Ip, fp))])
 steps = 80
 dt = 1/(steps*fp)
-pump = transientsolve(problem, (0.0, 76000dt); dt, method = GaussLegendre(), record = :phases)
+pump = transientsolve(problem, (0.0, 76000dt); dt, record = :phases)
 
 # the signals as directions of the tangent: unit cosine and sine at each frequency
 currents = zeros(1, length(pump.times), 2length(fs))

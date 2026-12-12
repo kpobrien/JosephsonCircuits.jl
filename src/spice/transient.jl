@@ -9,7 +9,7 @@
         maxdata = 2e9)
 
 WRSPICE as the stepping rule of [`transientsolve`](@ref), for
-cross checking the package's own rules against an independent simulator.
+cross checking the package's own rule against an independent simulator.
 The problem's circuit is written as a WRSPICE netlist with each junction
 an instance of the `jj` model (see [`exportnetlist`](@ref)) and each
 drive a current source — a constant one for a waveform given as a
@@ -29,8 +29,10 @@ otherwise write every node of the circuit at every print point, which is
 a gigabyte of a record nothing reads for every thousand nodes and every
 hundred thousand points.
 
-WRSPICE integrates with its own adaptive internal steps: `dt` is the
-grid the sources are sampled on and the output is printed on, and
+WRSPICE integrates with its own adaptive internal steps: the grid of
+[`transientsolve`](@ref), the fewest equal steps no longer than `dt`
+that end on the final time, is the one the sources are sampled on and
+the output is printed on, every `saveevery` steps, and
 `dphimax`, the largest junction phase change WRSPICE allows per internal
 step, controls the accuracy in place of the Newton tolerances, which do
 not apply. `jjaccel` selects WRSPICE's accelerated convergence testing
@@ -49,8 +51,8 @@ junctions of every run share one `jj` model, whose subgap loss is small
 but not zero (`vm = 9.9` of [`exportnetlist`](@ref)), where the
 package's junctions are lossless. The solution's final state fields are NaN,
 since WRSPICE does not hand over a state, and the tangent, the adjoint
-and the noise need a solution of the package's own rules. Its `stats`
-count the steps of the grid, as the package's rules count theirs,
+and the noise need a solution of the package's own rule. Its `stats`
+count the steps of the grid, as the package's rule counts its own,
 whatever is saved; WRSPICE's own internal steps are not reported.
 
 # Examples
@@ -83,14 +85,13 @@ end
 # compiled circuit and its resolved values for the netlist, the drives
 # with their waveforms for the sources, and the port data for the waves.
 function wrspicetransient(p::TransientProblem, tspan, method::WRspice; dt,
-        saveevery, record, initialstate, backend, linearsolver,
+        saveevery, record, initialstate, backend,
         factorization, reuse, checkpointevery, rtol, atol, iterations, maxsteps)
     isempty(p.blocks) || throw(ArgumentError(
         "WRSPICE has no element for a scattering block; give the circuit as lumped elements and transmission lines only."))
     isnothing(p.relations) || throw(ArgumentError(
         "the WRSPICE jj model is the sinusoidal junction; a circuit with another current phase relation cannot run through it."))
     backend isa CPU || throw(ArgumentError("a WRSPICE run lives on the host; backend must be CPU()."))
-    isnothing(linearsolver) || throw(ArgumentError("WRSPICE solves its own steps; it takes no linearsolver."))
     isnothing(factorization) || throw(ArgumentError("WRSPICE solves its own steps; it takes no factorization."))
     isnothing(reuse) || throw(ArgumentError("a WRSPICE run keeps no workspace to reuse."))
     checkpointevery == 0 || throw(ArgumentError("a WRSPICE run records no checkpoints."))
@@ -99,7 +100,7 @@ function wrspicetransient(p::TransientProblem, tspan, method::WRspice; dt,
     initialstate == transientstate(p) || throw(ArgumentError(
         "WRSPICE integrates from the zero state under its own initial conditions; shape the drive with a ramp instead of an initial state."))
     t0, tf, nsteps, h = transientgrid(tspan, dt, maxsteps, saveevery,
-        iterations, rtol, atol, nothing, nothing)
+        iterations, rtol, atol, nothing)
     nsteps % saveevery == 0 || throw(ArgumentError(
         lazy"the $(nsteps) steps of the grid are not a whole number of saves of every $(saveevery); choose dt or saveevery so they divide."))
     printstep = h*saveevery
@@ -134,10 +135,11 @@ function wrspicetransient(p::TransientProblem, tspan, method::WRspice; dt,
     end
 
     N = length(p)
-    arrays = (; voltage, incident, outgoing, phases, endphases = nothing, endrates = nothing, linewaves = nothing,
+    arrays = (; voltage, incident, outgoing, phases, linewaves = nothing,
         history = nothing, flux = nothing, rate = nothing, stages = nothing, checkpoints = nothing, finalwaves = nothing,
         finalstates = nothing, initialflux = zeros(N), initialrate = zeros(N), finalflux = fill(NaN, N),
-        finalrate = fill(NaN, N), blockstates = nothing, initialwaves = nothing, initialstates = nothing)
+        finalrate = fill(NaN, N), blockstates = nothing, initialwaves = nothing, initialstates = nothing,
+        initialdrive = nothing, initialgrid = nothing)
     return TransientSolution(p, method, h, times, arrays, (; steps = nsteps))
 end
 
@@ -241,7 +243,7 @@ end
 
 # the times, the port voltages and the junction phases of a rawfile,
 # validated against the requested grid to `printrtol` of the print step,
-# whose times are formed as the stepping rules form theirs so a
+# whose times are formed as the stepping rule forms its own so a
 # decimated save holds the times of a full one
 function wrspiceread(out::SpiceRaw, p::TransientProblem, junctions, t0, tf,
         h, saveevery, nsteps, record::Symbol; printrtol::Real = 1e-6)

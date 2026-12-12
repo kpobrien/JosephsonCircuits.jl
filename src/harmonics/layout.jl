@@ -32,8 +32,8 @@ contributes: the two by two block `[real(v) -imag(v); imag(v) real(v)]`
 which multiplication by `v` is in the `(real, imag)` coordinates of a
 complex mode, of which a self conjugate (real) mode keeps only the first
 row, the first column, or both. The one rule behind every real form in the
-package: the sparse [`complex_to_real`](@ref), the real Jacobian assembly
-and the block factorization values.
+package: the real linear map of the nonlinear term, the real Jacobian
+assembly and the structured factors' node blocks.
 """
 @inline function realblockterm(v, dr, dc)
     if dc == 0
@@ -164,72 +164,6 @@ complex_to_real(xc::AbstractVector{Complex{T}}, isreal::AbstractVector{Bool}) wh
     complex_to_real!(Vector{T}(undef, realdim(length(xc), isreal)), xc, isreal)
 real_to_complex(xr::AbstractVector{T}, isreal::AbstractVector{Bool}) where {T} =
     real_to_complex!(Vector{Complex{T}}(undef, complexdim(length(xr), isreal)), xr, isreal)
-
-#  sparse matrices
-
-"""
-    complex_to_real(A, rowlayout, collayout) -> SparseMatrixCSC{T,Ti}
-
-Real form of `x -> A*x` under the row layout of its output and the column
-layout of its input, so that `complex_to_real(A, rl, cl) * complex_to_real(x, cl.isreal)
-== complex_to_real(A*x, rl.isreal)`, with the index type `Ti` of `A`. Runs
-one O(nnz) pass to size the output, then one to fill it.
-"""
-function complex_to_real(A::SparseMatrixCSC{Complex{T},Ti}, rl::ModeLayout,
-        cl::ModeLayout) where {T<:Real,Ti<:Integer}
-    _checkdims(A, rl, cl)
-    n = size(A, 2)
-    Ap, Ai, Av = SparseArrays.getcolptr(A), rowvals(A), nonzeros(A)
-    rptr, cptr = rl.ptr, cl.ptr
-
-    total = 0
-    @inbounds for j in 1:n
-        S = 0
-        for idx in Ap[j]:Ap[j+1]-1
-            i = Ai[idx]
-            S += rptr[i+1] - rptr[i]
-        end
-        total += (cptr[j+1] - cptr[j]) * S
-    end
-
-    colptr = Vector{Ti}(undef, cl.rdim + 1)
-    rowval = Vector{Ti}(undef, total)
-    nzval  = Vector{T}(undef, total)
-    colptr[1] = 1
-    k = 1
-    @inbounds for j in 1:n
-        c0 = cptr[j]
-        wc = cptr[j+1] - c0
-        k0 = k
-        for idx in Ap[j]:Ap[j+1]-1
-            i  = Ai[idx]
-            r0 = rptr[i]
-            wr = rptr[i+1] - r0
-            a  = Av[idx]
-            rowval[k]      = r0
-            rowval[k+wr-1] = ifelse(wr == 2, r0 + one(r0), r0)
-            nzval[k]       = realblockterm(a, 0, 0)
-            nzval[k+wr-1]  = realblockterm(a, wr - 1, 0)
-            k += wr
-        end
-        S = k - k0
-        colptr[c0+1] = k
-        if wc == 2
-            # the second column of each block, with the rows of the first
-            copyto!(rowval, k, rowval, k0, S)
-            for idx in Ap[j]:Ap[j+1]-1
-                i  = Ai[idx]
-                wr = rptr[i+1] - rptr[i]
-                d  = Av[idx]
-                nzval[k]      = realblockterm(d, 0, 1)
-                nzval[k+wr-1] = realblockterm(d, wr - 1, 1)
-                k += wr
-            end
-            colptr[c0+2] = k
-        end
-    end
-    return SparseMatrixCSC{T,Ti}(rl.rdim, cl.rdim, colptr, rowval, nzval)
-end
 
 @inline function _checkdims(A, rl::ModeLayout, cl::ModeLayout)
     rl.dim == size(A, 1) || throw(DimensionMismatch(
@@ -460,7 +394,6 @@ function gathervalues!(dest::AbstractArray, src::AbstractVector,
     backend = KernelAbstractions.get_backend(dest)
     kernel! = gatherkernel!(backend)
     kernel!(dest, src, index; ndrange = length(index))
-    KernelAbstractions.synchronize(backend)
     return dest
 end
 
@@ -479,7 +412,6 @@ function scattervalues!(dest::AbstractVector, src::AbstractVector,
     backend = KernelAbstractions.get_backend(src)
     kernel! = scatterkernel!(backend)
     kernel!(dest, src, index; ndrange = length(index))
-    KernelAbstractions.synchronize(backend)
     return dest
 end
 

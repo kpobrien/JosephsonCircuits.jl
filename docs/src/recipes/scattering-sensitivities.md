@@ -16,7 +16,7 @@ The plotting code requires `Plots` and ForwardDiff in addition to `JosephsonCirc
 
 A [`ScatteringParameters`](@ref) block depends on a design parameter through the analytic derivative its `derivatives` keyword states: here a matched transmission line section in front of the amplifier, with the derivative of the reflection with respect to the line length. A matched lossless line delays the reflection on its way in and out, so the gain does not depend on the length, and the phase of `S11` turns by `-2*w*len/vphase` per fractional change of the length, which the example compares with. A block which states no derivative (measured Touchstone data, say) is parameter independent and costs nothing.
 
-```julia
+```@example scatteringsensitivities
 using JosephsonCircuits, ForwardDiff
 using Plots
 
@@ -51,8 +51,16 @@ r = designsensitivities(circuit, values, p, ws, wp, sources, (8,), (16,))
 S = r.out.linearized.S((0,),1,(0,),1,:)
 dphase = len .* imag.(r.dSdp((0,),1,(0,),1,:len,:) ./ S)
 delay = -2 .* ws .* len ./ vphase
-println("largest difference from -2*w*len/vphase: ",
-    round(maximum(abs, dphase .- delay); sigdigits = 2), " rad")
+@assert r.out.nonlinear.solverinfo.converged
+@assert maximum(abs, dphase .- delay) < 1e-5
+maximum(abs, dphase .- delay)
+```
+
+The largest difference from `-2*w*len/vphase`, in radians, is the
+tolerance of the pump solve: `rtol = 1e-12` takes it to about `1e-13`.
+The two curves:
+
+```@example scatteringsensitivities
 plot(ws/(2*pi*1e9), dphase,
     label="JosephsonCircuits.jl",
     xlabel="Frequency (GHz)",
@@ -60,8 +68,4 @@ plot(ws/(2*pi*1e9), dphase,
 plot!(ws/(2*pi*1e9), delay,
     label="-2*w*len/vphase",
     linestyle=:dash)
-```
-
-```
-largest difference from -2*w*len/vphase: 1.3e-7 rad
 ```

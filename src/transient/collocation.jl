@@ -1,139 +1,38 @@
-# The two stage Gauss-Legendre collocation on the second order system: two
-# stage fluxes per step, solved together by the shared Newton engine on the
-# true stage equations, with the correction from one complex factorization.
-# The stage matrix of the tableau has the conjugate eigenvalues
-# `mu = 3 ± i sqrt(3)`, so with one frozen junction stiffness the two
-# stages decouple into the complex system `(mu/h)^2 C + (mu/h) G + L + J*`
-# and its conjugate, of which one is solved; that is a simplified Newton,
-# converging linearly on the true residual. The complex matrix is the
-# harmonic balance real Jacobian plan's assembly of the real part on its
-# pattern, plus a constant imaginary part on the same pattern. The tangent
-# and the adjoint, which are linear, solve the linearized stage equations
-# exactly instead: the real matrix of both stages, each at its own junction
-# stiffness, factorized at each step (see `StagePlan`).
+# The collocation machinery of the stepping rule on the second order
+# system: the entries of its tableau, the rational blocks' stage algebra, and the real
+# matrix of a step's stages, which the tangent and the adjoint, linear,
+# factorize at each step on the stage equations' exact linearization, each
+# stage at its own junction stiffness (see `StagePlan`).
 
-"""
-    GaussLegendre()
+# the entries of a column major square tuple
+@inline entry(m::NTuple{Q}, i, j) where {Q} = m[i + isqrt(Q)*(j - 1)]
 
-The two stage Gauss-Legendre collocation on the flux and its rate, the
-default of [`transientsolve`](@ref): fourth order, A-stable, symplectic,
-and free of numerical damping, so a lossless LC oscillation keeps its
-energy and a resonator's angular frequency `w` is warped by
-`(w dt)^4/720` rather than the trapezoidal rule's `(w dt)^2/12`. Each
-step solves the two stage equations together, by Newton on one
-complex factorization of the stage matrix at a frozen junction
-stiffness, refreshed as the trapezoidal rule's is. Not L-stable: an
-unresolved fast mode is not damped, as the trapezoidal rule does not damp
-it.
-
-Along a direction of the state without capacitance the equations are
-algebraic. Where a resistor acts along it the rate is what the
-constraint determines, read from it at the endpoint, and converges at
-fourth order as the rest of the state does. Where none does the
-constraint is on the flux alone: a junction on the direction or a source
-driving it makes it nonlinear or moving, and each step projects its
-endpoint onto it, while a linear constraint no source drives is an
-invariant of the rule and holds by itself. The rate along every such
-direction is not the rule's, whose update carries the rounding of every
-stage solve forward along it, but is read from the differentiated
-constraint wherever the state is reported, as the trapezoidal rule's is;
-where a scattering block is on a direction, whose states move the
-constraint at a rate the reading would have to solve for with the
-block's port currents, the rate along the projected directions is the
-derivative of the cubic through the state, the two stages and the
-projected endpoint, third order. The tangent and the adjoint of a
-Gauss-Legendre solve differentiate the full stage equations, the
-projection and the readings included, and are exact for the recorded
-steps: each step's linearized stage equations, the real matrix of both
-stages at the step's recorded phases with the blocks' coupling at the
-stages' weights, are factorized at the step and solved once for every
-direction, the adjoint's by the transpose of the same matrix.
-"""
-struct GaussLegendre <: AbstractTransientIntegrator end
-
-# The tableau, and what a step reads of it: the abscissae `c`, the
-# tableau `A`, which the rational blocks' stages read, its inverse
-# `A^{-1}` and the square of that as column major tuples, `A^{-1} 1`, the endpoint
-# weights `b' A^{-1}` of the flux and `b' A^{-2}` of the rate, the
-# predictor of the next stages from the last increments, and the
-# eigenvalue `mu` of `A^{-1}` in the upper half plane with the entries of
-# its eigenvector matrix `T = [t conj(t)]` and of the inverse the stage
-# transform reads, and the derivative at the endpoint of the cubic
-# through the state, the two stages and the endpoint, as weights on the
-# four, for the rate along an algebraic direction a block is on.
-struct GaussCoefficients
-    c::NTuple{2,Float64}
-    a::NTuple{4,Float64}
-    ainv::NTuple{4,Float64}
-    ainv2::NTuple{4,Float64}
-    ainvone::NTuple{2,Float64}
-    ex::NTuple{2,Float64}
-    ev::NTuple{2,Float64}
-    predict::NTuple{4,Float64}
-    endrate::NTuple{4,Float64}
-    mu::ComplexF64
-    t11::ComplexF64
-    t21::ComplexF64
-    tinv11::ComplexF64
-    tinv12::ComplexF64
-end
-
-function gausscoefficients()
-    s3 = sqrt(3.0)
-    A = [1/4 1/4-s3/6; 1/4+s3/6 1/4]
-    c = (1/2 - s3/6, 1/2 + s3/6)
-    b = [1/2, 1/2]
-    Ainv = inv(A)
-    Ainv2 = Ainv*Ainv
-    mu = 3 + im*s3
-    t = [-3 + 2s3, im*s3]
-    T = [t conj(t)]
-    Tinv = inv(T)
-    # the eigen decomposition of A^{-1} the transform relies on
-    isapprox(Ainv*t, mu .* t; rtol = 1e-12) || error("the Gauss-Legendre transform is inconsistent.")
-    ex = transpose(b)*Ainv
-    ev = transpose(b)*Ainv2
-    # the start of the next step's stages: the collocation polynomial of
-    # the step just taken, the quadratic through the state and the two
-    # stage increments, extrapolated to the new stage times and taken
-    # relative to the new state, as fixed coefficients on the increments
-    M = [c[1] c[1]^2; c[2] c[2]^2]
-    P = [c[1] 2c[1]+c[1]^2; c[2] 2c[2]+c[2]^2]*inv(M)
-    # the derivative at 1 of the Lagrange basis on the nodes 0, c1, c2, 1
-    nodes = (0.0, c[1], c[2], 1.0)
-    endrate = ntuple(4) do j
-        sum(prod((1 - nodes[l])/(nodes[j] - nodes[l]) for l in 1:4 if l != j && l != m; init = 1.0)/(nodes[j] - nodes[m])
-            for m in 1:4 if m != j)
-    end
-    isapprox(sum(endrate[j]*nodes[j]^3 for j in 1:4), 3.0; atol = 1e-12) || error("the endpoint derivative is inconsistent.")
-    return GaussCoefficients(c, (A[1, 1], A[2, 1], A[1, 2], A[2, 2]), (Ainv[1, 1], Ainv[2, 1], Ainv[1, 2], Ainv[2, 2]),
-        (Ainv2[1, 1], Ainv2[2, 1], Ainv2[1, 2], Ainv2[2, 2]), (sum(Ainv[1, :]), sum(Ainv[2, :])),
-        (ex[1], ex[2]), (ev[1], ev[2]), (P[1, 1], P[2, 1], P[1, 2], P[2, 2]), endrate, mu, T[1, 1], T[2, 1], Tinv[1, 1], Tinv[1, 2])
-end
-
-# the entries of a column major 2 by 2 tuple
-@inline entry(m::NTuple{4,Float64}, i, j) = m[i + 2(j - 1)]
-
-# The stage algebra of a rational block. Its states at the two stages are
+# The stage algebra of a rational block. Its states at the stages are
 # linear in the state at the start and the incident waves at the stages,
 # `Z = Zz z + Zu U` with `Z = M^(-1) (1 (x) I)` and `Zu = M^(-1) h (A_tab (x) B)`
 # for `M = I - h A_tab (x) A`, the reflected waves are `b = C Z + D U`,
-# and the state at the end is `z' = Ez z + Eu U` with the Gauss weights;
+# and the state at the end is `z' = Ez z + Eu U` with the rule's weights;
 # all constant matrices, factorized once per step size. In the complex
 # stage basis the same algebra is the block's scattering matrix at the
-# stage frequency `mu/h`, which the frozen operator carries exactly.
+# stage frequency `mu/h`, which the frozen operator carries exactly. The
+# rule's first stage is the start of the step, whose incident waves
+# `u_0` enter as well, with its tableau's column `alpha` on the first
+# stage: `Z = Zz z + Zu U + Z0 u_0`, `Zz = M^(-1) (1 (x) I + h alpha (x)
+# A)`, `Z0 = M^(-1) h (alpha (x) B)`, and `z' = Ez z + Eu U + E0 u_0`.
 struct RationalStage
     block::Int
     Zz::Matrix{Float64}
     Zu::Matrix{Float64}
     Ez::Matrix{Float64}
     Eu::Matrix{Float64}
+    Z0::Matrix{Float64}
+    E0::Matrix{Float64}
 end
 
 
 # The coupling of every rational block's stage algebra, grouped: sparse
-# operators on the stage stacked unknowns `[stage 1; stage 2]` of a
-# batch, so that the reflected waves of all the blocks at both stages,
+# operators on the stage stacked unknowns `[stage 1; ...; stage s]` of a
+# batch, so that the reflected waves of all the blocks at every stage,
 # and their states after the step, are a few products on the backend
 # with no per-block or per-condition work on the host. With `G` the
 # gather of the rates across the ports and the port currents, `S` the
@@ -149,7 +48,11 @@ end
 # `E_d = E_u W_d G`, `E_x = E_u W_x G`; the transposes the adjoint reads;
 # and on the host the output matrices `C_j` for the resting waves. A circuit
 # without a pumped block has the one term `S C_0`, which is the coupling
-# of a block which does not convert.
+# of a block which does not convert. The stacked states and the update
+# take the rate `v` and the flux `x` at the start of the step as well,
+# through the incident waves at the first stage and the start's part of
+# the stage rates, `-r_i v`: `P_v`, `P_s` and `E_v`, `E_s`, with their
+# transposes.
 struct RationalCoupling{M}
     nstates::Int
     Pd::M
@@ -163,6 +66,15 @@ struct RationalCoupling{M}
     Ezt::M
     Edt::M
     Ext::M
+    start::Bool
+    Pv::M
+    Ps::M
+    Ev::M
+    Es::M
+    Pvt::M
+    Pst::M
+    Evt::M
+    Est::M
     # the scatter of the output of each term onto the blocks' rows,
     # `(n, nstates)`, and its transpose
     SC::Vector{M}
@@ -195,24 +107,34 @@ struct RationalCoupling{M}
     # entrywise one is needed
     SCabs::Vector{M}
     SCrows::Vector{Float64}
+    # the stacked states' matrices entrywise in magnitude, `|P_d|`,
+    # `|P_x|`, `|P_z|`, `|P_v|`, `|P_s|`, which bound their rounding against
+    # the terms they sum, and the largest row sums of the first three
+    Pdabs::M
+    Pxabs::M
+    Pzabs::M
+    Pvabs::M
+    Psabs::M
+    Prows::NTuple{3,Float64}
 end
 
-function rationalcoupling(p::TransientProblem, stages::Vector{RationalStage}, gc::GaussCoefficients, h, Lscale,
+function rationalcoupling(p::TransientProblem, stages::Vector{RationalStage}, tab::LobattoCoefficients, h, Lscale,
         blockgather::SparseMatrixCSC, blockscatter::SparseMatrixCSC, backend)
     nports = size(blockscatter, 2)
     nz = blockstates(p)
-    # the incident waves at both stages, `(2 nports)` stage major, from
-    # the gathered rates and currents at both stages, `(4 nports)`
+    s = stagecount(tab)
+    # the incident waves at the stages, `(s nports)` stage major, from
+    # the gathered rates and currents at the stages, `(2 s nports)`
     di, dj, dv = Int[], Int[], Float64[]
     xi, xj, xv = Int[], Int[], Float64[]
     offset, prow = 0, 0
     for b in p.blocks
         np = length(b.signal)
-        for i in 1:2, q in 1:np
+        for i in 1:s, q in 1:np
             row = (i - 1)*nports + prow + q
-            for l in 1:2
+            for l in 1:s
                 push!(di, row); push!(dj, (l - 1)*2nports + offset + q)
-                push!(dv, entry(gc.ainv, i, l)/h*phi0/(2sqrt(b.R[q])))
+                push!(dv, entry(tab.ainv, i, l)/h*phi0/(2sqrt(b.R[q])))
             end
             push!(xi, row); push!(xj, (i - 1)*2nports + offset + np + q)
             push!(xv, sqrt(b.R[q])*phi0/(2Lscale))
@@ -220,11 +142,11 @@ function rationalcoupling(p::TransientProblem, stages::Vector{RationalStage}, gc
         offset += 2np
         prow += np
     end
-    Wd = sparse(di, dj, dv, 2nports, 4nports)
-    Wx = sparse(xi, xj, xv, 2nports, 4nports)
+    Wd = sparse(di, dj, dv, s*nports, 2s*nports)
+    Wx = sparse(xi, xj, xv, s*nports, 2s*nports)
     # qualified: the package's quantum optics library defines a dense
     # `blockdiag` of its own
-    Gs = SparseArrays.blockdiag(blockgather, blockgather)
+    Gs = SparseArrays.blockdiag(ntuple(_ -> blockgather, s)...)
     # the stacked states at the stages from the incident waves and from
     # the states, and the states' update
     ui, uj, uv = Int[], Int[], Float64[]
@@ -241,8 +163,8 @@ function rationalcoupling(p::TransientProblem, stages::Vector{RationalStage}, gc
         # the stage algebra of a block whose realization is several
         # filters side by side, a pumped block's, is block diagonal over
         # them, and its structural zeros are not stored
-        for i in 1:2, k in 1:nzb
-            for l in 1:2, r in 1:np
+        for i in 1:s, k in 1:nzb
+            for l in 1:s, r in 1:np
                 v = rs.Zu[(i - 1)*nzb + k, (l - 1)*np + r]
                 iszero(v) || (push!(ui, zrow(i, k)); push!(uj, ucol(l, r)); push!(uv, v))
             end
@@ -255,19 +177,31 @@ function rationalcoupling(p::TransientProblem, stages::Vector{RationalStage}, gc
             v = rs.Ez[k, l]
             iszero(v) || (push!(ei, zb + k); push!(ej, zb + l); push!(ev, v))
         end
-        for k in 1:nzb, i in 1:2, q in 1:np
+        for k in 1:nzb, i in 1:s, q in 1:np
             v = rs.Eu[k, (i - 1)*np + q]
             iszero(v) || (push!(fi, zb + k); push!(fj, ucol(i, q)); push!(fv, v))
         end
     end
-    Zu = sparse(ui, uj, uv, 2nz, 2nports)
-    Zz = sparse(zi, zj, zv, 2nz, nz)
+    Zu = sparse(ui, uj, uv, s*nz, s*nports)
+    Zz = sparse(zi, zj, zv, s*nz, nz)
     Ezb = sparse(ei, ej, ev, nz, nz)
-    Eub = sparse(fi, fj, fv, nz, 2nports)
+    Eub = sparse(fi, fj, fv, nz, s*nports)
     Pd = Zu*Wd*Gs
     Px = Zu*Wx*Gs
     Ed = Eub*Wd*Gs
     Ex = Eub*Wx*Gs
+    # the start's rate and flux: the incident waves at the first stage,
+    # `W1d G v + W1x G x`, and the start's part of the stage rates,
+    # `-r_i W1d G v` at stage `i`
+    start = any(!iszero, startcolumn(tab))
+    W1d, W1x = startwaves(p, nports, Lscale)
+    r = startrateweights(tab)
+    Wv = sparse(kron(reshape(-collect(r), :, 1), W1d*blockgather))
+    Z0, E0 = startstates(stages, p, s, nz, nports, prows)
+    Pv = Zu*Wv + Z0*W1d*blockgather
+    Ps = Z0*W1x*blockgather
+    Ev = Eub*Wv + E0*W1d*blockgather
+    Es = E0*W1x*blockgather
     # the output terms: the unconverted response of every block, then
     # each modulated output of the pumped blocks
     Cblk = SparseMatrixCSC{Float64,Int}[]
@@ -299,12 +233,15 @@ function rationalcoupling(p::TransientProblem, stages::Vector{RationalStage}, gc
     SC = [blockscatter*C for C in Cblk]
     Phost = sparse(Pd + Px)
     modulated = sort!(unique!(reduce(vcat, [rowvals(C) for C in Cblk[2:end]]; init = Int[])))
-    W = [d((Cblk[j]*Phost[(i - 1)*nz + 1:i*nz, :])[modulated, :]) for i in 1:2 for j in 2:length(Cblk)]
+    W = [d((Cblk[j]*Phost[(i - 1)*nz + 1:i*nz, :])[modulated, :]) for i in 1:s for j in 2:length(Cblk)]
     return RationalCoupling(nz, d(Pd), d(Px), d(Zz), d(Ezb), d(Ed), d(Ex),
         d(t(Px)), d(t(Zz)), d(t(Ezb)), d(t(Ed)), d(t(Ex)),
+        start, d(Pv), d(Ps), d(Ev), d(Es), d(t(Pv)), d(t(Ps)), d(t(Ev)), d(t(Es)),
         [d(M) for M in SC], [d(t(M)) for M in SC], terms, Cblk,
         sparse(blockscatter), Phost, modulated, W,
-        [d(abs.(M)) for M in SC], [opnorm(M, Inf) for M in SC])
+        [d(abs.(M)) for M in SC], [opnorm(M, Inf) for M in SC],
+        d(abs.(Pd)), d(abs.(Px)), d(abs.(Zz)), d(abs.(Pv)), d(abs.(Ps)),
+        (opnorm(sparse(Pd), Inf), opnorm(sparse(Px), Inf), opnorm(sparse(Zz), Inf)))
 end
 
 # the weight of every output term at the time `t`: one for the
@@ -317,22 +254,76 @@ function modulationweights!(w::AbstractVector, p::TransientProblem, cp::Rational
 end
 
 
-function rationalstages(p::TransientProblem, gc::GaussCoefficients, h)
-    tableau = [entry(gc.a, i, j) for i in 1:2, j in 1:2]
+function rationalstages(p::TransientProblem, tab::LobattoCoefficients, h)
+    s = stagecount(tab)
+    tableau = [entry(tab.a, i, j) for i in 1:s, j in 1:s]
+    alpha = reshape(collect(startcolumn(tab)), :, 1)
+    b0 = startweight(tab)
+    start = any(!iszero, alpha)
     stages = RationalStage[]
     for (k, b) in enumerate(p.blocks)
         nz = size(b.A, 1)
         nz == 0 && continue
-        M = Matrix{Float64}(I, 2nz, 2nz) - h .* kron(tableau, b.A)
+        np = size(b.B, 2)
+        M = Matrix{Float64}(I, s*nz, s*nz) - h .* kron(tableau, b.A)
         F = lu(M)
-        Zz = F \ kron(ones(2, 1), Matrix{Float64}(I, nz, nz))
+        ones1 = kron(ones(s, 1), Matrix{Float64}(I, nz, nz))
+        Zz = F \ (start ? ones1 .+ h .* kron(alpha, b.A) : ones1)
         Zu = F \ (h .* kron(tableau, b.B))
-        Asum = hcat(b.A, b.A)
-        Ez = Matrix{Float64}(I, nz, nz) .+ (h/2) .* (Asum*Zz)
-        Eu = (h/2) .* (Asum*Zu .+ hcat(b.B, b.B))
-        push!(stages, RationalStage(k, Zz, Zu, Ez, Eu))
+        Z0 = start ? F \ (h .* kron(alpha, b.B)) : zeros(s*nz, 0)
+        # the weights on the stages' rates, the first stage's `b0` where
+        # it is the start
+        Ab = reduce(hcat, [tab.b[i] .* b.A for i in 1:s])
+        Ez = Matrix{Float64}(I, nz, nz) .+ h .* (Ab*Zz)
+        start && (Ez .+= (h*b0) .* b.A)
+        Eu = h .* (Ab*Zu .+ reduce(hcat, [tab.b[i] .* b.B for i in 1:s]))
+        E0 = start ? h .* (Ab*Z0 .+ b0 .* b.B) : zeros(nz, 0)
+        push!(stages, RationalStage(k, Zz, Zu, Ez, Eu, Z0, E0))
     end
     return stages
+end
+
+# The incident waves of the blocks' ports from the gathered rates and
+# currents of one time, `(nports, 2 nports)`: the rate's part and the
+# current's, as `rationalcoupling` weighs them at each stage.
+function startwaves(p::TransientProblem, nports::Int, Lscale)
+    di, dj, dv = Int[], Int[], Float64[]
+    xi, xj, xv = Int[], Int[], Float64[]
+    offset, prow = 0, 0
+    for b in p.blocks
+        np = length(b.signal)
+        for q in 1:np
+            push!(di, prow + q); push!(dj, offset + q); push!(dv, phi0/(2sqrt(b.R[q])))
+            push!(xi, prow + q); push!(xj, offset + np + q); push!(xv, sqrt(b.R[q])*phi0/(2Lscale))
+        end
+        offset += 2np
+        prow += np
+    end
+    return sparse(di, dj, dv, nports, 2nports), sparse(xi, xj, xv, nports, 2nports)
+end
+
+# the stacked states at the stages and the states' update from the
+# incident waves at the first stage, `(s nstates, nports)` and
+# `(nstates, nports)`, each block's `Z0` and `E0` placed; empty where the
+# rule's first stage is not the start
+function startstates(stages::Vector{RationalStage}, p::TransientProblem, s::Int, nz::Int, nports::Int, prows)
+    zi, zj, zv = Int[], Int[], Float64[]
+    ei, ej, ev = Int[], Int[], Float64[]
+    for rs in stages
+        size(rs.Z0, 2) == 0 && continue
+        b = p.blocks[rs.block]
+        np, nzb = length(b.signal), size(b.A, 1)
+        pr, zb = prows[rs.block], b.zbase
+        for i in 1:s, k in 1:nzb, q in 1:np
+            v = rs.Z0[(i - 1)*nzb + k, q]
+            iszero(v) || (push!(zi, (i - 1)*nz + zb + k); push!(zj, pr + q); push!(zv, v))
+        end
+        for k in 1:nzb, q in 1:np
+            v = rs.E0[k, q]
+            iszero(v) || (push!(ei, zb + k); push!(ej, pr + q); push!(ev, v))
+        end
+    end
+    return sparse(zi, zj, zv, s*nz, nports), sparse(ei, ej, ev, nz, nports)
 end
 
 # the rational blocks' frequency dependent hybrid entries at the complex
@@ -357,15 +348,15 @@ function rationalmatrix(p::TransientProblem, s, Lscale, n)
     return sparse(rows, cols, vals, n, n)
 end
 
-# The values of one orientation of the two stages' matrix (see
-# `StagePlan`), the matrix or its transpose, in the compressed column order
-# of that orientation, with its pattern `colptr` and `rowval`: the constant
-# part `base`, and gathered per stored entry in a fixed order, so that a
-# matrix is the same whatever assembles it, the junction terms, `jcoef`
-# times the stiffness of the junction and stage `jrow` (the junctions at the
-# first stage, then at the second), and the converted outputs, `bval` times
-# the weight `brow` of the term and stage (the terms at the first stage,
-# then at the second).
+# The values of one orientation of the stages' matrix (see `StagePlan`),
+# the matrix or its transpose, in the compressed column order of that
+# orientation, with its pattern `colptr` and `rowval`: the constant part
+# `base`, and gathered per stored entry in a fixed order, so that a matrix
+# is the same whatever assembles it, the junction terms, `jcoef` times the
+# stiffness of the junction and stage `jrow` (the junctions at the first
+# stage, then at the next), and the converted outputs, `bval` times the
+# weight `brow` of the term and stage (the terms at the first stage, then
+# at the next).
 struct StageGather{VF, VI}
     colptr::VI
     rowval::VI
@@ -381,8 +372,8 @@ end
 """
     StagePlan
 
-The real matrix of a Gauss-Legendre step's two stages, which the tangent
-and the adjoint solve. On the stage stacked unknowns `[stage 1; stage 2]`
+The real matrix of a collocation step's stages, which the tangent and the
+adjoint solve. On the stage stacked unknowns `[stage 1; ...; stage s]`
 its block `(i, l)` is
 
     A2_il C/h^2 + A1_il G/h + delta_il (L + J_i) - B_il,
@@ -396,14 +387,16 @@ coupling, in every block. The plan holds the pattern on the host, the
 values' gather in the matrix's own order (see `StageGather`), which a
 host factorization and the adjoint's device factorization read, and on a
 device in its transpose's order, which the device reads the matrix in for
-the tangent; the counts of the junctions and of the output terms; whether
-the matrix is constant, without junctions and converted outputs; and the
-host's fill reducing ordering of the pattern, each node's two stages
-together in the step operator's order, rows and columns, which differ
+the tangent; the counts of the stages, of the junctions and of the output
+terms; whether the matrix is constant, without junctions and converted
+outputs; and the host's fill reducing ordering of the pattern, each
+node's stages together in the step operator's order, rows and columns,
+which differ
 where the step operator's diagonal has gaps.
 """
 struct StagePlan{G}
     n::Int
+    nstages::Int
     nj::Int
     nterms::Int
     constant::Bool
@@ -411,24 +404,29 @@ struct StagePlan{G}
     natural::G
     transposed::Union{Nothing, G}
     ordering::FactorizationCache
+    # the batched LU's static plans of the matrix, for the tangent, and of
+    # its transpose, for the adjoint, from the pattern alone, each planned
+    # at the first response that asks and kept for the responses after
+    staticplans::Vector{Any}
     # the only constructor, and it takes the parameter, which a host's
     # plan leaves to its plain field alone
-    StagePlan{G}(n, nj, nterms, constant, pattern, natural, transposed, ordering) where {G} =
-        new{G}(n, nj, nterms, constant, pattern, natural, transposed, ordering)
+    StagePlan{G}(n, nstages, nj, nterms, constant, pattern, natural, transposed, ordering) where {G} =
+        new{G}(n, nstages, nj, nterms, constant, pattern, natural, transposed, ordering, Any[nothing, nothing])
 end
 
-# the plan of a system's two stages' matrix from its scaled matrices `C`,
+# the plan of a system's stages' matrix from its scaled matrices `C`,
 # `G`, `L`, the step operator `K`, all on the host, the junction incidence
 # `RJ` and the blocks' coupling or nothing, on `backend`
-function stageplan(C, G, L, K, RJ, gc::GaussCoefficients, h, coupling, backend)
+function stageplan(C, G, L, K, RJ, tab::LobattoCoefficients, h, coupling, backend)
     n, nj = size(K, 1), size(RJ, 1)
+    s = stagecount(tab)
     # the blocks' coupling of stage `l` into stage `i` through each output
     # term: the unconverted response at the weight one, then the converted
     # outputs at the stage's weights
     nz = isnothing(coupling) ? 0 : coupling.nstates
     nterms = isnothing(coupling) ? 0 : length(coupling.Cblk)
     blocks = [sparse(coupling.Shost*coupling.Cblk[j]*coupling.Phost[(i - 1)*nz + 1:i*nz, (l - 1)*n + 1:l*n])
-        for j in 1:nterms, i in 1:2, l in 1:2]
+        for j in 1:nterms, i in 1:s, l in 1:s]
     # every entry as row, column and value in the matrix's coordinates:
     # the constant part, the junction terms with their stiffness's row, and
     # the converted outputs with their weight's
@@ -440,32 +438,52 @@ function stageplan(C, G, L, K, RJ, gc::GaussCoefficients, h, coupling, backend)
         append!(rb, I .+ (i - 1)*n); append!(cb, J .+ (l - 1)*n); append!(vb, s .* V)
         nothing
     end
-    for i in 1:2, l in 1:2
-        place!(C, i, l, entry(gc.ainv2, i, l)/h^2)
-        place!(G, i, l, entry(gc.ainv, i, l)/h)
+    for i in 1:s, l in 1:s
+        place!(C, i, l, entry(tab.ainv2, i, l)/h^2)
+        place!(G, i, l, entry(tab.ainv, i, l)/h)
         i == l && place!(L, i, l, 1.0)
         nterms > 0 && place!(blocks[1, i, l], i, l, -1.0)
     end
     RJt = sparse(transpose(RJ))
-    for i in 1:2, k in 1:nj, pa in nzrange(RJt, k), pb in nzrange(RJt, k)
+    for i in 1:s, k in 1:nj, pa in nzrange(RJt, k), pb in nzrange(RJt, k)
         push!(rj, rowvals(RJt)[pa] + (i - 1)*n); push!(cj, rowvals(RJt)[pb] + (i - 1)*n)
         push!(jrow, k + (i - 1)*nj); push!(jcoef, nonzeros(RJt)[pa]*nonzeros(RJt)[pb])
     end
-    for j in 2:nterms, i in 1:2, l in 1:2
+    for j in 2:nterms, i in 1:s, l in 1:s
         I, J, V = SparseArrays.findnz(blocks[j, i, l])
         append!(rt, I .+ (i - 1)*n); append!(ct, J .+ (l - 1)*n)
         append!(brow, fill(j + (i - 1)*nterms, length(I))); append!(bval, .-V)
     end
     # the pattern: the step operator's, the junction pairs' and the
     # blocks' coupling's, in every block
-    units = (I, J) -> sparse(mod1.(I, n), mod1.(J, n), zeros(length(I)), n, n)
-    P = spaddkeepzeros(spaddkeepzeros(spaddkeepzeros(SparseMatrixCSC(n, n, copy(SparseArrays.getcolptr(K)), copy(rowvals(K)),
-        zeros(nnz(K))), units(rb, cb)), units(rj, cj)), units(rt, ct))
-    pattern = sparse([P P; P P])
+    kcol = Vector{Int}(undef, nnz(K))
+    for j in 1:n
+        kcol[nzrange(K, j)] .= j
+    end
+    P = sparse(vcat(rowvals(K), mod1.(rb, n), mod1.(rj, n), mod1.(rt, n)), vcat(kcol, mod1.(cb, n), mod1.(cj, n),
+        mod1.(ct, n)), zeros(nnz(K) + length(rb) + length(rj) + length(rt)), n, n)
+    pattern = stagepattern(P, s)
     gather = transposed -> stagegather(pattern, transposed, (rb, cb, vb), (rj, cj, jrow, jcoef), (rt, ct, brow, bval), backend)
     natural = gather(false)
-    return StagePlan{typeof(natural)}(n, nj, nterms, nj == 0 && isempty(bval), pattern, natural,
+    return StagePlan{typeof(natural)}(n, s, nj, nterms, nj == 0 && isempty(bval), pattern, natural,
         backend isa CPU ? nothing : gather(true), FactorizationCache())
+end
+
+# the pattern of the `s` by `s` blocks of the square `P`, its values zero
+function stagepattern(P::SparseMatrixCSC, s::Int)
+    n, m = size(P, 1), nnz(P)
+    cp, rv = SparseArrays.getcolptr(P), rowvals(P)
+    colptr, rowval = Vector{Int}(undef, s*n + 1), Vector{Int}(undef, s*s*m)
+    colptr[1] = 1
+    q = 0
+    for block in 0:s - 1, j in 1:n
+        for shift in 0:n:(s - 1)*n, e in cp[j]:cp[j + 1] - 1
+            q += 1
+            rowval[q] = rv[e] + shift
+        end
+        colptr[block*n + j + 1] = q + 1
+    end
+    return SparseMatrixCSC(s*n, s*n, colptr, rowval, zeros(s*s*m))
 end
 
 # the gather of the values of the matrix of pattern `pattern`, or of its
@@ -503,17 +521,18 @@ function stagegather(pattern::SparseMatrixCSC, transposed::Bool, constantpart, j
         index(bptr), index(brow[border]), value(bval[border]))
 end
 
-# the fill reducing ordering of the two stages' pattern from the step
-# operator's, `nothing` for KLU's own: each node's two stages one after the
+# the fill reducing ordering of the stages' pattern from the step
+# operator's, `nothing` for KLU's own: each node's stages one after the
 # other, the nodes in the step operator's order, which eliminates the
-# pattern's two by two blocks as that order eliminates its entries. Where
+# pattern's small blocks as that order eliminates its entries. Where
 # the step operator's rows are matched to other columns, its diagonal
 # having gaps (see `fillordering`), each stage's rows are matched to that
 # stage's columns alike, and the fill is the pattern's so permuted.
 function stageordering(ordering, pattern::SparseMatrixCSC, n::Int)
     isnothing(ordering) && return nothing
     perm = orderingpermutation(ordering)
-    stages = p -> vec(transpose(hcat(p, p .+ n)))
+    s = size(pattern, 1) ÷ n
+    stages = p -> vec(transpose(reduce(hcat, [p .+ (i - 1)*n for i in 1:s])))
     if ordering.rows == perm
         pairs = stages(perm)
         fill, _ = symbolicfill(_symmetricpattern(pattern), pairs)
@@ -523,17 +542,18 @@ function stageordering(ordering, pattern::SparseMatrixCSC, n::Int)
     cols = similar(perm)
     cols[ordering.rows] = perm
     rows = stages(ordering.rows)
-    fill, _ = symbolicfill(_symmetricpattern(pattern[:, vcat(cols, cols .+ n)]), rows)
+    fill, _ = symbolicfill(_symmetricpattern(pattern[:, reduce(vcat, [cols .+ (i - 1)*n for i in 1:s])]), rows)
     return FillOrdering(stages(perm), fill, rows)
 end
 
-# What a Gauss-Legendre system holds beyond the trapezoidal one: the
-# coefficients, the imaginary part of the stage matrix on the Jacobian's
-# pattern, the complex matrix the factorization reads, the stage algebra
-# of the rational blocks, and the plan of the two stages' matrix the
-# tangent and the adjoint solve.
-struct GaussStage{V, M, R, SM, P}
-    coefficients::GaussCoefficients
+# What a transient system holds of its collocation rule: the
+# coefficients, the imaginary part of the complex stage matrix, at the
+# eigenvalue `mu` of the inverse tableau in the upper half plane, on the
+# Jacobian's pattern, the complex matrix the factorization reads, the
+# stage algebra of the rational blocks, and the plan of the stages' matrix
+# the tangent and the adjoint solve, built at their first use.
+struct Collocation{C, V, M, R, SM, P}
+    coefficients::C
     imvals::V
     cjacobian::M
     # the complex entries of the rational blocks' unconverted responses
@@ -552,33 +572,67 @@ struct GaussStage{V, M, R, SM, P}
     # factorization, chosen once for the system: every fresh factorization
     # of a condition, a chunk or a checkpoint window on the system takes
     # it, and only reads it, so the chunks of a batch share it across
-    # threads. Empty on a device, which orders its batch itself.
+    # threads. Empty on a device, which orders its batch itself, and under
+    # the batched LU, whose static plan orders it.
     ordering::FactorizationCache
-    # the plan of the two stages' matrix, whose host ordering derives from
-    # the stage matrix's
-    stages::P
+    # the static plan of the stage pattern under the batched LU, a
+    # `StaticLUPlan`, chosen at the system's first batch and kept for the
+    # batches after; nothing until then
+    staticplan::Base.RefValue{Any}
+    # the plan of the stages' matrix, whose host ordering derives from
+    # the stage matrix's, built by the first response that factorizes it
+    # (see `stageplan!`), and nothing until then: a solve alone never
+    # reads it; the lock keeps the chunks of a batch from building it twice
+    stages::Base.RefValue{Union{Nothing, P}}
+    stageslock::ReentrantLock
     # The only constructor, and it takes the parameters: `SM` appears in
     # the union field alone, so a circuit without a coupling passes
-    # `nothing` and leaves it with nothing to infer from. `gaussstage`
+    # `nothing` and leaves it with nothing to infer from. `collocation`
     # reads it off the backend.
-    GaussStage{V, M, R, SM, P}(coefficients, imvals, cjacobian, rationalvals, coupling, pumped, ordering,
-        stages) where {V, M, R, SM, P} =
-        new{V, M, R, SM, P}(coefficients, imvals, cjacobian, rationalvals, coupling, pumped, ordering, stages)
+    Collocation{C, V, M, R, SM, P}(coefficients, imvals, cjacobian, rationalvals, coupling, pumped, ordering,
+        staticplan) where {C, V, M, R, SM, P} =
+        new{C, V, M, R, SM, P}(coefficients, imvals, cjacobian, rationalvals, coupling, pumped, ordering,
+            staticplan, Ref{Union{Nothing, P}}(nothing), ReentrantLock())
 end
 
 # the stage with its union field's type taken from the backend, and on
-# the host the ordering `factorization` chooses for its pattern, with the
-# two stages' ordering from it
-function gaussstage(gc, imvals, cjacobian, rationalvals, coupling, backend, pumped, factorization, stages::StagePlan)
+# the host the ordering `factorization` chooses for its pattern
+function collocation(tab, imvals, cjacobian, rationalvals, coupling, backend, pumped, factorization)
     SM = typeof(devicesparse(sparse(zeros(1, 1)), backend))
     ordering = FactorizationCache()
-    if backend isa CPU
-        chosen = fillordering(factorization, cjacobian)
-        seedordering!(ordering, cjacobian, chosen)
-        seedordering!(stages.ordering, stages.pattern, stageordering(chosen, stages.pattern, stages.n))
+    backend isa CPU && seedordering!(ordering, cjacobian, fillordering(factorization, cjacobian))
+    return Collocation{typeof(tab), typeof(imvals), typeof(cjacobian), typeof(rationalvals), SM, stageplantype(backend)}(tab,
+        imvals, cjacobian, rationalvals, coupling, pumped, ordering, Ref{Any}(nothing))
+end
+
+# the type of the plan of the stages' matrix on `backend`, whose gathers
+# hold host vectors on the host and the device's 32 bit indices on a device
+stageplantype(::CPU) = StagePlan{StageGather{Vector{Float64}, Vector{Int}}}
+stageplantype(backend::Backend) =
+    StagePlan{StageGather{typeof(tobackend(backend, Float64[])), typeof(tobackend(backend, Int32[]))}}
+
+# The plan of a system's stages' matrix, built at its first use from the
+# problem's scaled matrices and the step operator, and on the host with
+# the ordering derived from the stage matrix's, and kept on the stage.
+function stageplan!(sys::TransientSystem)
+    g = sys.collocation
+    plan = g.stages[]
+    isnothing(plan) || return plan
+    lock(g.stageslock)
+    try
+        plan = g.stages[]
+        isnothing(plan) || return plan
+        p, h, tab = sys.problem, sys.h, g.coefficients
+        mu = complexeigenvalue(tab)
+        K = spaddkeepzeros(spaddkeepzeros(scaledsparse(real((mu/h)^2), p.C), scaledsparse(real(mu/h), p.G)), p.L)
+        built = stageplan(p.C, p.G, p.L, K, p.RJ, tab, h, g.coupling, sys.backend)
+        sys.backend isa CPU && seedordering!(built.ordering, built.pattern,
+            stageordering(g.ordering.ordering, built.pattern, built.n))
+        g.stages[] = built
+        return built
+    finally
+        unlock(g.stageslock)
     end
-    return GaussStage{typeof(imvals), typeof(cjacobian), typeof(rationalvals), SM, typeof(stages)}(gc, imvals, cjacobian,
-        rationalvals, coupling, pumped, ordering, stages)
 end
 
 # The entries of a sparse matrix `A` placed on the pattern of the real
@@ -608,7 +662,7 @@ stage(a::AbstractArray{<:Any,3}, i) = view(a, :, :, i)
 # linear on a record too short for four points, whose last two weights
 # are zero. Fourth order, so a smooth current keeps the method's order.
 # Tuples, which a step reads without allocating.
-function gaussstencil(k::Int, nt::Int, c::Float64)
+function stagestencil(k::Int, nt::Int, c::Float64)
     if nt < 4
         return (k, k + 1, k, k), (1 - c, c, 0.0, 0.0)
     end

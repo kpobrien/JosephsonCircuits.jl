@@ -144,13 +144,23 @@ end
     @test length(chunks) == min(Threads.nthreads(), length(problems))
     @test vcat(chunks...) == collect(eachindex(problems))
     sol = transientsolve(problems, (0.0, T*(nsteps-1)/nsteps);
-        dt = T/nsteps, method = GaussLegendre(), record = :checkpoints,
+        dt = T/nsteps, record = :checkpoints,
         checkpointevery = 16)
     currents = [sinpi(2*4.6e9*t) for _ in 1:2, t in sol.times]
     weights = [cospi(2*4.4e9*t) for _ in 1:2, t in sol.times]
     reuse = TransientReuse()
     tangent = transienttangent(sol, currents; reuse)
     adjoint = transientadjoint(sol, weights; reuse)
+    # the workers take chunks of conditions, as many each as fit a
+    # worker's cache and at least one chunk per worker (see
+    # `conditionchunks`), each on a workspace of the chunk's conditions,
+    # kept one per worker where the chunks are of one size, so that the
+    # workspaces hold no more conditions than the batch
+    chunks = JC.conditionchunks(JC.CPU(), length(problems), JC.responsebytes(reuse.system, 1))
+    @test length(chunks) >= min(Threads.nthreads(), length(problems))
+    for kept in (reuse.tangent, reuse.adjoint)
+        @test all(w -> w.N in length.(chunks), kept) && sum(w -> w.N, kept) <= length(problems)
+    end
     plan = transientquantumplan(sol, sol.times, [2pi*2/T]; ports = [2])
     noise = transientnoise(sol, plan; frequencies = 2pi .* [1/T, 2/T, 3/T],
         weights = fill(2pi/T, 3), inputs = plan, reuse)
@@ -180,27 +190,18 @@ end
     stated = LinearizedScattering([p0, JC.ModulatedRationalProvider(pc, pz)], wp; harmonics = [0, 1], nports = 1,
         zref = 50.0, noise = NoiseCovariance([fill(10.0, 1, 1), zeros(ComplexF64, 1, 1)]))
     pumped = transientproblem(Circuit([(:p, 1, 0, Port(1)), (:b, 1, stated)]))
-    psol = transientsolve(fill(pumped, 4), (0.0, 20e-9 - 2e-11); dt = 2e-11, method = GaussLegendre(), record = :checkpoints)
+    psol = transientsolve(fill(pumped, 4), (0.0, 20e-9 - 2e-11); dt = 2e-11, record = :checkpoints)
     pplan = transientquantumplan(psol, psol.times, [2pi*0.4e9])
     pargs = (; frequencies = 2pi .* [0.4e9, 0.6e9], weights = fill(2pi/20e-9, 2))
-    need = JC.noisetiling(typemax(Int), length(transientnoisebaths(pumped)), 2, length(psol.times), 2, 1, true, c -> c, false).bytes
-    JC.noisememorybudget[] = need
-    pnoise = try
-        transientnoise(psol, pplan; pargs...)
-    finally
-        JC.noisememorybudget[] = 0
-    end
+    pbaths = transientnoisebaths(pumped)
+    need = JC.noisetiling(typemax(Int), length(pbaths), 2, length(psol.times), 2, 1, true, c -> c, false;
+        groups = f -> JC.groupbytes(pbaths, 2, pargs.frequencies[1:f])).bytes
+    pnoise = transientnoise(psol, pplan; pargs..., memorybudget = need)
     @test pnoise.covariance[:, :, 4] ≈ transientnoise(psol[4], pplan; pargs...).covariance rtol = 1e-10
-    JC.noisememorybudget[] = need - 1
-    try
-        @test_throws ArgumentError transientnoise(psol, pplan; pargs...)
-    finally
-        JC.noisememorybudget[] = 0
-    end
+    @test_throws ArgumentError transientnoise(psol, pplan; pargs..., memorybudget = need - 1)
 
     # a pump solve whose nonlinear term maps are longer than `hostlooplimit`,
-    # which a threaded process applies as KernelAbstractions kernels on the
-    # host rather than as plain loops
+    # whose items a threaded process splits over its threads
     chain = Any[(:p1, 1, 0, Port(1))]
     for i in 1:4096
         push!(chain, (Symbol(:lj, i), i, i + 1, JosephsonJunction(100e-12)),
@@ -211,6 +212,26 @@ end
         [(mode = (1,), port = 1, current = 1e-7)], Circuit(chain);
         keyedarrays = false)
     @test long.solverinfo.converged
+
+    # a two tone pump solve on a line with shunt resonators
+    rpm = Any[(:p1, 1, 0, Port(1))]
+    for i in 1:8
+        push!(rpm, (Symbol(:lj, i), i, i + 1, JosephsonJunction(100e-12)),
+            (Symbol(:cg, i), i, 0, Capacitor(30e-15)),
+            (Symbol(:cc, i), i, 9 + i, Capacitor(15e-15)),
+            (Symbol(:cr, i), 9 + i, 0, Capacitor(2.8e-12)),
+            (Symbol(:lr, i), 9 + i, 0, Inductor(170e-12)))
+    end
+    push!(rpm, (:p2, 9, 0, Port(2)))
+    # preconditioned by the structured factorization, whose stamping of
+    # the node blocks the workers share by row node
+    structured = hbnlsolve((2*pi*7.12e9, 2*pi*6.4e9), (4, 2),
+        [(mode = (1, 0), port = 1, current = 0.3e-6),
+            (mode = (0, 1), port = 1, current = 0.3e-6)], Circuit(rpm);
+        dc = true, odd = true, even = true, method = NewtonKrylov(
+            preconditioner = JC.FullJacobian(StructuredFactorization())),
+        keyedarrays = false)
+    @test structured.solverinfo.converged
 
     # the vector fit's relocation shares the components of the samples
     # among the threads, each writing its own rows of the weight's system,
@@ -246,18 +267,22 @@ end
     modes = hbstability(c, defs; nonlinear = nl, method = Monodromy(nev = :all))
     @test modes.converged && length(modes.poles) >= 2
     # and of a junction behind a line, the line's history among the
-    # directions the chunks carry
+    # directions the chunks carry: every mode of the line up to the
+    # step's resolution, the least damped resolved, those near the step's
+    # highest frequency left uncontinued, and the search not converged
     behind = Circuit([(:p, 1, 0, Port(1; Z0 = 20.0)), (:line, 1, 2, TransmissionLine(10.0, 1.0; vp = 1.0)),
         (:j, 2, 0, JosephsonJunction(1.0)), (:c, 2, 0, Capacitor(1.0))])
     linepump = hbnlsolve((0.8,), (12,), [(mode = (1,), port = 1, current = 0.04*JC.phi0)], behind;
-        method = Newton(), atol = 1e-12, keyedarrays = false)
+        method = Newton(), rtol = 1e-12, keyedarrays = false)
     linemodes = hbstability(behind; nonlinear = linepump, Nmodulationharmonics = (2,), method = Monodromy(nev = :all))
-    @test linemodes.converged && linemodes.searches[1].history > 16
+    @test linemodes.searches[1].history > 16 && all(isfinite, linemodes.rateerrors[1:2]) &&
+        linemodes.searches[1].uncontinued == count(isinf, linemodes.frequencyerrors) > 0 && !linemodes.converged
 
     serialize(ARGS[1], (; S = batched.S, Ssensitivity = batched.Ssensitivity,
         Snoise = batched.Snoise, fluxes, finalflux = sol.finalflux,
         tangent = tangent.outgoing, adjoint = adjoint.currents,
         covariance = noise.covariance, gain, longflux = long.nodeflux,
+        structuredflux = structured.nodeflux,
         pumpedcovariance = pnoise.covariance, relocated, sweep,
         periodmap = modes.poles, periodprofiles = modes.nodevoltage,
         lineperiodmap = linemodes.poles, lineprofiles = linemodes.nodevoltage))

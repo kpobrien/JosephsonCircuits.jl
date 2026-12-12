@@ -48,7 +48,8 @@ The displayed equation is the physical starting point. The actual system
 includes auxiliary variables where elimination would be singular or
 poorly conditioned:
 
-- Mutually coupled inductors retain branch currents. Their constitutive
+- Mutually coupled inductors retain their currents, one for each coupled
+  inductor, whatever else joins its two nodes. Their constitutive
   rows remain bounded as coupling approaches unity, whereas the eliminated
   inverse-inductance matrix can diverge.
 - Scattering blocks retain port currents and hybrid constitutive rows.
@@ -85,7 +86,13 @@ is the dot product of the index tuple with `ωp`.
 Retained modes obey harmonic, parity, intermodulation-order, and optional
 absolute-frequency limits. Commensurate drives should be supplied as
 harmonics of one fundamental. A distinct nonzero mode at zero physical
-frequency would duplicate the DC coordinate and is rejected.
+frequency would duplicate the DC coordinate and is rejected, and so are
+two retained modes at the same nonzero frequency, which independent tones
+would carry as two unknowns where the periodic state has one. Tones
+commensurate only through modes which are not retained are accepted. Near
+commensurate tones are two frequencies and are solved as such; their
+combination frequencies of high order then fall beside retained ones, so
+the harmonics retained must reach those within the circuit's linewidth.
 
 ### Retained modes versus evaluation grid
 
@@ -136,8 +143,7 @@ real unknowns, with only a real unknown for a self-conjugate mode.
 
 The assembled real Jacobian and matrix-free product represent the same
 derivative. Junction blocks use Fourier coefficients of `g'(φ(t))` at
-mode differences. `QuasiNewton()` instead retains a holomorphic
-approximation; it is not the exact Newton Jacobian.
+mode differences.
 
 ## The nonlinear solver
 
@@ -151,14 +157,13 @@ checks stop unsuccessful solves. `solverinfo` records the outcome.
 | Choice | Retained coupling |
 |---|---|
 | `JosephsonCircuits.BlockDiagonal()` | Independent factorization for each mode |
-| `JosephsonCircuits.HarmonicBand` | Selected harmonic offsets |
-| `MeasuredBand()` | Band selected from the Fourier content of the junction derivative |
 | `JosephsonCircuits.Clusters` | Mode groups merged according to coupling strength |
 | `JosephsonCircuits.FullJacobian()` | All real-Jacobian couplings |
+| `JosephsonCircuits.CouplingMask(mask)` | The couplings a given mask selects |
 
-`Automatic()` chooses by the number of independent pump tones and the
-predicted factor memory, so commensurate pumps driven as harmonics of one
-tone take the one-tone choice. Sparse or dense node-block factorizations
+`Automatic()` chooses by the backend, the number of independent pump
+tones and the predicted factor memory, so commensurate pumps driven as
+harmonics of one tone take the one-tone choice. Sparse or dense node-block factorizations
 solve the retained systems. The block method uses graph supernodes
 without first constructing a scalar sparse matrix. Mixed-precision factors
 can be refined in double precision. See [performance](performance.md) for
@@ -166,13 +171,16 @@ current defaults.
 
 If GMRES stalls, the solver can expand the coupling or increase factor
 precision within its memory budget. Mode-local criteria cannot detect
-every nearly singular direction of the coupled operator. Optional Floquet
-deflation retains difficult correction directions estimated from the
-Arnoldi residual image; it is off by default.
+every nearly singular direction of the coupled operator, so a coupling
+set grows straight to the full Jacobian.
 
 By default, the preconditioner is rebuilt before each Newton step.
-`Probe()` compares the cost of extra Arnoldi iterations with a fresh
-factorization and may reuse the old one. Structural plans and symbolic
+`StaleBudget()` keeps the old one while the Arnoldi steps its solves take
+beyond a fresh one's stay within a budget, and after a damped step asks
+those solves for the reduction the fresh one reached, so that on a damped
+path a kept preconditioner gives steps as accurate as a rebuilt one; a
+damped step which would ask a kept solve for more than such a solve
+reached before it was cut rebuilds instead. Structural plans and symbolic
 factorization can be reused across compatible value sweeps.
 
 ### Source continuation
@@ -183,9 +191,10 @@ mode tuple, and uses the requested tolerance for the final full-drive
 solve. The nonlinear evaluation grid stays fixed across stages.
 
 A failed drive increment can be reduced; a stalled coarse grid can be
-grown; a transferred state that fails on a finer grid can retreat in
-drive. Different truncations can have different branches and convergence
-regions.
+grown; a transferred state that fails on a finer grid retreats along the
+walk, to a state converged on a coarser grid at a lower drive, solved on
+the finer grid at that drive. Different truncations can have different
+branches and convergence regions.
 
 A stall after a converged point on the finest grid is recorded as a
 possible fold bracket. This describes the search, not a proof of
@@ -262,8 +271,11 @@ with the exact real Jacobian at a converged root. Near singularity, the
 sensitivity can be large; its accuracy depends on the operating point and
 linear solves.
 
-The implementation chooses forward contractions per component or reverse
-contractions per output functional according to their relative counts.
+The forward order contracts per component, the reverse order per pair of
+output and input port modes. `sensitivitymode = :auto` takes the order of
+fewer operations, counted from the sizes of the sweep and of the pump
+Jacobian's factors, and the reverse order wherever the forward order's
+stamps would exceed their memory budget.
 Design derivatives combine component-value derivatives by the chain rule.
 See the [verified example](recipes/sensitivities.md).
 

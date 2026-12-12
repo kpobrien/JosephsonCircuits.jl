@@ -289,29 +289,42 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
     end
 
 
-    @testset "applyffttranspose! bilinear transpose property" begin
-        # the defining property, <alpha, td> == <P, applyfft(td)> under the
-        # non conjugating bilinear pairing, on randomized data over one,
-        # two and three tone grids (odd first dimension, as plan_applynl
-        # builds), including a singleton trailing tone dimension. this pins
-        # the transpose against the forward transform it claims to
-        # transpose, for every grid shape the reverse contraction can see.
+    @testset "the transpose of applyfft! on the full spectrum" begin
+        # the defining property, <alpha, td> == <P, fd> + <Q, conj(fd)>
+        # under the non conjugating bilinear pairing, alpha the transform of
+        # the covectors P on the stored coefficients and Q on their
+        # conjugates placed on the full spectrum, on randomized data over
+        # one, two and three tone grids (odd first dimension, as
+        # plan_applynl builds), including a singleton trailing tone
+        # dimension. this pins the transpose against the forward transform
+        # it claims to transpose, for every grid shape the reverse
+        # contraction can see.
         for Nw in ((5,), (5,4), (4,3,3), (5,1))
             NLj = 2
             fd = zeros(Complex{Float64}, Nw..., NLj)
             td, irfftplan, rfftplan = JosephsonCircuits.plan_applynl(fd)
-            fftplan = JosephsonCircuits.plan_applyffttranspose(td)
-            padded = zeros(Complex{Float64}, size(td))
+            fftplan = JosephsonCircuits.plan_ffttranspose(td)
+            fdims, tdims = size(fd)[1:end-1], size(td)[1:end-1]
+            W = zeros(Complex{Float64}, size(td))
             alpha = zeros(Complex{Float64}, size(td))
             for trial in 1:3
                 td .= randn.()
                 JosephsonCircuits.applyfft!(fd, td, rfftplan)
                 P = randn(Complex{Float64}, size(fd))
-                JosephsonCircuits.applyffttranspose!(alpha, P, padded,
-                    fftplan)
-                lhs = sum(P .* fd)
-                rhs = sum(alpha .* td)
-                @test isapprox(lhs, rhs, rtol = 1e-12)
+                Q = randn(Complex{Float64}, size(fd))
+                fill!(W, 0)
+                for j in 1:NLj, k in 1:prod(fdims)
+                    stored = k + prod(fdims)*(j - 1)
+                    offset = prod(tdims)*(j - 1)
+                    W[JosephsonCircuits.fullgridplace(k, fdims, tdims) +
+                        offset] += P[stored]
+                    W[JosephsonCircuits.fullgridplace(-k, fdims, tdims) +
+                        offset] += Q[stored]
+                end
+                mul!(alpha, fftplan, W)
+                alpha ./= prod(tdims)
+                @test isapprox(sum(P .* fd) + sum(Q .* conj.(fd)),
+                    sum(alpha .* td), rtol = 1e-12)
             end
         end
     end

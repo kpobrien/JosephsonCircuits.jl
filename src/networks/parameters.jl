@@ -687,7 +687,9 @@ port impedances. Assumes a port impedance of 50 Ohms unless specified with
 the `portimpedances` keyword argument. A complex port impedance `Z_k`
 defines the pseudo-waves `a_k = (V_k + Z_k I_k)/(2 sqrt(Z_k))` and
 `b_k = (V_k - Z_k I_k)/(2 sqrt(Z_k))`, which a load of impedance `Z_k`
-matches, rather than power waves.
+matches, rather than power waves. The solvers normalize a port's waves as
+power waves (see [`Port`](@ref)), so their scattering parameters and
+these agree at a real port impedance and differ at a complex one.
 
 # Examples
 ```jldoctest
@@ -1436,6 +1438,55 @@ function BtoA!(A::AbstractMatrix,B::AbstractMatrix,tmp::AbstractMatrix)
     return AtoB!(A,B,tmp)
 end
 
+"""
+    diffofproducts(a, b, c, d)
+
+`a*b - c*d`, for floating point numbers, real or complex, computed as if in
+twice the working precision, from the exact products (`fma`) and a
+compensated sum (Ogita, Rump and Oishi's `Dot2`), so that the difference of
+two nearly equal products is not lost to their rounding; for other numbers
+as written. A result which is not finite is that of the plain expression.
+
+# Examples
+```jldoctest
+julia> n = 2.0^27; (n+1)*(n+1) - n*(n+2), JosephsonCircuits.diffofproducts(n+1, n+1, n, n+2)
+(0.0, 1.0)
+```
+
+# References
+T. Ogita, S. M. Rump, and S. Oishi, "Accurate Sum and Dot Product," SIAM
+Journal on Scientific Computing, vol. 26, no. 6, pp. 1955-1988, 2005,
+doi: 10.1137/030601818.
+"""
+diffofproducts(a, b, c, d) = a*b - c*d
+function diffofproducts(a::T, b::T, c::T, d::T) where {T<:AbstractFloat}
+    r = dot2((a, -c), (b, d))
+    return isfinite(r) ? r : a*b - c*d
+end
+function diffofproducts(a::T, b::T, c::T, d::T) where {T<:Complex{<:AbstractFloat}}
+    ar, ai, br, bi = reim(a)..., reim(b)...
+    cr, ci, dr, di = reim(c)..., reim(d)...
+    r = complex(dot2((ar, -ai, -cr, ci), (br, bi, dr, di)),
+        dot2((ar, ai, -cr, -ci), (bi, br, di, dr)))
+    return isfinite(r) ? r : a*b - c*d
+end
+
+# the dot product of `x` and `y` as if computed in twice the working
+# precision: each product split exactly into its rounded value and error,
+# and the values summed with the error of each addition carried
+function dot2(x::Tuple{T,Vararg{T,N}}, y::Tuple{T,Vararg{T,N}}) where {N,T<:AbstractFloat}
+    p = x[1]*y[1]
+    s = fma(x[1], y[1], -p)
+    for k in 2:N+1
+        h = x[k]*y[k]
+        q = p + h
+        z = q - p
+        s += ((p - (q - z)) + (h - z)) + fma(x[k], y[k], -h)
+        p = q
+    end
+    return p + s
+end
+
 @doc """
     ABCDtoS(ABCD;portimpedances=50.0)
 
@@ -1474,7 +1525,10 @@ function ABCDtoS!(A::AbstractMatrix,RS,RL)
     sRL = sqrt(RL)
 
     A[1,1] = (A11*RL+A12-A21*RS*RL-A22*RS)/(A11*RL+A12+A21*RS*RL+A22*RS)
-    A[1,2] = 2*sRS*sRL*(A11*A22-A12*A21)/(A11*RL+A12+A21*RS*RL+A22*RS)
+    # the determinant compensated: a reciprocal network has it one, and in
+    # a strong attenuator it is the difference of two large products, whose
+    # rounding would otherwise be all of it
+    A[1,2] = 2*sRS*sRL*diffofproducts(A11,A22,A12,A21)/(A11*RL+A12+A21*RS*RL+A22*RS)
     A[2,1] = 2*sRS*sRL/(A11*RL+A12+A21*RS*RL+A22*RS)
     A[2,2] = (-A11*RL+A12-A21*RS*RL+A22*RS)/(A11*RL+A12+A21*RS*RL+A22*RS)
     return A

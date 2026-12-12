@@ -50,12 +50,33 @@ using Test
     @test !ps(geo(W, 0.999), 1; atol = 1e-8, remaining = 100_000)
     @test !ps(geo(W, 0.5), 1; atol = 1e-8, remaining = 100)
     @test ps(flat(W), 1; atol = 1e-8, remaining = 1_000_000)
+    # nearer the tolerance than the start, a creep which projects more steps
+    # than the solve has taken is a stall, though the budget would allow
+    # it: a fast descent to eight times the tolerance and then one percent
+    # a step, which reaches the tolerance in about two hundred steps, is
+    # stopped within the history the rule needs; a damped approach from
+    # far away, still further from the tolerance than from its start, and a
+    # steady rate the budget allows, past the middle and short of the
+    # tolerance, are not
+    descent = 4.05 .* geo(11, 0.17)
+    creep = vcat(descent, descent[end] .* geo(W + 1, 0.99)[2:end])
+    judged(h) = [ps(h[1:m], 1; atol = 1e-8, remaining = 1000 - (m - 1))
+        for m in W:length(h)]
+    @test any(judged(creep))
+    @test !any(judged(vcat(5.57, 0.571 .* geo(3W, 0.92))))
+    @test !any(judged(geo(W + 5, 0.5)))
+    @test !any(judged(geo(8W, 0.9)))
+    # the steps taken count from the start of the history, not from
+    # `start`: the creep after an earlier attempt which began nearer the
+    # tolerance is not past the middle from that earlier start
+    second = vcat(fill(1e-7, 3), creep)
+    @test !ps(second, 4; atol = 1e-8, remaining = 1000)
     # the history length and the acceleration guard come first, budget or
     # not
     @test !ps(geo(W - 1, 0.999), 1; atol = 1e-8, remaining = 1)
     @test !ps(vcat(flat(W), [0.9, 0.5, 0.1, 0.01]), 1; atol = 1e-8, remaining = 1)
     @test ps(geo(5, 0.999), 1, 5; atol = 1e-8, remaining = 1)
-    for r in (:iterations, :work, :linesearch, :progress, :external)
+    for r in (:iterations, :work, :linesearch, :progress, :stagnation, :external)
         @test occursin(r"budget|stall|external",
             JosephsonCircuits.stallmessage(r))
     end

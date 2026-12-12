@@ -39,6 +39,12 @@ for the input forms and terminal rules.
 | `(frequencies, S)` | Tabulated angular frequencies and a port-by-port-by-frequency array |
 | Touchstone path | File data and its native reference impedances |
 
+A callable needs `nports`; `form = :inplace` calls it as `f(dest, w)`,
+writing into a matrix it is given. A block is evaluated at `abs(w)` and
+conjugated at negative frequencies, `negative_frequency =
+ConjugateSymmetry()`, the default; `Native()` evaluates a provider valid
+at signed frequencies directly.
+
 Tabulated data uses cubic interpolation and, by default, rejects
 frequencies outside the supplied band. HB can request many frequencies
 beyond the signal band: pump harmonics, idlers, and intermodulation
@@ -50,9 +56,12 @@ assumption. Passivity and a small in-band fit error do not establish that
 out-of-band behavior matches the physical device.
 
 For temporal poles of the **loaded circuit**, use [`hbstability`](@ref).
-Constant real and rational blocks enter its polynomial operator; exact
-delays and explicit [`LaplaceResponse`](@ref) callbacks use a bounded
-contour search. Tables alone do not define a Laplace continuation.
+Constant real and rational blocks enter its polynomial operator.
+[`LaplaceResponse`](@ref) callbacks, and exact delays without a pump,
+need the contour search `ContourIntegral(center, radius)`, a circle in the
+Laplace plane with center and radius in s⁻¹; the period map `Monodromy()`
+takes a pumped circuit's delays in time. Tables alone do not define a
+Laplace continuation.
 See [what enters the polynomial](stability.md#What-enters-the-polynomial) and the
 [delay example](stability.md#Delays-and-Laplace-models).
 An isolated block's stable realization does not establish stability of
@@ -106,13 +115,12 @@ Continuing the fit above:
 rise(t) = t <= 0 ? 0.0 : t >= 0.2e-9 ? 1.0 : sinpi(t/0.4e-9)^2
 problem = transientproblem(network(fitted);
     sources = [TransientSource(1, t -> 1e-6*rise(t)*cospi(2*3e9*t))])
-solution = transientsolve(problem, (0.0, 1e-9); dt = 2e-12,
-    method = GaussLegendre())
+solution = transientsolve(problem, (0.0, 1e-9); dt = 2e-12)
 @assert all(isfinite, solution.voltage)
 nothing # hide
 ```
 
-Constant real blocks and rational realizations use `GaussLegendre()`.
+Constant real blocks and rational realizations step in time.
 General complex matrices and arbitrary frequency callables do not define
 instantaneous real time-domain models.
 
@@ -130,7 +138,11 @@ inductor = RationalScattering(fill(-a, 1, 1), [1.0 -1.0],
 nothing # hide
 ```
 
-The constructor checks stability and the declared noise/passivity contract.
+The constructor checks stability and the declared noise/passivity
+contract. A realization the passivity test cannot settle either way is
+accepted, and
+[`passivityassessment`](@ref JosephsonCircuits.passivityassessment)
+reports it as `:indeterminate`.
 The passivity check searches for the peaks of the largest singular value
 and finds, by a crossing test, every frequency where a singular value
 reaches `sqrt(1 + atol)`, where the dissipation `I - S'S` reaches minus
@@ -149,8 +161,8 @@ line = TransmissionLine(60.0, 0.09)
 ```
 
 In time, the delay must be at least one integration step. Use at least
-four steps per delay to retain the Gauss–Legendre rule's fourth-order
-accuracy with the history interpolation.
+four steps per delay to retain the rule's accuracy with the history
+interpolation.
 
 A long propagation delay is expensive to approximate with poles. The
 fitting keyword `delays` removes one reference-plane delay per port before
@@ -282,8 +294,10 @@ nonzero-frequency evaluation still uses the original provider.
 
 A passive block emits a noise wave with the commutator `K = I-S*S'` and
 the covariance `(nbar + 1/2)K`, `K/2` in the vacuum.
-`Passive()` uses the analysis temperature, `ThermalEquilibrium(T)` supplies
-its own, and `Lossless()` asserts that the block emits no noise. A rational
+`Passive()`, the default, uses the analysis temperature,
+`ThermalEquilibrium(T)` supplies its own, and `Lossless()` asserts that
+the block emits no noise. A callable cannot be shown lossless, so under
+`Passive()` it carries noise channels; `Lossless()` removes them. A rational
 block retains its noise channels even when its loss is very small.
 
 An active block must state its noise with `NoiseCovariance(V)`. `V` is the
@@ -296,6 +310,10 @@ must satisfy
 ```math
 V-K/2\succeq0,\qquad V+K/2\succeq0,\qquad K=I-SS^\dagger.
 ```
+
+`NoiseCovariance(V; completed = true)` adds to `V` what these relations
+require beyond it; with `V = 0` that is the least noise a block with that
+`S` can add.
 
 For power gain `G` from port 1 to port 2, the minimum corresponding added
 noise is `(G-1)/2` in `V[2,2]`. An input-referred added noise of `nadd`
@@ -329,14 +347,16 @@ jpa = Circuit([
 ])
 wp = (2pi*4.75001e9,)
 ws = 2pi .* (4.5:0.01:5.0) .* 1e9
-device = hbsolve(ws, wp, [(mode = (1,), port = 1, current = 0.003e-6)],
-    (8,), (16,), jpa; returnCnoise = true)
+device = hbsolve(ws, wp, [(mode = (1,), port = 1, current = 0.00565e-6)],
+    (8,), (16,), jpa)
 @assert device.nonlinear.solverinfo.converged
-block = LinearizedScattering(device.linearized, wp[1];
-    noise = NoiseCovariance(device.linearized.Cnoise))
+block = LinearizedScattering(device.linearized, wp[1])
 chain = Circuit([(:p1, 1, 0, Port(1)), (:amp, 1, block)])
 response = hbsolve(ws, wp, [], (8,), (16,), chain)
 ```
+
+A lossless device takes the default `noise = Lossless()`; a lossy one
+states its noise with a `NoiseCovariance`, below.
 
 ### Excitation and phase
 

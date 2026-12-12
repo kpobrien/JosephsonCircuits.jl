@@ -17,9 +17,10 @@ node is saved.
 - `w`: Vector of current source angular frequencies in radians per second.
 - `phase`: Vector of current source phases in radians.
 - `sourcenodes`: Vector of tuples of nodes `(src, dst)` at which to place the
-    current source(s). A source draws its current from `src` and injects it
-    into `dst`, as SPICE orients a current source, so `(0, 1)` drives node
-    `1` from ground.
+    current source(s), each node an integer or a string, `(0, "in")` say,
+    or one tuple for a single source. A source draws its current from
+    `src` and injects it into `dst`, as SPICE orients a current source, so
+    `(0, 1)` drives node `1` from ground.
 - `tstep`: Time step in seconds.
 - `tstop`: Time for which to run the simulation in seconds.
 - `trise`: The simulation ramps up the current source amplitude with a
@@ -67,9 +68,13 @@ function wrspice_input_transient(netlist::String, current, w, phase,
     sourcenodes, tstep, tstop, trise; maxdata = 2e9, jjaccel = 1,
     dphimax = 0.01, filetype = "binary")
 
+    # a node is an integer or a string, ground the integer 0 beside a net
+    # named by a word say, whatever the element type of the pair holding it
+    isnode(n) = n isa Union{Integer,AbstractString}
+
     if length(current) == 1
-        if length(sourcenodes) == 2 
-            if (eltype(sourcenodes) <: String || eltype(sourcenodes) <: Int)
+        if length(sourcenodes) == 2
+            if all(isnode, sourcenodes)
                 sourcenodes = [sourcenodes]
             else
                 throw(ArgumentError(lazy"Source nodes not strings or integers."))
@@ -85,7 +90,7 @@ function wrspice_input_transient(netlist::String, current, w, phase,
         if length(s) != 2
             throw(ArgumentError(lazy"Two nodes are required per source."))
         end
-        if !(eltype(s) <: String || eltype(s) <: Int)
+        if !all(isnode, s)
             throw(ArgumentError(lazy"Nodes are not an integer or string."))
         end
     end
@@ -126,6 +131,32 @@ function wrspice_input_transient(netlist::String, current, w, phase,
 end
 
 """
+    isuniformgrid(ws; rtol = sqrt(eps(Float64)), ulps = 4)
+
+Whether the frequencies `ws` are the equal steps from the first to the last:
+each within `rtol` times the step of its place on that grid, beyond `ulps`
+units in the last place of the largest frequency, the rounding a frequency
+of that size carries. The tolerance is the step's and not the
+frequencies', so that a carrier far above the steps does not hide a
+frequency off the grid.
+
+# Examples
+```jldoctest
+julia> JosephsonCircuits.isuniformgrid(5e9 .+ [0, 200, 400, 600])
+true
+
+julia> JosephsonCircuits.isuniformgrid(5e9 .+ [0, 75, 450, 600])
+false
+```
+"""
+function isuniformgrid(ws::AbstractVector{<:Real}; rtol::Real = sqrt(eps(Float64)),
+        ulps::Real = 4)
+    grid = range(first(ws), last(ws); length = length(ws))
+    allowed = rtol*abs(step(grid)) + ulps*eps(float(maximum(abs, ws)))
+    return all(k -> abs(ws[k] - grid[k]) <= allowed, eachindex(ws, grid))
+end
+
+"""
     wrspice_input_ac(netlist, nsteps, wstart, wstop, portnodes, portcurrent;
         maxdata = 2e9)
     wrspice_input_ac(netlist, ws, portnodes, portcurrent; maxdata = 2e9)
@@ -148,8 +179,9 @@ range of uniformly spaced ones: one frequency is written from itself to
 itself, which WRSPICE answers with that one point, and more from the
 first to the last with `length(ws) - 2` passed as `nsteps`, so that
 WRSPICE answers with `length(ws)` points, the frequencies of `ws`. A
-vector which is not uniformly spaced to the tolerance of `isapprox` is
-refused, since WRSPICE would answer at other frequencies, and so are two
+vector which is not uniformly spaced, to a tolerance of its step (see
+[`isuniformgrid`](@ref)), is refused, since WRSPICE would answer at other
+frequencies, and so are two
 frequencies, since WRSPICE answers `nsteps = 0` with three points.
 `maxdata` is the WRSPICE limit on the size of the data written, in
 kilobytes.
@@ -222,7 +254,7 @@ function wrspice_input_ac(netlist::String,ws::AbstractVector{<:Real},
     end
     # WRSPICE answers a linear sweep at equal steps from the first frequency
     # to the last, whatever lies between
-    isapprox(ws, range(first(ws), last(ws); length = n)) || throw(ArgumentError(
+    isuniformgrid(ws) || throw(ArgumentError(
         "the frequencies of a linear AC sweep must be uniformly spaced, since WRSPICE answers at equal steps from the first to the last."))
     return wrspice_input_ac(netlist,n-2,first(ws),last(ws),portnodes,portcurrent; maxdata = maxdata)
 end

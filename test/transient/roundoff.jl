@@ -13,7 +13,7 @@ function roundoffproblem(q)
         TransientSource(2, 0.0)])
 end
 
-@testset "Gauss-Legendre residual roundoff" begin
+@testset "the residual roundoff of the steps" begin
     @testset "a trial's floor is adopted only with its point" begin
         # The stale Newton step goes to x=1, where the residual is larger
         # than both the base residual and the trial's finite floor. Neither
@@ -31,18 +31,19 @@ end
             baseres = (norms, r, y) -> (base[] = y[1]; residual!(norms, r, y, floors[1]))
             trialres = (norms, r, y) -> residual!(norms, r, y, floors[2])
             refresh = mask -> (jac[] = 1 + 10cos(base[]); nothing)
-            solve = (c, r) -> (c[1] = r[1]/jac[]; (false, 0))
-            accept = mask -> (mask[1] && (base[] = x[1]); nothing)
-            result = JC.newtonsolve!(x, [0.0], [0.0], [0.0], [0.0], baseres, trialres,
-                refresh, solve, [1e-12], 15, [false], true, false, JC.NewtonWork(JC.CPU(), 1);
+            solve = (c, r) -> (c[1] = r[1]/jac[]; nothing)
+            trial, r, rtrial = [0.0], [0.0], [0.0]
+            accept = mask -> (mask[1] && (x[1] = trial[1]; r[1] = rtrial[1]; base[] = x[1]); nothing)
+            result = JC.newtonsolve!(x, [0.0], trial, r, rtrial, baseres, trialres,
+                refresh, solve, [1e-12], 15, [false], true, JC.NewtonWork(JC.CPU(), 1);
                 accept! = accept, roundoff = floors)
-            @test result[1]
+            @test result
             @test abs(x[1] + 10sin(x[1]) - 1) <= 1e-12
             @test floors[1][1] == 0.0
         end
     end
 
-    opts = (; dt = 2e-12, method = GaussLegendre(), rtol = 1e-12, atol = 1e-13)
+    opts = (; dt = 2e-12, rtol = 1e-12, atol = 1e-13)
     span = (0.0, 0.2e-9)
     ref = transientsolve(roundoffproblem(1.0), span; opts..., record = :states)
     currents = [1e-8*sinpi(2*1e9*t + k) for k in 1:2, t in ref.times]
@@ -98,7 +99,7 @@ end
         # floor itself. It must still require corrections.
         for q in (1.0, 1e6)
             sol = transientsolve(roundoffproblem(q), span; dt = opts.dt,
-                method = GaussLegendre(), rtol = 0.0, atol = 1e-30)
+                rtol = 0.0, atol = 1e-30)
             @test sol.outgoing ≈ ref.outgoing rtol=1e-10
             @test sol.stats.newtoncorrections >= sol.stats.steps
         end
@@ -108,7 +109,7 @@ end
         c = Circuit([(:p, 1, 0, Port(1)), (:c, 1, 0, Capacitor(1e-12))])
         weak = transientproblem(c; sources = [TransientSource(1, t -> 1e-12*sinpi(2*1e9*t))])
         strong = transientproblem(weak; sources = [TransientSource(1, t -> 1e-3*sinpi(2*1e9*t))])
-        kw = (; dt = 1e-12, method = GaussLegendre(), rtol = 1e-15, atol = 1e-20)
+        kw = (; dt = 1e-12, rtol = 1e-15, atol = 1e-20)
         one = transientsolve(weak, (0.0, 0.1e-9); kw...)
         both = transientsolve([strong, weak], (0.0, 0.1e-9); kw...)
         @test both[2].voltage ≈ one.voltage rtol=1e-10
@@ -133,6 +134,24 @@ end
         @test sum(transientadjoint(beside, w).currents .* cur) ≈ forward rtol=1e-9
     end
 
+    @testset "a block's reflected waves small beside the terms they are formed from" begin
+        # a series inductor as a rational block across an inductor to a
+        # node without capacitance, whose reflected wave there is a small
+        # difference of its incident waves and its state: the step stops at
+        # the rounding of those terms, at a tolerance below it
+        a = 2.3664350033904105e11
+        block = RationalScattering(fill(-a, 1, 1), [1.0 -1.0], reshape([-a, a], 2, 1), [1.0 0.0; 0.0 1.0]; zref = 50.0)
+        c = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(9.36898861310785e-14)),
+            (:l4, 1, 2, Inductor(1.5889118921944758e-9)), (:c2, 2, 0, Capacitor(2.552557641888103e-13)),
+            (:l5, 2, 3, Inductor(6.027390325677559e-10)), (:b, 3, 2, block)])
+        wd = 2.381130574649614e10
+        h, tr = 2pi/wd/16, 128*(2pi/wd/16)/3
+        p = transientproblem(c; sources = [TransientSource(1, t -> 1.5e-6*min(t/tr, 1.0)*cos(wd*t))])
+        tight = transientsolve(p, (0.0, 128h); dt = h, rtol = 1e-12, atol = 1e-14)
+        loose = transientsolve(p, (0.0, 128h); dt = h, rtol = 1e-9, atol = 1e-11)
+        @test tight.outgoing ≈ loose.outgoing rtol=1e-8
+    end
+
     @testset "a tangent direction is solved apart from the others" begin
         a = 50e9
         u = [1.0, -1.0]
@@ -143,7 +162,7 @@ end
         drive(t) = t <= 0 ? 0.0 : 0.3e-6*sinpi(t/1e-9)^2*sinpi(2*3e9*t)
         p = transientproblem(c; sources = [TransientSource(1, drive), TransientSource(2, 0.0)])
         sol = transientsolve(p, (0.0, 0.5e-9); dt = 1e-11,
-            method = GaussLegendre(), rtol = 1e-12, record = :phases)
+            rtol = 1e-12, record = :phases)
         cur = [1e-8*sinpi(2*1.1e9*t)^2*cospi(2*0.7e9*t + k) for k in 1:2, t in sol.times]
         one = transienttangent(sol, cur).outgoing
         for epsilon in (1e-6, 1e-10, 1e-14)

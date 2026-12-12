@@ -2,7 +2,8 @@
 
 Differentiate the JPA response with respect to its design parameters. The small executable example first checks a derivative against finite differences; the plotting recipe then expresses gain derivatives in dB per fractional parameter change.
 
-The plotting code requires `Plots` in addition to `JosephsonCircuits`.
+The examples require `ForwardDiff`, and the plotting code `Plots`, in
+addition to `JosephsonCircuits`.
 
 The first check differentiates a capacitor on a port; the JPA of the
 later sections has its junction inductance and capacitances as design
@@ -97,10 +98,10 @@ wp = (2pi*4.75001e9,)
 ws = 2pi .* [4.69e9, 4.71e9]
 sources = [(mode = (1,), port = 1, current = 0.005e-6)]
 result = designsensitivities(c, p -> (Lj = p.Lj,), (Lj = L,), ws, wp,
-    sources, (4,), (8,); atol = 1e-12)
+    sources, (4,), (8,); rtol = 1e-12)
 total = collect(result.dSdp((0,), 1, (0,), 1, :Lj, :))
 response(value) = hbsolve(ws, wp, sources, (4,), (8,), c,
-    Dict(:Lj => value); atol = 1e-12)
+    Dict(:Lj => value); rtol = 1e-12)
 step = 1e-5*L
 plus, minus = response(L + step), response(L - step)
 @assert all(r -> r.nonlinear.solverinfo.converged, (result.out, plus, minus))
@@ -119,7 +120,7 @@ the absolute design derivative `dS/dLj` (units H⁻¹).
 
 ```@example pumpderivative
 fixed = hbsolve(ws, wp, sources, (4,), (8,), c, Dict(:Lj => L);
-    atol = 1e-12, sensitivitynames = ["jj"], returnSsensitivity = true,
+    rtol = 1e-12, sensitivitynames = ["jj"], returnSsensitivity = true,
     sensitivityoperatingpoint = false)
 frozen = collect(fixed.linearized.Ssensitivity((0,), 1, (0,), 1, "jj", :))/L
 # Reuse the exact same nonlinear state on both sides of this difference.
@@ -153,7 +154,7 @@ This independent plotting recipe requires `Plots` and ForwardDiff. The displayed
 normalization multiplies each absolute design derivative by its parameter
 value so the curves describe fractional changes.
 
-```julia
+```@example gainderivatives
 using JosephsonCircuits, ForwardDiff
 using Plots
 
@@ -170,6 +171,7 @@ wp = 2*pi*4.75001*1e9
 sources = [(mode=(1,),port=1,current=0.00565e-6)]
 
 r = designsensitivities(jpa, identity, p, ws, (wp,), sources, (8,), (16,))
+@assert r.out.nonlinear.solverinfo.converged
 
 # the derivative of the gain in dB with respect to each parameter,
 # dG/dp = (20/log(10))*real(conj(S)*dS/dp)/abs2(S), scaled by the

@@ -20,8 +20,7 @@ Use [`assemblesystemmatrix!`](@ref) to assemble
 (with the negative frequency mode conjugations and the frequency
 dependent values resolved, as the linearized solver does) into a matrix
 sharing the sparsity
-structure of the `Asparse` field, at the signal frequency `ws`, for either
-the pump modulation `AoLjnm` or its complex conjugate. Operator products and
+structure of the `Asparse` field, at the signal frequency `ws`. Operator products and
 adjoint products are then sparse matrix-vector products with the assembled
 matrix, `mul!(y, A, v)` and `mul!(y, A', v)`, suitable for iterative solves
 and sensitivity adjoints.
@@ -111,9 +110,11 @@ function HBLinearizedSystem(Amatrixindices::Matrix, Ljb::SparseVector,
         # the scattering block contribution shares the structure
         invLnmpattern = spaddkeepzeros(invLnmpattern, scattering.pattern)
     end
+    # the Josephson map is applied here and by the sensitivities, on the
+    # host, so it adopts the matrix's own indices rather than narrow copies
     Asparse, complexjacobianplan = plancomplexjacobian(Amatrixindices, Ljb,
         1, Rbnm, Nmodes, Nbranches, prod(size(phimatrix)[1:end-1]),
-        invLnmpattern, Gnm, Cnm)
+        invLnmpattern, Gnm, Cnm; indextype = Int)
 
     # the stamps of the frequency dependent components, each term at each
     # mode placed in the system matrix
@@ -127,13 +128,11 @@ function HBLinearizedSystem(Amatrixindices::Matrix, Ljb::SparseVector,
     end
 
     # assemble the pump modulation contribution once, so resetting the
-    # system matrix at each frequency is a single copy.
-    AoLjnmnzval = zeros(Complex{Float64}, nnz(Asparse))
-    addjosephsonterm!(AoLjnmnzval, complexjacobianplan, phimatrix)
-
-    # also place the pump modulation contribution in Asparse so it holds
-    # something reasonable to factorize.
-    copyto!(Asparse.nzval, AoLjnmnzval)
+    # system matrix at each frequency is a single copy; it is assembled into
+    # Asparse, which then holds something reasonable to factorize, and kept
+    # as a copy
+    addjosephsonterm!(nonzeros(Asparse), complexjacobianplan, phimatrix)
+    AoLjnmnzval = copy(nonzeros(Asparse))
 
     return HBLinearizedSystem(Asparse, complexjacobianplan, AoLjnmnzval,
         invLnm, Gnm, Cnm, invLnmindexmap, Gnmindexmap,
@@ -215,8 +214,7 @@ end
 
 """
     assemblesystemmatrix!(A::SparseMatrixCSC, lsys::HBLinearizedSystem,
-        wmodes::AbstractVector; conjugatepump::Bool = false,
-        scatteringwork = ScatteringWorkspace(),
+        wmodes::AbstractVector; scatteringwork = ScatteringWorkspace(),
         table = providertable(lsys, wmodes))
 
 Assemble the linearized harmonic balance system matrix into `A`, which must
@@ -225,17 +223,15 @@ share the sparsity structure of `lsys.Asparse`, at the mode frequencies
 frequency scaling and the negative frequency conjugation are applied per
 column from the mode index, without materializing system sized
 diagonals, and the frequency dependent components are added at their
-mode frequencies. With `conjugatepump = true` the complex
-conjugate of the pump modulation contribution is used, which for a circuit
-without scattering blocks is a similarity transformation of the transposed
-system, as below. The
+mode frequencies. The
 negative frequency mode entries of the linear term matrices are conjugated
 and any frequency dependent ones resolved, exactly as in the
 per-frequency loop of [`hblinsolve`](@ref), which calls this function.
 Returns `A`.
 
-The conjugated pump system is a diagonal similarity transformation of the
-transposed forward system,
+The system assembled with the complex conjugate of the pump modulation
+contribution is a diagonal similarity transformation of the transposed
+forward system,
 
     A(conjugate pump) = D*transpose(A(pump))*inv(D),
 
@@ -260,7 +256,7 @@ transposed solution driven at the port. [`hblinsolve`](@ref) obtains them with
 [`trysolvetranspose!`](@ref) on the factorization of the forward system, which
 costs a pair of triangular solves rather than an assembly and a factorization
 at every signal frequency. Where the similarity holds, the conjugated pump
-assembly is the independent construction that equivalence is tested against.
+assembly is an independent construction of the transposed system.
 `scatteringwork` is the scratch of the scattering block evaluation, one
 per worker in a sweep, so that a frequency allocates nothing for it.
 `table` holds the values of the system's distinct frequency dependent
@@ -270,17 +266,11 @@ filled here.
 """
 function assemblesystemmatrix!(A::SparseMatrixCSC,
     lsys::HBLinearizedSystem, wmodes::AbstractVector;
-    conjugatepump::Bool = false,
     scatteringwork::ScatteringWorkspace = ScatteringWorkspace(),
     table = providertable(lsys, wmodes))
 
-    # the pump modulation contribution, precomputed, or its complex
-    # conjugate
-    if conjugatepump
-        A.nzval .= conj.(lsys.AoLjnmnzval)
-    else
-        copyto!(A.nzval, lsys.AoLjnmnzval)
-    end
+    # the pump modulation contribution, precomputed
+    copyto!(A.nzval, lsys.AoLjnmnzval)
 
     # take the complex conjugate of the negative frequency terms in
     # the capacitance and conductance matrices. the frequency scaling of

@@ -73,9 +73,9 @@ separately if necessary. See [convergence](harmonicbalance.md#Checking-convergen
 
 With the pump off the circuit is linear: the junction is an inductance of
 1 nH, and the port sees `Z = 1/(iωCc) + 1/(iωCj + 1/(iωLj))`, which
-reflects `(Z - 50)/(Z + 50)`. The linear solve gives the same. `Z` is real
-at the resonance `1/(2π sqrt(Lj (Cc + Cj)))`, 4.80 GHz; the pump sits just
-below it.
+reflects `(Z - 50)/(Z + 50)`. The linear solve gives the same. `Z` is
+purely reactive and vanishes at the resonance `1/(2π sqrt(Lj (Cc + Cj)))`,
+4.80 GHz; the pump sits just below it.
 
 ```@example quickstart
 off = hblinsolve(ws, circuit)

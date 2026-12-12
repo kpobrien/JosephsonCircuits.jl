@@ -71,6 +71,14 @@ function testtransientquantum(backend = JosephsonCircuits.CPU())
         windowed = transientquantumplan(prob, times, [2pi*3.4/period]; envelopes = envelope, backend)
         @test norm(windowed.coefficients) ≈ 1
         @test windowed.vacuum ≈ Matrix(0.5I, 2, 2)
+        # an envelope which undoes its carrier is DC, with no positive
+        # frequency mode but its rounding, and is refused; a small resolved
+        # tone on top of the DC is the mode of its bin alone
+        carrier = reshape(cis.(w .* (times .- times[1])), :, 1)
+        @test_throws ArgumentError transientquantumplan(prob, times, [w]; envelopes = carrier, backend)
+        tone = carrier .* (1 .+ 1e-6 .* cis.(-2pi*5/period .* (times .- times[1])))
+        small = transientquantumplan(prob, times, [w]; envelopes = tone, backend)
+        @test abs(small.coefficients[5]) ≈ 1 rtol=1e-8
         @test JosephsonCircuits.KernelAbstractions.get_backend(transientquantum(plan, traces)) == backend
 
         # Analytic Gaussian channels fix the amplifier and attenuator factors.
@@ -82,8 +90,11 @@ function testtransientquantum(backend = JosephsonCircuits.CPU())
             pairscontraction!(v, k, h, fill(0.5, 4))
             @test transientquantumdiagnostics(v, k, J).passed
             metrics = transientquantumefficiency(h[:, 1:2], v)
+            # the outputs of harmonic balance by their names, and no other
+            @test keys(metrics) == (:gain, :QE, :QEideal)
+            @test metrics.gain ≈ g
             @test metrics.QE ≈ g/(2g-1)
-            @test metrics.normalizedQE ≈ 1
+            @test metrics.QEideal ≈ g/(2g-1)
             # the phase conjugating gain from the idler input, a scaled
             # reflection, with the same output noise
             if g > 1
@@ -94,9 +105,28 @@ function testtransientquantum(backend = JosephsonCircuits.CPU())
         end
         @test !transientquantumdiagnostics(2Matrix(1.0I, 2, 2), 4J, J).passed
         @test !transientquantumdiagnostics(0.4Matrix(1.0I, 2, 2), J, J).passed
+        # a mode below the vacuum fails beside an independent hot mode as it
+        # fails alone, and the vacuum beside the hot mode passes
+        K2 = kron(Matrix(1.0I, 2, 2), J)
+        @test !transientquantumdiagnostics(Matrix(Diagonal([0.0, 0, 1000, 1000])), K2, K2).passed
+        @test transientquantumdiagnostics(Matrix(Diagonal([0.5, 0.5, 1000, 1000])), K2, K2).passed
+        # a commutator one percent short in one mode fails beside twenty
+        # copies of a closed mode as it fails alone, and passes once closed
+        copies = kron(ones(20, 20), J)
+        closed = cat(J, copies; dims = (1, 2))
+        vacua = cat(Matrix(0.5I, 2, 2), kron(ones(20, 20), Matrix(0.5I, 2, 2)); dims = (1, 2))
+        @test !transientquantumdiagnostics(vacua, cat(0.99J, copies; dims = (1, 2)), closed).passed
+        @test transientquantumdiagnostics(vacua, closed, closed).passed
+        # each mode is held to its own commutator at any scale: a total
+        # loss of closure fails at 1e200, an exact closure passes at
+        # 1e-200 and at zero
+        @test !transientquantumdiagnostics(Matrix(1e200I, 2, 2), zeros(2, 2), 1e200J).passed
+        @test transientquantumdiagnostics(Matrix(0.5I, 2, 2), 1e-200J, 1e-200J).passed
+        @test transientquantumdiagnostics(zeros(2, 2), zeros(2, 2), zeros(2, 2)).passed
         eta = 0.3
-        @test transientquantumefficiency(sqrt(eta)*Matrix(1.0I, 2, 2), single.vacuum).QE ≈
-              eta
+        lossy = transientquantumefficiency(sqrt(eta)*Matrix(1.0I, 2, 2), single.vacuum)
+        @test lossy.QE ≈ eta
+        @test lossy.QEideal == 1
         @test_throws ArgumentError transientquantumefficiency([2.0 0; 0 0.5], single.vacuum)
     end
 end
@@ -119,6 +149,7 @@ if !@isdefined(TRANSIENTBACKENDTESTS)
         # a mode names a port by its number, which must exist
         @test_throws ArgumentError transientquantumplan(two, ts, [2pi/(64e-11)]; ports = [3])
         @test transientquantumplan(two, ts, [2pi/(64e-11)]; ports = [2]).rows == [2]
+        @test transientquantumplan(two, ts, [2pi/(64e-11)]; ports = (2,)).ports == [2]
         circuit = Circuit(
             [:p => Port(1), :Rloss => Resistor(100.0; temperature = 0.1),
                 :Ropen => Resistor(Inf), :c => Capacitor(1e-12)],

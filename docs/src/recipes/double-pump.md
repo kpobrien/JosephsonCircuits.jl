@@ -71,16 +71,28 @@ plot(
 
 ## A small executable check
 
-The documentation build runs three signal frequencies and a smaller grid
-using the same circuit and sources. This catches interface drift; it does
-not validate convergence of the full gain curve above.
+The documentation build runs four signal frequencies, among them the gain
+peak between the pumps at 4.75 GHz, and a smaller grid using the same
+circuit and sources. This catches interface drift; it does not validate
+convergence of the full gain curve above.
 
 ```@example doublepump
-small = hbsolve(2pi .* [4.6e9, 4.7e9, 4.8e9], wp, sources,
+small = hbsolve(2pi .* [4.6e9, 4.7e9, 4.75e9, 4.8e9], wp, sources,
     (2,2), (4,4), circuit)
 @assert small.nonlinear.solverinfo.converged
 @assert all(isfinite, small.linearized.S)
-nothing # hide
+round.(10 .* log10.(abs2.(small.linearized.S((0,0), 1, (0,0), 1, :))); digits = 2)
+```
+
+With the pumps off the circuit is linear, and its reflection has a closed
+form, the junction its inductance at zero phase:
+
+```@example doublepump
+reflection(w) = (Z = 1/(im*w*Cc) + 1/(im*w*Cj + 1/(im*w*Lj)); (Z - R)/(Z + R))
+wcheck = 2pi .* [4.6e9, 4.75e9, 4.9e9]
+S11 = hblinsolve(wcheck, circuit).S((0,), 1, (0,), 1, :)
+@assert isapprox(S11, reflection.(wcheck); atol = 1e-12)
+(solver = S11, closed = reflection.(wcheck))
 ```
 
 ## Compare with WRspice

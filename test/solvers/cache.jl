@@ -2,6 +2,7 @@ using JosephsonCircuits
 using JosephsonCircuits: BlockDiagonal, FullJacobian
 using LinearAlgebra
 using SparseArrays
+using SpecialFunctions
 using Test
 isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
 
@@ -22,23 +23,23 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         # definition, each solve equals the fresh solve at those values,
         # and the compiled circuit is taken as the circuit is
         defs = Dict(Lj => 1000e-12, Cc => 100e-15)
-        cache = hbcache(wp, (8,), src, circuit, defs; atol = 1e-12)
+        cache = hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12)
         nl = hbsolve!(cache, (Lj = 1000e-12,); warmstart = false)
         @test cache.converged
-        ref = hbnlsolve(wp, (8,), src, circuit, defs; atol = 1e-12, keyedarrays = false)
+        ref = hbnlsolve(wp, (8,), src, circuit, defs; rtol = 1e-12, keyedarrays = false)
         @test isapprox(vec(collect(nl.nodeflux)), vec(collect(ref.nodeflux)); rtol = 1e-8)
         moved = hbsolve!(cache, (Lj = 900e-12, Cc = 120e-15))
         @test cache.converged && cache.nsolves == 2
-        refmoved = hbnlsolve(wp, (8,), src, circuit, Dict(Lj => 900e-12, Cc => 120e-15); atol = 1e-12, keyedarrays = false)
+        refmoved = hbnlsolve(wp, (8,), src, circuit, Dict(Lj => 900e-12, Cc => 120e-15); rtol = 1e-12, keyedarrays = false)
         @test isapprox(vec(collect(moved.nodeflux)), vec(collect(refmoved.nodeflux)); rtol = 1e-8)
         # the definitions may be keyed by the parameters' symbols, and the
         # compiled circuit given instead of the circuit
-        symbolic = hbcache(wp, (8,), src, compile(circuit), Dict(:Lj => 1000e-12, :Cc => 100e-15); atol = 1e-12)
+        symbolic = hbcache(wp, (8,), src, compile(circuit), Dict(:Lj => 1000e-12, :Cc => 100e-15); rtol = 1e-12)
         @test isapprox(vec(collect(hbsolve!(symbolic, (Lj = 1000e-12,)).nodeflux)), vec(collect(ref.nodeflux)); rtol = 1e-8)
         # a parameter the definitions lack is refused when the cache is
         # built, and a value the solve refuses, an infinite junction
         # inductance, when it is solved
-        @test_throws ArgumentError hbcache(wp, (8,), src, circuit, Dict(Lj => 1000e-12); atol = 1e-12)
+        @test_throws ArgumentError hbcache(wp, (8,), src, circuit, Dict(Lj => 1000e-12); rtol = 1e-12)
         @test_throws ArgumentError hbsolve!(cache, (Lj = Inf,))
         # the cache evaluates the values at each point, so a frequency
         # dependent one, which has no value until the mode frequency is
@@ -48,7 +49,7 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
             (:Lj1, 2, 0, JosephsonJunction(Lj)),
             (:C2, 2, 0, Capacitor(1000e-15))])
         @test_throws ArgumentError hbcache(wp, (8,), src, fd,
-            Dict(Lj => 1000e-12); atol = 1e-12)
+            Dict(Lj => 1000e-12); rtol = 1e-12)
     end
 
     @testset "a source current written in terms of a parameter" begin
@@ -59,17 +60,32 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         defs = Dict(Lj => 1000e-12, Cc => 100e-15, Ip => 0.00565e-6)
         drive = [(mode = (1,), port = 1, current = Ip)]
         atnumber(I) = hbnlsolve(wp, (8,), [(mode = (1,), port = 1, current = I)],
-            circuit, defs; atol = 1e-12, keyedarrays = false).nodeflux
-        @test hbnlsolve(wp, (8,), drive, circuit, defs; atol = 1e-12,
+            circuit, defs; rtol = 1e-12, keyedarrays = false).nodeflux
+        @test hbnlsolve(wp, (8,), drive, circuit, defs; rtol = 1e-12,
             keyedarrays = false).nodeflux ≈ atnumber(0.00565e-6) rtol = 1e-10
-        cache = hbcache(wp, (8,), drive, circuit, defs; atol = 1e-12)
+        cache = hbcache(wp, (8,), drive, circuit, defs; rtol = 1e-12)
         for I in (0.002e-6, 0.004e-6, 0.00565e-6)
             @test hbsolve!(cache, (Ip = I,)).nodeflux ≈ atnumber(I) rtol = 1e-8
             @test cache.converged
         end
         # a current which no definition makes a number is refused
         @test_throws ArgumentError hbcache(wp, (8,), drive, circuit,
-            Dict(Lj => 1000e-12, Cc => 100e-15); atol = 1e-12)
+            Dict(Lj => 1000e-12, Cc => 100e-15); rtol = 1e-12)
+    end
+
+    @testset "sources iterable once move with their parameter" begin
+        # a single pass iterable of sources is read once, and its current
+        # moves with the parameter as a vector's does
+        lin = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:l, 1, 0, Inductor(1e-9))])
+        function sweep(sources)
+            cache = hbcache((2pi*5e9,), (1,), sources, lin, Dict(:Ip => 5e-9);
+                method = Newton())
+            return [vec(hbsolve!(cache, (Ip = I,); warmstart = false).nodeflux)
+                for I in (5e-9, 1e-8)]
+        end
+        given = [(mode = (1,), port = 1, current = :Ip)]
+        @test sweep(Iterators.Stateful(given)) == sweep(given)
+        @test norm(sweep(given)[2]) ≈ 2norm(sweep(given)[1]) rtol = 1e-12
     end
 
     @testset "a tone frequency written in terms of a parameter" begin
@@ -78,18 +94,18 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         # each point the solve with the frequency as a number
         wpp = :wpp
         defs = Dict(Lj => 1000e-12, Cc => 100e-15, wpp => wp[1])
-        atnumber(w) = hbnlsolve((w,), (8,), src, circuit, defs; atol = 1e-12,
+        atnumber(w) = hbnlsolve((w,), (8,), src, circuit, defs; rtol = 1e-12,
             keyedarrays = false).nodeflux
-        @test hbnlsolve((wpp,), (8,), src, circuit, defs; atol = 1e-12,
+        @test hbnlsolve((wpp,), (8,), src, circuit, defs; rtol = 1e-12,
             keyedarrays = false).nodeflux ≈ atnumber(wp[1]) rtol = 1e-10
-        cache = hbcache((wpp,), (8,), src, circuit, defs; atol = 1e-12)
+        cache = hbcache((wpp,), (8,), src, circuit, defs; rtol = 1e-12)
         for f in (1.0, 1.002, 0.998)
             @test hbsolve!(cache, (wpp = f*wp[1],)).nodeflux ≈ atnumber(f*wp[1]) rtol = 1e-8
             @test cache.converged
         end
         # a window would retain other modes as the frequency moves
         @test_throws ArgumentError hbcache((wpp,), (8,), src, circuit, defs;
-            frequencywindow = (0, 2*pi*20e9), atol = 1e-12)
+            frequencywindow = (0, 2*pi*20e9), rtol = 1e-12)
         # a point refused in its setup, at another tone frequency and a
         # current which is not finite, leaves the reuse tuned as it was: the
         # next point at that frequency retunes it, and solves as the fresh
@@ -97,11 +113,42 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         defs = Dict(Lj => 1000e-12, Cc => 100e-15, wpp => wp[1],
             :Ip => 0.00565e-6)
         cache = hbcache((wpp,), (8,), [(mode = (1,), port = 1, current = :Ip)],
-            circuit, defs; atol = 1e-12)
+            circuit, defs; rtol = 1e-12)
         hbsolve!(cache, (;))
         @test_throws ArgumentError hbsolve!(cache, (wpp = 1.002*wp[1], Ip = NaN))
         @test hbsolve!(cache, (wpp = 1.002*wp[1],)).nodeflux ≈
             atnumber(1.002*wp[1]) rtol = 1e-8
+    end
+
+    @testset "a solve again from the same inputs rebinds nothing" begin
+        # a reuse bound from the same circuit matrices, mode set, sources and
+        # tone frequencies keeps its system's numbers: the maps a rebind
+        # writes through are never found, and the solve from the last
+        # solution takes no step; other sources rebind it, to the solution a
+        # fresh solve finds
+        psc = compile(circuit)
+        defs = Dict(Lj => 1000e-12, Cc => 100e-15)
+        freq, idx = JosephsonCircuits.pumpmodeset(wp, (8,), (16,))
+        nm = numericmatrices(psc, defs; Nmodes = length(freq.modes))
+        r = JosephsonCircuits.HBReuse()
+        again(x0, drive) = hbnlsolve(wp, drive, freq, idx, psc, nm; reuse = r,
+            x0 = x0, keyedarrays = false, rtol = 1e-12)
+        a = again(ComplexF64[], src)
+        b = again(vec(a.nodeflux), src)
+        @test isnothing(r.maps)
+        @test b.solverinfo.stages[end].iterations == 1
+        weaker = [(mode = t.mode, port = t.port, current = 0.9*t.current) for t in src]
+        c = again(vec(b.nodeflux), weaker)
+        @test !isnothing(r.maps)
+        @test c.nodeflux ≈ hbnlsolve(wp, (8,), weaker, circuit, defs;
+            keyedarrays = false, rtol = 1e-12).nodeflux rtol = 1e-9
+        # the record of the inputs is written in place, so the points of a
+        # gain map allocate none of it after the first
+        canonical(s) = JosephsonCircuits.SourceTuple{1}[(mode = t.mode,
+            port = t.port, current = t.current) for t in s]
+        record(s) = @allocated JosephsonCircuits.recordinputs!(r, nm, freq, s, wp)
+        record(canonical(src))
+        @test record(canonical(weaker)) == 0
     end
 
     @testset "a reuse retunes to other tone frequencies" begin
@@ -120,9 +167,9 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
                 freq, idx = JosephsonCircuits.pumpmodeset(w, Nh, map(i -> 2i, Nh); modes...)
                 nm = numericmatrices(psc, defs; Nmodes = length(freq.modes))
                 kept = hbnlsolve(w, drive, freq, idx, psc, nm; reuse = r, x0 = x,
-                    method, keyedarrays = false, atol = 1e-13)
+                    method, keyedarrays = false, rtol = 1e-13)
                 fresh = hbnlsolve(w, Nh, drive, c, defs; method,
-                    keyedarrays = false, atol = 1e-13, modes...)
+                    keyedarrays = false, rtol = 1e-13, modes...)
                 (kept.solverinfo.converged && fresh.solverinfo.converged) || return Inf
                 worst = max(worst, maximum(abs, kept.nodeflux .- fresh.nodeflux)/
                     maximum(abs, fresh.nodeflux))
@@ -160,11 +207,11 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         # the definitions at a point
         at(; p...) = merge(defs, Dict(pairs(p)))
         p = (Lj = 1000.0e-12, Cc = 100.0e-15)
-        cache = hbcache(wp, (8,), src, circuit, defs; atol = 1e-12)
+        cache = hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12)
         nl = hbsolve!(cache, p; warmstart = false)
         @test cache.converged
         @test cache.nsolves == 1
-        ref = hbnlsolve(wp, (8,), src, circuit, at(; p...); atol = 1e-12,
+        ref = hbnlsolve(wp, (8,), src, circuit, at(; p...); rtol = 1e-12,
             keyedarrays = false)
         @test isapprox(vec(collect(nl.nodeflux)),
             vec(collect(ref.nodeflux)); rtol = 1e-8)
@@ -184,7 +231,7 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         p2 = (Lj = 1050.0e-12, Cc = 100.0e-15)
         n2 = hbsolve!(cache, p2)
         @test cache.converged
-        ref2 = hbnlsolve(wp, (8,), src, circuit, at(; p2...); atol = 1e-12,
+        ref2 = hbnlsolve(wp, (8,), src, circuit, at(; p2...); rtol = 1e-12,
             keyedarrays = false)
         @test isapprox(vec(collect(n2.nodeflux)),
             vec(collect(ref2.nodeflux)); rtol = 1e-6)
@@ -203,14 +250,14 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         @test cache.reuse.preconditioner === pc
         @test cache.reuse.krylov[] === kv
         ref3 = hbnlsolve(wp, (8,), src, circuit, at(; Lj = 975.0e-12,
-            Cc = 110.0e-15); atol = 1e-12, keyedarrays = false)
+            Cc = 110.0e-15); rtol = 1e-12, keyedarrays = false)
         @test isapprox(vec(collect(n3.nodeflux)),
             vec(collect(ref3.nodeflux)); rtol = 1e-8)
         @test isapprox(Array(n3.S), Array(ref3.S); rtol = 1e-8)
 
         # a coupling which is zero at the first point keeps its place in the
         # rebound system, so the next point solves the circuit with it
-        zc = hbcache(wp, (8,), src, circuit, defs; atol = 1e-12)
+        zc = hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12)
         hbsolve!(zc, (Lj = 1000.0e-12, Cc = 0.0); warmstart = false)
         nz = hbsolve!(zc, p)
         @test zc.converged
@@ -221,18 +268,18 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         # values, not of the first point: the operating point of a cached
         # solve matches a cold one, and a direct Newton cache converges
         # like a cold solve
-        opc = hbcache(wp, (8,), src, circuit, defs; atol = 1e-12,
+        opc = hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12,
             returnoperatingpoint = true)
         o1 = hbsolve!(opc, p; warmstart = false).operatingpoint
         o2 = hbsolve!(opc, p2).operatingpoint
-        r2 = hbnlsolve(wp, (8,), src, circuit, at(; p2...); atol = 1e-12,
+        r2 = hbnlsolve(wp, (8,), src, circuit, at(; p2...); rtol = 1e-12,
             keyedarrays = false, returnoperatingpoint = true).operatingpoint
         @test isapprox(o2.jacobian, r2.jacobian; rtol = 1e-8)
         @test norm(o2.jacobian - r2.jacobian) < 1e-8*norm(r2.jacobian)
         # and it owns its system, which the next solve does not rebind: the
         # first point's operating point is still a cold solve's there, down
         # to the residual derivative the sensitivities read from it
-        r1 = hbnlsolve(wp, (8,), src, circuit, at(; p...); atol = 1e-12,
+        r1 = hbnlsolve(wp, (8,), src, circuit, at(; p...); rtol = 1e-12,
             keyedarrays = false, returnoperatingpoint = true).operatingpoint
         @test isapprox(o1.jacobian, r1.jacobian; rtol = 1e-8)
         nm1 = numericmatrices(opc.compiled, at(; p...); Nmodes = opc.Nmodes)
@@ -241,19 +288,23 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
             Matrix(JosephsonCircuits.calcresidualsensitivity(o1, opc.compiled, nm1, idx)),
             Matrix(JosephsonCircuits.calcresidualsensitivity(r1, opc.compiled, nm1, idx));
             rtol = 1e-8)
-        # the direct methods rebind the system and refactorize their
-        # Jacobian of the first point at the next, and converge as a cold
+        # the direct method rebinds the system and refactorizes its
+        # Jacobian of the first point at the next, and converges as a cold
         # solve does
-        for method in (Newton(), QuasiNewton())
-            nc = hbcache(wp, (8,), src, circuit, defs; atol = 1e-12, method)
+        let method = Newton()
+            nc = hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12, method)
             hbsolve!(nc, p; warmstart = false)
             held = (nc.reuse.sys.phimatrix, nc.reuse.factorization.factorization)
             nn = hbsolve!(nc, p2; warmstart = false)
             @test (nc.reuse.sys.phimatrix, nc.reuse.factorization.factorization) === held
-            rn = hbnlsolve(wp, (8,), src, circuit, at(; p2...); atol = 1e-12,
+            rn = hbnlsolve(wp, (8,), src, circuit, at(; p2...); rtol = 1e-12,
                 keyedarrays = false, method)
             @test isapprox(vec(collect(nn.nodeflux)),
                 vec(collect(rn.nodeflux)); rtol = 1e-10)
+            # its fill reducing ordering is chosen on the graph of the
+            # nodes, the rows of each node a block: every mode, its real and
+            # imaginary parts in the real representation
+            @test nc.reuse.factorization.blocksize == 2*length(rn.modes)
             @test sum(st.iterations for st in nn.solverinfo.stages) ==
                 sum(st.iterations for st in rn.solverinfo.stages)
         end
@@ -268,10 +319,14 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         # included, are refused at construction, and a solver keyword
         # still reaches the solve
         for bad in ((x0 = zeros(2),), (keyedarrays = true,),
-                (reuse = nothing,), (method = Staged(),), (nosuchkeyword = 1,),
+                (reuse = nothing,), (method = Staged(),),
+                (method = Fallback(NewtonKrylov(), Staged()),),
+                (method = Continuation(),),
+                (method = Fallback(NewtonKrylov(), Continuation()),),
+                (nosuchkeyword = 1,),
                 (maxharmonics = (8,),), (ftol = 1e-10,), (alphamin = 0.1,),
                 (switchofflinesearchtol = 1,),
-                (factorization = KLUfactorization(),), (returnsystem = true,),
+                (factorization = JosephsonCircuits.KLUFactorization(),), (returnsystem = true,),
                 (debugJacobian = true,))
             @test_throws ArgumentError hbcache(wp, (8,), src, circuit, defs; bad...)
         end
@@ -279,7 +334,7 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         @test hbcache(wp, (8,), src, circuit, defs; keyedarrays = false) isa JosephsonCircuits.HBCache
         # and a stored keyword reaches the solve: one iteration is short of
         # this tolerance from a cold start
-        spent = hbcache(wp, (8,), src, circuit, defs; atol = 1e-12,
+        spent = hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12,
             iterations = 1)
         s1 = @test_logs (:warn,) hbsolve!(spent, p; warmstart = false)
         @test !spent.converged && spent.nsolves == 1
@@ -359,14 +414,53 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         # at one harmonic, though a cold start converges there: the jumped
         # point converges, silently, to the fresh solve's point
         defs = Dict(:Lj => 1010e-12, :Cc => 100e-15)
-        cache = hbcache(wp, (1,), src, circuit, defs; atol = 1e-12)
+        cache = hbcache(wp, (1,), src, circuit, defs; rtol = 1e-12)
         hbsolve!(cache, (;))
         jumped = @test_logs hbsolve!(cache, (Lj = 990e-12,))
         fresh = hbnlsolve(wp, (1,), src, circuit,
-            Dict(:Lj => 990e-12, :Cc => 100e-15); atol = 1e-12,
+            Dict(:Lj => 990e-12, :Cc => 100e-15); rtol = 1e-12,
             keyedarrays = false)
         @test cache.converged
         @test isapprox(jumped.nodeflux, fresh.nodeflux; rtol = 1e-8)
+    end
+
+    @testset "a retry which cannot share the cache's system builds its own" begin
+        # past the resonator's fold both attempts stall, and a retry in
+        # another precision, with another restart length or another
+        # factorization solves as it does without the cache, at this point
+        # and at the next, which the primary solves with the cache's system
+        rc, rw, rdrive = testcontinuationresonator()
+        # the drive at the first fold, the first local maximum of the drive
+        v = rdrive.(range(1e-3, 1.5; length = 2000))
+        fold = v[findfirst(i -> v[i+1] < v[i], 1:length(v)-1)]
+        rsrc = [(mode = (1,), port = 1, current = 0.75*fold)]
+        opts = (; Nevaluationharmonics = (16,), rtol = 1e-12,
+            warnnotconverged = false)
+        merit = Backtracking(model = :merit)
+        JC = JosephsonCircuits
+        # exact Newton with the default search's rescale reaches a root
+        # here, so its primary searches without it, for the retry to run
+        for m in (Fallback(NewtonKrylov(),
+                    NewtonKrylov(precision = Float32, linesearch = merit)),
+                Fallback(NewtonKrylov(), NewtonKrylov(linesearch = merit,
+                    linearsolver = JC.GMRES(restart = 1))),
+                Fallback(Newton(factorization = JC.KLUFactorization(),
+                        linesearch = Backtracking(rescale = false)),
+                    Newton(factorization = JC.LUFactorization(),
+                        linesearch = merit)))
+            plain = hbnlsolve((rw,), (1,), rsrc, rc; method = m, opts...,
+                keyedarrays = false)
+            @test length(plain.solverinfo.stages) == 2
+            cache = hbcache((rw,), (1,), rsrc, rc, Dict{Symbol,Any}();
+                method = m, opts...)
+            for _ in 1:2
+                out = hbsolve!(cache, (;))
+                @test [s.reason for s in out.solverinfo.stages] ==
+                    [s.reason for s in plain.solverinfo.stages]
+                @test isapprox(vec(out.nodeflux), vec(plain.nodeflux);
+                    rtol = 1e-10)
+            end
+        end
     end
 
     @testset "a converged warm point is checked as a cold one is" begin
@@ -395,12 +489,12 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
             (:Lj1, 2, 0, JosephsonJunction(:Lj)), (:C2, 2, 0, Capacitor(1000e-15)),
             (:R1, 2, 0, Resistor(:R))])
         defs = Dict(:Lj => 1e-9, :Cc => 100e-15, :R => 1e4)
-        cache = hbcache(wp, (8,), src, lossy, defs; atol = 1e-12)
+        cache = hbcache(wp, (8,), src, lossy, defs; rtol = 1e-12)
         for p in ((Cc = 100e-15,), (Cc = 100e-15*(1 - im/100),), (R = Inf,),
                 (Cc = 110e-15,))
             sol = hbsolve!(cache, p)
             fresh = hbnlsolve(wp, (8,), src, lossy, merge(defs, Dict(pairs(p)));
-                atol = 1e-12, keyedarrays = false)
+                rtol = 1e-12, keyedarrays = false)
             @test cache.converged
             @test isapprox(vec(collect(sol.nodeflux)),
                 vec(collect(fresh.nodeflux)); rtol = 1e-8)
@@ -413,15 +507,30 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
              [(:p1, 2), (:l1, 2), (:l2, 2), (:jj, 2), (:cj, 2), Ground]])
         tsrc = [(mode = (1,), port = 1, current = 1e-8)]
         cache = hbcache((2*pi*5e9,), (4,), tsrc, transformer, Dict(:K => 0.9);
-            atol = 1e-12)
+            rtol = 1e-12)
         for K in (0.9, 1.0)
             sol = hbsolve!(cache, (K = K,))
             fresh = hbnlsolve((2*pi*5e9,), (4,), tsrc, transformer, Dict(:K => K);
-                atol = 1e-12, keyedarrays = false)
+                rtol = 1e-12, keyedarrays = false)
             @test cache.converged
             @test isapprox(vec(collect(sol.nodeflux)),
                 vec(collect(fresh.nodeflux)); rtol = 1e-8)
         end
+        # two equal inductors across one node pair moved to k = 1, a loop
+        # whose circulating current meets no node: the refill refuses it as
+        # a fresh assembly does
+        pair = Circuit([:p1 => Port(1), :c1 => Capacitor(1e-12),
+            :l1 => Inductor(2e-9), :l2 => Inductor(2e-9),
+            :jj => JosephsonJunction(1e-9), :k => MutualInductor(:K, :l1, :l2)],
+            [[(:p1, 1), (:c1, 1), (:l1, 1), (:l2, 1), (:jj, 1)],
+             [(:p1, 2), (:c1, 2), (:l1, 2), (:l2, 2), (:jj, 2), Ground]])
+        cache = hbcache((2*pi*5e9,), (4,), tsrc, pair, Dict(:K => 0.9);
+            rtol = 1e-12)
+        hbsolve!(cache, (K = 0.9,))
+        @test cache.converged
+        @test_throws ArgumentError hbnlsolve((2*pi*5e9,), (4,), tsrc, pair,
+            Dict(:K => 1.0); rtol = 1e-12)
+        @test_throws ArgumentError hbsolve!(cache, (K = 1.0,))
     end
 
     @testset "a scattering block under a swept port impedance" begin
@@ -437,32 +546,33 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
             [((:p1, 1), (:cc, 1)), ((:cc, 2), (:jj, 1), (:c2, 1)),
              ((:jj, 2), (:p1, 2), Ground)])
         defs = Dict(:Rp => 50.0, :Lj => 1000e-12)
-        cache = hbcache(wp, (8,), src, jpa, defs; atol = 1e-12)
+        cache = hbcache(wp, (8,), src, jpa, defs; rtol = 1e-12)
         for p in ((Rp = 50.0,), (Rp = 49.0,), (Rp = 48.0, Lj = 1010e-12),
                 (Rp = 50.0,))
             sol = hbsolve!(cache, p)
             fresh = hbnlsolve(wp, (8,), src, jpa, merge(defs, Dict(pairs(p)));
-                atol = 1e-12, keyedarrays = false)
+                rtol = 1e-12, keyedarrays = false)
             @test cache.converged
             @test isapprox(vec(collect(sol.nodeflux)),
                 vec(collect(fresh.nodeflux)); rtol = 1e-8)
         end
         retuned = hbnlsolve((2*pi*4.6e9,), cache.sources, cache.frequencies,
             cache.indices, cache.compiled, cache.nm; reuse = cache.reuse,
-            keyedarrays = false, atol = 1e-12)
+            keyedarrays = false, rtol = 1e-12)
         @test retuned.solverinfo.converged
         @test isapprox(vec(collect(retuned.nodeflux)), vec(collect(hbnlsolve(
-            (2*pi*4.6e9,), (8,), src, jpa, defs; atol = 1e-12,
+            (2*pi*4.6e9,), (8,), src, jpa, defs; rtol = 1e-12,
             keyedarrays = false).nodeflux)); rtol = 1e-8)
         # a start from node fluxes sets the block's port currents from
         # them, as the cache's warm starts do: a restart from a converged
-        # point is converged, rather than starting at the block's response
-        cold = hbnlsolve(wp, (8,), src, jpa, defs; atol = 1e-12,
+        # point meets the tolerance and is a root after the one step which
+        # shows it, rather than starting at the block's response
+        cold = hbnlsolve(wp, (8,), src, jpa, defs; rtol = 1e-12,
             keyedarrays = false)
-        restart = hbnlsolve(wp, (8,), src, jpa, defs; atol = 1e-12,
+        restart = hbnlsolve(wp, (8,), src, jpa, defs; rtol = 1e-12,
             keyedarrays = false, x0 = cold.nodeflux)
         @test restart.solverinfo.initialresidual < 1e-12
-        @test restart.solverinfo.stages[end].iterations == 0
+        @test restart.solverinfo.stages[end].iterations == 1
     end
 
     @testset "a reset drops what the preconditioner grew" begin
@@ -472,13 +582,13 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         # step for step as a new cache does
         defs = Dict(:Lj => 1000e-12, :Cc => 100e-15)
         method = NewtonKrylov(preconditioner = BlockDiagonal())
-        cache = hbcache(wp, (8,), src, circuit, defs; atol = 1e-12, method)
+        cache = hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12, method)
         hbsolve!(cache, (Lj = 1000e-12,))
         # as a hard point would have
         @test JosephsonCircuits.escalatepreconditioner!(cache.reuse.preconditioner)
         JosephsonCircuits.reset!(cache)
         a = hbsolve!(cache, (Lj = 1000e-12,))
-        b = hbsolve!(hbcache(wp, (8,), src, circuit, defs; atol = 1e-12, method),
+        b = hbsolve!(hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12, method),
             (Lj = 1000e-12,))
         steps(s) = [k.iterations for k in s.solverinfo.stages[end].krylov]
         @test steps(a) == steps(b)
@@ -489,7 +599,7 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         defs = Dict(:Lj => 1e-9, :Cc => 100e-15)
         prepared = hbcache(wp, (4,), src, circuit, defs)
         reuse = prepared.reuse
-        opts = (; reuse, keyedarrays = false, atol = 1e-12,
+        opts = (; reuse, keyedarrays = false, rtol = 1e-12,
             warnnotconverged = false)
         attempt(d; kw...) = hbnlsolve(prepared.w, prepared.sources,
             prepared.frequencies, prepared.indices, prepared.compiled,
@@ -513,7 +623,7 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         @test !failed.solverinfo.converged
         recovered = attempt(moved)
         fresh = hbnlsolve(wp, (4,), src, circuit, moved;
-            keyedarrays = false, atol = 1e-12)
+            keyedarrays = false, rtol = 1e-12)
         @test recovered.solverinfo.converged
         @test recovered.nodeflux ≈ fresh.nodeflux rtol = 1e-10
         @test reuse.sys.phimatrix === workspace[1]
@@ -535,7 +645,7 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
             freq, idx = JosephsonCircuits.pumpmodeset(w, (4,), (8,); modes...)
             nm = numericmatrices(psc, Dict(); Nmodes = length(freq.modes))
             return hbnlsolve(w, drive, freq, idx, psc, nm; reuse, method,
-                keyedarrays = false, atol = 1e-12)
+                keyedarrays = false, rtol = 1e-12)
         end
         jj = onjj(JosephsonJunction(1e-9))
         pump = [(mode = (1,), port = 1, current = 1e-8)]
@@ -578,7 +688,7 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
             s.operatingpoint.sys.Ljbm, s.operatingpoint.jacobian))
         for method in (NewtonKrylov(), Newton())
             c = hbcache(wp, (4,), src, shunted, Dict(:Lj => 1e-9, :L => 10e-9);
-                method = method, atol = 1e-12, returnoperatingpoint = true)
+                method = method, rtol = 1e-12, returnoperatingpoint = true)
             first = hbsolve!(c, (;); warmstart = false)
             saved = owned(first)
             second = hbsolve!(c, (Lj = 1.2e-9, L = 12e-9))
@@ -603,7 +713,7 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
         # the cache refuses a misspelt parameter, and holds its own copy of
         # the definitions, which the caller's dictionary does not move
         defs = Dict{Any,Any}(:Lj => 1000e-12, :Cc => 100e-15)
-        cache = hbcache(wp, (8,), src, circuit, defs; atol = 1e-12)
+        cache = hbcache(wp, (8,), src, circuit, defs; rtol = 1e-12)
         a = hbsolve!(cache, (Lj = 1000e-12,))
         @test_throws ArgumentError hbsolve!(cache, (Ljj = 900e-12,))
         @test cache.nsolves == 1
@@ -695,5 +805,112 @@ isdefined(Main, :recovery_solver) || include("recoveryfixture.jl")
              ((:jj, 2), (:p1, 2), Ground)])
         @test refilled(blocked, (2*pi*4.75e9,), (6,),
             [(mode=(1,), port=1, current=1e-8)], Dict(:Rp => 50.0), (Rp = 30.0,))
+    end
+end
+
+@testset "canonical cache lifetime and numeric refresh" begin
+    JC = JosephsonCircuits
+    circuit = JC.Circuit([
+        (:p1, 1, 0, JC.Port(1; Z0 = :R1)),
+        (:p2, 2, 0, JC.Port(2; Z0 = 75.0)),
+        (:c1, 1, 0, JC.Capacitor(1e-12)),
+        (:c2, 2, 0, JC.Capacitor(1.3e-12)),
+        (:link, 1, 2, JC.Resistor(:Rlink)),
+    ])
+    wp, ph = (2*pi*5e9,), (4,)
+    sources = [(mode = (0,), port = 1, current = :Ib),
+               (mode = (1,), port = 1, current = 1e-8)]
+    defs = Dict(:R1 => 50.0, :Rlink => 30.0, :Ib => 1e-6)
+    for spec in (JC.KLUFactorization(), JC.StructuredFactorization(),
+                 JC.StructuredLU.structuredfactorization(order = :linearfirst))
+        cache = JC.hbcache(wp, ph, sources, circuit, defs;
+            dc = true, method = JC.Newton(factorization = spec),
+            rtol = 1e-11, returnoperatingpoint = true)
+        saved = []
+        oldworkspace, oldfactor, oldopen = nothing, nothing, false
+        points = [(50.0, 30.0, 1e-6), (60.0, 25.0, 2e-6),
+                  (80.0, Inf, 1e-6), (60.0, Inf, 2e-6),
+                  (50.0, 30.0, 1e-6), (50.0, 30.0, 0.0),
+                  (70.0, 25.0, 1e-6)]
+        for (R1, Rlink, Ib) in points
+            result = JC.hbsolve!(cache, (; R1, Rlink, Ib); warmstart = false)
+            reference = JC.hbnlsolve(wp, ph, sources, circuit,
+                Dict(:R1 => R1, :Rlink => Rlink, :Ib => Ib);
+                dc = true, method = JC.Newton(), rtol = 1e-11,
+                keyedarrays = false)
+            @test result.solverinfo.converged && reference.solverinfo.converged
+            G = [1/R1 + 1/Rlink -1/Rlink; -1/Rlink 1/75 + 1/Rlink]
+            @test result.dcnodevoltage ≈ G\[Ib, 0.0] rtol = 1e-10 atol = 1e-15
+            @test result.nodeflux ≈ reference.nodeflux rtol = 1e-10 atol = 1e-13
+            @test result.dcnodevoltage ≈ reference.dcnodevoltage rtol = 1e-10 atol = 1e-15
+            if iszero(Ib)
+                @test isnothing(cache.reuse.canonical)
+                oldworkspace, oldfactor = nothing, nothing
+            else
+                work = cache.reuse.canonical
+                factor = cache.reuse.factorization.factorization
+                @test !isnothing(work) && !isnothing(factor)
+                @test size(work.plan.J, 1) == length(work.x)
+                if !isnothing(oldworkspace)
+                    if isinf(Rlink) == oldopen
+                        @test work === oldworkspace
+                        @test factor === oldfactor
+                    else
+                        @test work !== oldworkspace
+                        @test factor !== oldfactor
+                    end
+                end
+                oldworkspace, oldfactor, oldopen = work, factor, isinf(Rlink)
+                op = result.operatingpoint.dc
+                push!(saved, (op, copy(op.u), copy(op.jacobian)))
+            end
+        end
+        for (op, state, jacobian) in saved
+            @test op.u == state
+            @test op.jacobian == jacobian
+        end
+        work = cache.reuse.canonical
+        factor = cache.reuse.factorization.factorization
+        JC.reset!(cache)
+        result = JC.hbsolve!(cache, NamedTuple(); warmstart = false)
+        @test result.solverinfo.converged
+        @test cache.reuse.canonical === work
+        @test cache.reuse.factorization.factorization === factor
+    end
+end
+
+@testset "biased junction cache parameter updates" begin
+    JC = JosephsonCircuits
+    circuit = JC.Circuit([
+        (:p1, 1, 0, JC.Port(1; Z0 = :R1)),
+        (:p2, 2, 0, JC.Port(2; Z0 = 75.0)),
+        (:c1, 1, 0, JC.Capacitor(1e-12)),
+        (:c2, 2, 0, JC.Capacitor(1.3e-12)),
+        (:jj, 1, 2, JC.JosephsonJunction(:Lj)),
+    ])
+    wp, ph = (2*pi*4.75e9,), (4,)
+    sources = [(mode = (0,), port = 1, current = :Ib),
+               (mode = (1,), port = 1, current = 1e-8)]
+    defs = Dict(:R1 => 50.0, :Lj => 1e-9, :Ib => 5e-8)
+    options = (; dc = true, even = true, rtol = 1e-11, keyedarrays = false)
+    for spec in (JC.KLUFactorization(), JC.StructuredFactorization())
+        cache = JC.hbcache(wp, ph, sources, circuit, defs;
+            options..., method = JC.Newton(factorization = spec))
+        oldfactor = nothing
+        for (R1, Lj, Ib) in [(50.0, 1e-9, 5e-8),
+                             (60.0, 0.8e-9, 1e-7), (70.0, 1.2e-9, 8e-8)]
+            result = JC.hbsolve!(cache, (; R1, Lj, Ib); warmstart = false)
+            reference = JC.hbnlsolve(wp, ph, sources, circuit,
+                Dict(:R1 => R1, :Lj => Lj, :Ib => Ib);
+                options..., method = JC.Newton())
+            @test result.solverinfo.converged && reference.solverinfo.converged
+            @test result.dcnodevoltage ≈ fill(Ib/(1/R1 + 1/75), 2) rtol = 1e-10 atol = 1e-15
+            @test result.nodeflux ≈ reference.nodeflux rtol = 1e-10 atol = 1e-13
+            @test result.dcnodevoltage ≈ reference.dcnodevoltage rtol = 1e-10 atol = 1e-15
+            factor = cache.reuse.factorization.factorization
+            @test !isnothing(factor)
+            isnothing(oldfactor) || @test factor === oldfactor
+            oldfactor = factor
+        end
     end
 end

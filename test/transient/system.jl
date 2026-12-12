@@ -29,7 +29,7 @@ using Test
         drive(t) = t <= 0 ? 0.0 : 1e-6*sinpi(t/1e-9)^2*sinpi(2*4e9*t)
         T, dt = 1e-9, 2e-12
         run(c; kw...) = transientsolve(transientproblem(c; sources = [TransientSource(1, drive)]), (0.0, T); dt,
-            method = GaussLegendre(), rtol = 1e-12, kw...)
+            rtol = 1e-12, kw...)
         through = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)),
             (:thru, 1, 2, ScatteringParameters([0.0 1.0; 1.0 0.0]; zref = 50.0)),
             (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
@@ -41,7 +41,6 @@ using Test
         @test st.outgoing ≈ sw.outgoing rtol=1e-4
         @test st.voltage[1, :] ≈ st.voltage[2, :] rtol=1e-12
         @test st.stats.factorizations == 1
-        @test_throws ArgumentError transientsolve(pt, (0.0, T); dt, method = Trapezoidal())
         for (g, R) in ((0.5, [50.0, 50.0]), (0.7, [50.0, 75.0]))
             Sa = [0.0 g; g 0.0]
             r1, rs, r2 = pinetwork(Sa, R)
@@ -72,20 +71,20 @@ using Test
             (:c3, 3, 0, Capacitor(0.2e-12)), (:p3, 3, 0, Port(3; Z0 = 50.0))])
         probe(t, k) = 1e-8*sinpi(2*1.1e9*t)^2*cospi(2*0.7e9*t + k)
         pc = transientproblem(circ; sources = [TransientSource(1, drive), TransientSource(2, t -> 0.0), TransientSource(3, t -> 0.0)])
-        rec = transientsolve(pc, (0.0, T); dt, method = GaussLegendre(), rtol = 1e-12, record = :phases)
+        rec = transientsolve(pc, (0.0, T); dt, rtol = 1e-12, record = :phases)
         energy = vec(sum(abs2, rec.outgoing; dims = 2))
         @test energy[2] > 5energy[3] > 5energy[1]
         currents = [probe(t, k) for k in 1:3, t in rec.times]
         tg = transienttangent(rec, currents)
         eps = 1e-4
         shifted(s) = transientproblem(circ; sources = [TransientSource(k, let k = k; t -> (k == 1 ? drive(t) : 0.0) + s*eps*probe(t, k); end) for k in 1:3])
-        sp = transientsolve(shifted(1), (0.0, T); dt, method = GaussLegendre(), rtol = 1e-12)
-        sm = transientsolve(shifted(-1), (0.0, T); dt, method = GaussLegendre(), rtol = 1e-12)
+        sp = transientsolve(shifted(1), (0.0, T); dt, rtol = 1e-12)
+        sm = transientsolve(shifted(-1), (0.0, T); dt, rtol = 1e-12)
         @test tg.outgoing ≈ (sp.outgoing .- sm.outgoing) ./ (2eps) rtol=1e-6
         weights = [cospi(2*1.7e9*t + k) for k in 1:3, t in rec.times]
         ad = transientadjoint(rec, weights)
         @test sum(weights .* tg.outgoing) ≈ sum(ad.currents .* currents) rtol=1e-9
-        cps = transientsolve(pc, (0.0, T); dt, method = GaussLegendre(), rtol = 1e-12, record = :checkpoints, checkpointevery = 25)
+        cps = transientsolve(pc, (0.0, T); dt, rtol = 1e-12, record = :checkpoints, checkpointevery = 25)
         @test transienttangent(cps, currents).outgoing ≈ tg.outgoing rtol=1e-9
         @test transientadjoint(cps, weights).currents ≈ ad.currents rtol=1e-9
         half = transientproblem(pc; sources = [TransientSource(1, t -> drive(t)/2), TransientSource(2, t -> 0.0), TransientSource(3, t -> 0.0)])
@@ -103,7 +102,7 @@ using Test
         pj = transientproblem(jpa; sources = [TransientSource(1, t -> 2Ip*rise(t)*cospi(2fp*t))])
         steps = 80
         h = 1/(steps*fp)
-        pump = transientsolve(pj, (0.0, 300steps*h); dt = h, method = GaussLegendre(), record = :checkpoints)
+        pump = transientsolve(pj, (0.0, 300steps*h); dt = h, record = :checkpoints)
         cur = zeros(1, length(pump.times), 2)
         cur[1, :, 1] .= rise.(pump.times) .* cospi.(2fs .* pump.times)
         cur[1, :, 2] .= rise.(pump.times) .* sinpi.(2fs .* pump.times)
@@ -465,13 +464,16 @@ using Test
         pe = transientproblem(explicit; sources = [TransientSource(1, drive)])
         @test JC.blockstates(pb) == 1 && transientstate(pb).blockstates == [0.0]
         for dt in (4e-12, 1e-12)
-            sb = transientsolve(pb, (0.0, 1.5e-9); dt, method = GaussLegendre(), rtol = 1e-12, record = :states)
-            se = transientsolve(pe, (0.0, 1.5e-9); dt, method = GaussLegendre(), rtol = 1e-12)
+            sb = transientsolve(pb, (0.0, 1.5e-9); dt, rtol = 1e-12, record = :states)
+            se = transientsolve(pe, (0.0, 1.5e-9); dt, rtol = 1e-12)
             @test sb.outgoing ≈ se.outgoing rtol=1e-9
             @test sb.stats.factorizations == 1 && size(sb.blockstates) == (1, length(sb.times))
         end
-        cps = transientsolve(pb, (0.0, 1.5e-9); dt = 2e-12, method = GaussLegendre(), rtol = 1e-12, record = :checkpoints, checkpointevery = 50)
+        cps = transientsolve(pb, (0.0, 1.5e-9); dt = 2e-12, rtol = 1e-12, record = :checkpoints, checkpointevery = 50)
         @test size(cps.checkpoints.states) == (1, 15)
+        # the record of checkpoints factorizes once a checkpoint, the first
+        # at the initial state, where the step without them factorizes once
+        @test cps.stats.factorizations == 15
         @test hblinsolve(2pi*[3e9], withblock; keyedarrays = false).S ≈ hblinsolve(2pi*[3e9], explicit; keyedarrays = false).S rtol=1e-12
         # the tangent and the adjoint through the states equal the explicit
         # inductor's, the adjoint the tangent, the states' cotangent a
@@ -479,8 +481,8 @@ using Test
         rprobe(t, k) = 1e-8*sinpi(2*1.1e9*t)^2*cospi(2*0.7e9*t + k)
         pb2 = transientproblem(withblock; sources = [TransientSource(1, drive), TransientSource(2, t -> 0.0)])
         pe2 = transientproblem(explicit; sources = [TransientSource(1, drive), TransientSource(2, t -> 0.0)])
-        rb = transientsolve(pb2, (0.0, 1.5e-9); dt = 2e-12, method = GaussLegendre(), rtol = 1e-12, record = :phases)
-        re = transientsolve(pe2, (0.0, 1.5e-9); dt = 2e-12, method = GaussLegendre(), rtol = 1e-12, record = :phases)
+        rb = transientsolve(pb2, (0.0, 1.5e-9); dt = 2e-12, rtol = 1e-12, record = :phases)
+        re = transientsolve(pe2, (0.0, 1.5e-9); dt = 2e-12, rtol = 1e-12, record = :phases)
         rcurrents = [rprobe(t, k) for k in 1:2, t in rb.times]
         rtb, rte = transienttangent(rb, rcurrents), transienttangent(re, rcurrents)
         @test rtb.outgoing ≈ rte.outgoing rtol=1e-10
@@ -491,7 +493,7 @@ using Test
         dz = fill(1e-6, 1, 1)
         rtz = transienttangent(rb, zeros(2, length(rb.times)); initialstate = (zeros(4), zeros(4), zeros(0, 1, 1), dz))
         @test sum(rweights .* rtz.outgoing) ≈ sum(rab.initialstates .* dz[:, 1]) rtol=1e-10
-        rcps = transientsolve(pb2, (0.0, 1.5e-9); dt = 2e-12, method = GaussLegendre(), rtol = 1e-12, record = :checkpoints, checkpointevery = 50)
+        rcps = transientsolve(pb2, (0.0, 1.5e-9); dt = 2e-12, rtol = 1e-12, record = :checkpoints, checkpointevery = 50)
         @test transienttangent(rcps, rcurrents).outgoing ≈ rtb.outgoing rtol=1e-9
         @test transientadjoint(rcps, rweights).currents ≈ rab.currents rtol=1e-9
     end
@@ -511,9 +513,9 @@ using Test
             (:c, 4, 0, Capacitor(0.6e-12)), (:r, 4, 0, Resistor(120.0)), (:l2, 4, 2, Inductor(1.0e-9)),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:c2, 2, 0, Capacitor(0.3e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         sb = transientsolve(transientproblem(withblock; sources = [TransientSource(1, drive)]), (0.0, 1.5e-9);
-            dt = 2e-12, method = GaussLegendre(), rtol = 1e-12)
+            dt = 2e-12, rtol = 1e-12)
         se = transientsolve(transientproblem(explicit; sources = [TransientSource(1, drive)]), (0.0, 1.5e-9);
-            dt = 2e-12, method = GaussLegendre(), rtol = 1e-12)
+            dt = 2e-12, rtol = 1e-12)
         @test sb.outgoing ≈ se.outgoing rtol=1e-8
         # A network which is a perfect open at one port and a perfect
         # short at the other at infinite frequency fits with its
@@ -542,7 +544,7 @@ using Test
             (:ce, 3, 0, Capacitor(1e-12)),
             (:jj, 3, 0, JosephsonJunction(1e-9)), (:cj, 3, 0, Capacitor(1e-12))])
         ses = [transientsolve(transientproblem(c; sources = [TransientSource(1, edrive)]),
-            (0.0, 2e-9); dt = 1e-12, method = GaussLegendre()) for c in (eblock, elump)]
+            (0.0, 2e-9); dt = 1e-12) for c in (eblock, elump)]
         @test maximum(abs, ses[1].voltage .- ses[2].voltage) <
             1e-3*maximum(abs, ses[2].voltage)
     end
@@ -571,7 +573,7 @@ using Test
             dt = 1/(80f)
             T = 20e-9
             nsteps = round(Int, T/dt)
-            sol = transientsolve(pf, (0.0, nsteps*dt); dt, method = GaussLegendre())
+            sol = transientsolve(pf, (0.0, nsteps*dt); dt)
             window(t) = t >= T - 8/f ? sinpi((t - (T - 8/f))*f/8)^2 : 0.0
             inc = transientdemodulate(sol, 1, 2pi*f; quantity = :incident, window)
             hb = hblinsolve(2pi*[f], loaded; keyedarrays = false)
@@ -583,28 +585,31 @@ using Test
             (:p2, 2, 0, Port(2; Z0 = 50.0, termination = nothing))])
         po = transientproblem(open; sources = [TransientSource(1, pulse)])
         @test isempty(po.gaugeindices) && po.inertialess == [[1], [2]] && isempty(po.algebraic)
-        so = transientsolve(po, (0.0, 1.2e-9); dt = 2e-12, method = GaussLegendre())
+        so = transientsolve(po, (0.0, 1.2e-9); dt = 2e-12)
         peak = argmax(abs.(so.outgoing[1, :]))
         @test so.times[peak] ≈ 0.1e-9 + 2tau atol=1e-12
         @test so.outgoing[1, peak] ≈ maximum(so.incident[1, :]) rtol=1e-3
-        @test maximum(abs.(so.outgoing[1, so.times .< 0.1e-9 + 2tau - 0.1e-9])) < 1e-15
+        # before the reflection returns the wave leaving port 1 is the
+        # residual the solve converges to: a current of atol on the port's
+        # row, in its impedance
+        wavefloor(sol, prob) = sol.stats.atol*JC.phi0/prob.Lscale*sqrt(50.0)
+        @test maximum(abs.(so.outgoing[1, so.times .< 0.1e-9 + 2tau - 0.1e-9])) < wavefloor(so, po)
         short = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 0, TransmissionLine(50.0, tau*3e8; vp = 3e8))])
-        ss = transientsolve(transientproblem(short; sources = [TransientSource(1, pulse)]), (0.0, 1.2e-9); dt = 2e-12, method = GaussLegendre())
+        ss = transientsolve(transientproblem(short; sources = [TransientSource(1, pulse)]), (0.0, 1.2e-9); dt = 2e-12)
         speak = argmax(abs.(ss.outgoing[1, :]))
         @test ss.times[speak] ≈ 0.1e-9 + 2tau atol=1e-12
         @test ss.outgoing[1, speak] ≈ -maximum(ss.incident[1, :]) rtol=1e-3
         matched = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, tau*3e8; vp = 3e8)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         pm = transientproblem(matched; sources = [TransientSource(1, pulse)])
-        sm = transientsolve(pm, (0.0, 1e-9); dt = 2e-12, method = GaussLegendre(), record = :phases)
+        sm = transientsolve(pm, (0.0, 1e-9); dt = 2e-12, record = :phases)
         @test sum(abs2, sm.outgoing[2, :]) ≈ sum(abs2, sm.incident[1, :]) rtol=1e-6
-        @test maximum(abs.(sm.outgoing[1, :])) < 1e-15
+        @test maximum(abs.(sm.outgoing[1, :])) < wavefloor(sm, pm)
         @test sm.times[argmax(abs.(sm.outgoing[2, :]))] ≈ 0.1e-9 + tau atol=1e-12
         @test size(sm.linewaves) == (2, 501)
         # the waves of every step are kept for the responses, which a
         # record of the ports does not serve
         @test isnothing(ss.linewaves)
-        @test_throws ArgumentError transientsolve(pm, (0.0, 1e-9); dt = 0.5e-9, method = GaussLegendre())
-        @test_throws ArgumentError transientsolve(pm, (0.0, 1e-9); dt = 2e-12, method = Trapezoidal())
+        @test_throws ArgumentError transientsolve(pm, (0.0, 1e-9); dt = 0.5e-9)
         # a delay taken out of a fit is carried in time by the lines it
         # is put back as and not by the fit's poles. The same cable
         # fitted whole answers through its delay, a stable proper
@@ -619,7 +624,7 @@ using Test
         whole = RationalScattering(cableblock, 4; frequencies = cablews, tol = 1.0)
         line() = TransmissionLine(50.0, tau*3e8; vp = 3e8)
         pulsed(c) = transientsolve(transientproblem(c; sources = [TransientSource(1, pulse)]),
-            (0.0, 1.5e-9); dt = 2e-12, method = GaussLegendre())
+            (0.0, 1.5e-9); dt = 2e-12)
         sw = pulsed(Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:b, 1, 2, whole),
             (:p2, 2, 0, Port(2; Z0 = 50.0))]))
         @test maximum(abs.(sw.outgoing[2, sw.times .< 2tau])) > 0.1*maximum(abs.(sw.outgoing[2, :]))
@@ -636,27 +641,29 @@ using Test
         # integer one reads samples exactly), and the batch and the checkpoints
         fractional = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, tau*3e8)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         smooth = transientproblem(fractional; sources = [TransientSource(1, t -> 2e-6*exp(-((t - 0.45e-9)/0.06e-9)^2))])
-        ref = transientsolve(smooth, (0.0, 5tau); dt = tau/2000, method = GaussLegendre())
-        errs = [maximum(abs.(transientsolve(smooth, (0.0, 5tau); dt = tau/m, method = GaussLegendre()).outgoing[2, :] .-
+        ref = transientsolve(smooth, (0.0, 5tau); dt = tau/2000)
+        errs = [maximum(abs.(transientsolve(smooth, (0.0, 5tau); dt = tau/m).outgoing[2, :] .-
             ref.outgoing[2, 1:(2000 ÷ m):end])) for m in (50, 100)]
         @test errs[1]/errs[2] > 14
         half = transientproblem(pm; sources = [TransientSource(1, t -> pulse(t)/2)])
         b = transientsolve([pm, half], (0.0, 1e-9); dt = 2e-12, record = :phases)
         @test b.outgoing[:, :, 1] == sm.outgoing
-        @test b.linewaves[:, :, 2] ≈ sm.linewaves ./ 2 rtol=1e-12
+        # the second member's waves are half the first's to the residual
+        # each solve converges to
+        @test maximum(abs.(b.linewaves[:, :, 2] .- sm.linewaves ./ 2)) < wavefloor(sm, pm)
         # with checkpoints the record of the waves gives way to the history
         # before each checkpoint when that is smaller, its columns before
         # the start the initial waves and after it the record's; here the
         # delay exceeds the checkpoint interval, so the record is kept and
         # the replay reads it, and with a short delay the tails are kept
-        cps = transientsolve(pm, (0.0, 1e-9); dt = 2e-12, method = GaussLegendre(), record = :checkpoints, checkpointevery = 50)
+        cps = transientsolve(pm, (0.0, 1e-9); dt = 2e-12, record = :checkpoints, checkpointevery = 50)
         npre = JC.lineprehistory(pm, 2e-12)
         @test npre*10 > 501 && size(cps.checkpoints.waves, 2) == 0
         @test cps.linewaves ≈ sm.linewaves rtol=1e-12
         shortline = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, 10e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         psh = transientproblem(shortline; sources = [TransientSource(1, pulse)])
-        ssh = transientsolve(psh, (0.0, 1e-9); dt = 2e-12, method = GaussLegendre(), record = :phases)
-        csh = transientsolve(psh, (0.0, 1e-9); dt = 2e-12, method = GaussLegendre(), record = :checkpoints, checkpointevery = 50)
+        ssh = transientsolve(psh, (0.0, 1e-9); dt = 2e-12, record = :phases)
+        csh = transientsolve(psh, (0.0, 1e-9); dt = 2e-12, record = :checkpoints, checkpointevery = 50)
         npres = JC.lineprehistory(psh, 2e-12)
         @test isnothing(csh.linewaves) && size(csh.checkpoints.waves) == (2, npres, 10)
         for c in 1:10, j in 1:npres
@@ -665,7 +672,7 @@ using Test
         end
         # both replays give the phases record's responses
         for (prob, cp) in ((pm, cps), (psh, csh))
-            ph = transientsolve(prob, (0.0, 1e-9); dt = 2e-12, method = GaussLegendre(), record = :phases)
+            ph = transientsolve(prob, (0.0, 1e-9); dt = 2e-12, record = :phases)
             cur = [1e-8*sinpi(2*1.3e9*t)^2 for k in 1:1, t in ph.times]
             wts = [cospi(2*1.7e9*t) for k in 1:2, t in ph.times]
             @test transienttangent(cp, cur; targets = [1]).outgoing ≈ transienttangent(ph, cur; targets = [1]).outgoing rtol=1e-9
@@ -680,7 +687,7 @@ using Test
         # recurrence of a read through the reflection 9/11 is stable.
         short = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(5.0, 1.2e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         sp = transientproblem(short; sources = [TransientSource(1, t -> 0 < t < 4e-12 ? 1e-6*sinpi(t/4e-12)^2 : 0.0)])
-        ss = transientsolve(sp, (0.0, 200e-12); dt = 1e-12, method = GaussLegendre(), rtol = 1e-12, atol = 1e-13)
+        ss = transientsolve(sp, (0.0, 200e-12); dt = 1e-12, rtol = 1e-12, atol = 1e-13)
         early, late = maximum(abs, ss.voltage[:, ss.times .<= 10e-12]), maximum(abs, ss.voltage[:, ss.times .>= 150e-12])
         @test late < 1e-9*early
         # a read's stencil as the column before its first sample and its
@@ -691,7 +698,7 @@ using Test
             (start, stencil[1:nst])
         end
         worst = 0.0
-        for delay in (1.0, 1.05, 1.2, 1.8, 2.5, 3.5, 4.0, 10.5), c in (JC.gausscoefficients().c..., 1.0), accepted in (2, 3, 4, 5, 6, 21)
+        for delay in (1.0, 1.05, 1.2, 1.8, 2.5, 3.5, 4.0, 10.5), c in (JC.lobattocoefficients().c..., 1.0), accepted in (2, 3, 4, 5, 6, 21)
             first, weights = linestencil(accepted - 1 + c - delay, 0.0, 1.0, accepted)
             @test length(weights) in (1, 2, 4, 6) && first >= 0 && first + length(weights) <= accepted
             worst = max(worst, maximum(abs(sum(weights[k]*cis(-w*(first + k - 1)) for k in eachindex(weights))) for w in range(0, pi; length = 2001)))
@@ -716,10 +723,10 @@ using Test
         quiet = transientproblem(tenhalf; sources = [TransientSource(1, t -> 0.0)])
         sine(t) = t <= 0 ? 0.0 : 1e-6*sinpi(2*6e9*t)
         driven = transientproblem(quiet; sources = [TransientSource(1, sine)])
-        qb = transientsolve(quiet, (0.0, 100e-12); dt = 1e-12, method = GaussLegendre(), record = :phases, rtol = 1e-12, atol = 1e-13)
-        qf = transientsolve(driven, (0.0, 100e-12); dt = 1e-12, method = GaussLegendre(), rtol = 1e-12, atol = 1e-13)
+        qb = transientsolve(quiet, (0.0, 100e-12); dt = 1e-12, record = :phases, rtol = 1e-12, atol = 1e-13)
+        qf = transientsolve(driven, (0.0, 100e-12); dt = 1e-12, rtol = 1e-12, atol = 1e-13)
         staged = zeros(1, 3, length(qb.times), 1)
-        for (k, t) in enumerate(qb.times), (i, c) in enumerate((0.0, JC.gausscoefficients().c...))
+        for (k, t) in enumerate(qb.times), (i, c) in enumerate((0.0, JC.lobattocoefficients().c...))
             staged[1, i, k, 1] = sine(t + c*1e-12)
         end
         qt = transienttangent(qb, staged; targets = [1])
@@ -733,10 +740,10 @@ using Test
         dc2 = transientproblem(dc1; sources = [TransientSource(1, 2e-6)])
         eq = [transientstate(dc1; voltage = [25e-6, 25e-6], linecurrents = [0.5e-6]), transientstate(dc2; voltage = [50e-6, 50e-6], linecurrents = [1e-6])]
         for rec in (:phases, :checkpoints)
-            bdc = transientsolve([dc1, dc2], (0.0, 100e-12); dt = 1e-12, method = GaussLegendre(), record = rec, checkpointevery = 10,
+            bdc = transientsolve([dc1, dc2], (0.0, 100e-12); dt = 1e-12, record = rec, checkpointevery = 10,
                 initialstate = eq, rtol = 1e-12, atol = 1e-13)
             for (j, prob) in enumerate((dc1, dc2))
-                alone = transientsolve(prob, (0.0, 100e-12); dt = 1e-12, method = GaussLegendre(), record = rec, checkpointevery = 10,
+                alone = transientsolve(prob, (0.0, 100e-12); dt = 1e-12, record = rec, checkpointevery = 10,
                     initialstate = eq[j], rtol = 1e-12, atol = 1e-13)
                 @test bdc.voltage[:, :, j] ≈ alone.voltage rtol=1e-12
                 @test maximum(abs.(alone.voltage .- 25e-6*j)) < 1e-15
@@ -756,24 +763,25 @@ using Test
         cprobe(t, k) = 1e-8*sinpi(2*1.1e9*t)^2*cospi(2*0.7e9*t + k)
         cT, cdt = 1.5e-9, 2e-12
         cp = transientproblem(cable; sources = [TransientSource(1, cdrive), TransientSource(2, t -> 0.0)])
-        crec = transientsolve(cp, (0.0, cT); dt = cdt, method = GaussLegendre(), rtol = 1e-12, record = :phases)
+        crec = transientsolve(cp, (0.0, cT); dt = cdt, rtol = 1e-12, record = :phases)
         ccurrents = [cprobe(t, k) for k in 1:2, t in crec.times]
         ctg = transienttangent(crec, ccurrents)
         ceps = 1e-4
         cshift(s) = transientproblem(cable; sources = [TransientSource(1, t -> cdrive(t) + s*ceps*cprobe(t, 1)), TransientSource(2, t -> s*ceps*cprobe(t, 2))])
-        csp = transientsolve(cshift(1), (0.0, cT); dt = cdt, method = GaussLegendre(), rtol = 1e-12)
-        csm = transientsolve(cshift(-1), (0.0, cT); dt = cdt, method = GaussLegendre(), rtol = 1e-12)
+        csp = transientsolve(cshift(1), (0.0, cT); dt = cdt, rtol = 1e-12)
+        csm = transientsolve(cshift(-1), (0.0, cT); dt = cdt, rtol = 1e-12)
         @test ctg.outgoing ≈ (csp.outgoing .- csm.outgoing) ./ (2ceps) rtol=1e-5
         @test ctg.finalwaves ≈ (csp.finalwaves .- csm.finalwaves) ./ (2ceps) rtol=1e-5
         cweights = [cospi(2*1.7e9*t + k) for k in 1:2, t in crec.times]
         cad = transientadjoint(crec, cweights)
         @test sum(cweights .* ctg.outgoing) ≈ sum(cad.currents .* ccurrents) rtol=1e-9
-        @test size(cad.initialwaves, 1) == 2 && size(cad.initialwaves, 2) == JC.lineprehistory(cp, cdt)
+        # the record starts from rest, whose state carries one column of waves
+        @test size(cad.initialwaves) == (2, 1)
         dw = zeros(2, size(cad.initialwaves, 2), 1)
         dw[1, :, 1] .= 1e-9
         ctw = transienttangent(crec, zeros(2, length(crec.times)); initialstate = (zeros(2), zeros(2), dw))
         @test sum(cweights .* ctw.outgoing) ≈ sum(cad.initialwaves .* dw[:, :, 1]) rtol=1e-9
-        ccps = transientsolve(cp, (0.0, cT); dt = cdt, method = GaussLegendre(), rtol = 1e-12, record = :checkpoints, checkpointevery = 50)
+        ccps = transientsolve(cp, (0.0, cT); dt = cdt, rtol = 1e-12, record = :checkpoints, checkpointevery = 50)
         @test transienttangent(ccps, ccurrents).outgoing ≈ ctg.outgoing rtol=1e-9
         @test transientadjoint(ccps, cweights).currents ≈ cad.currents rtol=1e-9
         chalf = transientproblem(cp; sources = [TransientSource(1, t -> cdrive(t)/2), TransientSource(2, t -> 0.0)])
@@ -782,8 +790,8 @@ using Test
         @test transientadjoint(cb, cweights).currents[:, :, 1] == cad.currents
         # A negative resistor cancels the line's conductance on the far
         # node, so the wave arriving there drives the rate along the
-        # constraint its inductor holds, which an unterminated port reads
-        # (the independent review's case): the tangent along the drive
+        # constraint its inductor holds, which an unterminated port reads:
+        # the tangent along the drive
         # against central differences and against the solve, which it is
         # in this linear circuit, and the adjoint against the tangent.
         # With a junction there as well, the sensitivities to it and to the
@@ -809,8 +817,13 @@ using Test
             dt = 0.01, rtol = 1e-11, atol = 1e-13, kwargs...)
         jsol, jcps = jsolve(1.0, 2.0; record = :states), jsolve(1.0, 2.0; record = :checkpoints, checkpointevery = 16)
         jsens = transientsensitivity(jsol, ["l", "jj"])
+        # the differences solved tighter than the record: the voltage on the
+        # direction the port reads moves with the tolerance by more than
+        # their step resolves
+        tight = (rtol = 1e-14, atol = 1e-16)
         for (k, scaled) in enumerate((r -> (r, 2.0), r -> (1.0, 2r)))
-            @test jsens.voltage[:, :, k] ≈ (jsolve(scaled(1 + 1e-4)...).voltage .- jsolve(scaled(1 - 1e-4)...).voltage) ./ 2e-4 rtol=1e-6
+            @test jsens.voltage[:, :, k] ≈ (jsolve(scaled(1 + 1e-4)...; tight...).voltage .-
+                jsolve(scaled(1 - 1e-4)...; tight...).voltage) ./ 2e-4 rtol=1e-6
         end
         @test transientsensitivity(jcps, ["l", "jj"]).voltage ≈ jsens.voltage rtol=1e-8
         jweights = [cospi(1.4*t + q) for q in 1:2, t in jsol.times]
@@ -840,7 +853,7 @@ end
         (:jj, 2, 0, JosephsonJunction(1000.0e-12)), (:cj, 2, 0, Capacitor(1000.0e-15))])
     fp, ip = 4.75e9, 0.00565e-6
     ws = 2pi*collect(range(4.0e9, 5.5e9; length = 76))
-    sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (8,), jpa; atol = 1e-14)
+    sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (8,), jpa; rtol = 1e-14)
     blk = LinearizedScattering(sol.linearized, 2pi*fp)
     # an unfitted block has no realization in time
     @test_throws ArgumentError transientproblem(Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, blk)]))
@@ -865,6 +878,16 @@ end
     c = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, fit)])
     hb = hbsolve(ws, (2pi*fp,), [], (4,), (8,), c)
     @test maximum(abs, Array(hb.linearized.S) .- Array(sol.linearized.S)) < 1e-4
+    # the stability the noise and the scattering assume: on its matched
+    # port the fitted block decays, and behind a 10 ohm termination it
+    # oscillates, at the rate a kick grows in time
+    @test maximum(real, hbstability(c; pumpfrequency = 2pi*fp).poles) < 0
+    low = Circuit([(:p1, 1, 0, Port(1; Z0 = 10.0)), (:b, 1, fit)])
+    growth = maximum(real, hbstability(low; pumpfrequency = 2pi*fp).poles)
+    kick = transientsolve(transientproblem(low; sources = [TransientSource(1, t -> t < 50e-12 ? 1e-9*sinpi(t/50e-12)^2 : 0.0)]),
+        (0.0, 30e-9); dt = 2.5e-12)
+    v, w = abs.(kick.voltage[1, :]), 1200
+    @test log(maximum(v[end - w + 1:end])/maximum(v[end - 5w + 1:end - 4w]))/(4w*2.5e-12) ≈ growth rtol=0.05
     # a weak signal through the block in time, demodulated at the signal
     # and the idler after the block has settled, against the scattering
     # matrix of the fitted block in power waves, and against the
@@ -873,7 +896,7 @@ end
     fi = 2fp - fs
     a0 = Is*sqrt(Z0)/2
     tsol = transientsolve(transientproblem(c; sources = [TransientSource(1, t -> Is*sinpi(2fs*t))]), (0.0, 80e-9);
-        dt, method = GaussLegendre())
+        dt)
     plan = transientiqplan(tsol, tsol.times, [2pi*fs, 2pi*fi]; duration = 4/(fp - fs), ports = [1, 1], stride = 400)
     iq = transientiq(plan, tsol.outgoing)
     k = argmin(abs.(ws .- 2pi*fs))
@@ -883,7 +906,7 @@ end
     @test isapprox(abs(iq[2, end])/a0, abs(Si)*sqrt(fi/fs); rtol = 1e-2)
     ramp(t) = t <= 0 ? 0.0 : t >= 10e-9 ? 1.0 : (1 - cospi(t/10e-9))/2
     jsol = transientsolve(transientproblem(jpa; sources = [TransientSource(1, t -> 2ip*ramp(t)*cospi(2fp*t) + Is*sinpi(2fs*t))]),
-        (0.0, 80e-9); dt, method = GaussLegendre())
+        (0.0, 80e-9); dt)
     jiq = transientiq(plan, jsol.outgoing)
     @test isapprox(abs(jiq[1, end]), abs(iq[1, end]); rtol = 1e-2)
     @test isapprox(abs(jiq[2, end]), abs(iq[2, end]); rtol = 1e-2)
@@ -900,7 +923,7 @@ end
     # that the reference of the bath quadratures, the start of the
     # record, is not a zero of the pump's phase
     settle, record = 20.0625e-9, 10e-9
-    nsol = transientsolve(transientproblem(cr), (0.0, settle + record - dt); dt, method = GaussLegendre(), record = :checkpoints)
+    nsol = transientsolve(transientproblem(cr), (0.0, settle + record - dt); dt, record = :checkpoints)
     first = round(Int, settle/dt) + 1
     nplan = transientquantumplan(nsol, nsol.times[first:end], [2pi*fn])
     nfreqs = sort!(abs.([2pi*(fn + 2m*fp) for m in -2:2]))
@@ -912,7 +935,7 @@ end
     # the forward method against the adjoint on a record settled for a
     # nanosecond, which their agreement does not need
     ssettle = 1.0625e-9
-    ssol = transientsolve(transientproblem(cr), (0.0, ssettle + record - dt); dt, method = GaussLegendre(), record = :checkpoints)
+    ssol = transientsolve(transientproblem(cr), (0.0, ssettle + record - dt); dt, record = :checkpoints)
     sfirst = round(Int, ssettle/dt) + 1
     splan = transientquantumplan(ssol, ssol.times[sfirst:end], [2pi*fn])
     sadjoint = transientnoise(ssol, splan; frequencies = nfreqs, weights = fill(2pi/record, 5), inputs = splan, commutationrtol = 3e-3)
@@ -928,14 +951,14 @@ end
     # junctions
     lossy = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:cc, 1, 2, Capacitor(100.0e-15)),
         (:jj, 2, 0, JosephsonJunction(1000.0e-12)), (:cj, 2, 0, Capacitor(1000.0e-15)), (:r, 2, 0, Resistor(2.0e4))])
-    soll = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (8,), lossy; atol = 1e-14, returnCnoise = true)
+    soll = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (8,), lossy; rtol = 1e-14, returnCnoise = true)
     stated = RationalScattering(LinearizedScattering(soll.linearized, 2pi*fp; noise = NoiseCovariance(soll.linearized.Cnoise), envelope = ramp), 10)
     @test stated.noise isa NoiseCovariance && stated.noise.completed && stated.atol == 1e-6 && stated.noise.atol == 1e-8
     cl = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, stated)])
     hbl = hbsolve([2pi*fn], (2pi*fp,), [], (4,), (8,), cl; returnCnoise = true)
     bathsl = transientnoisebaths(transientproblem(cl))
     @test length(bathsl) == 2 && length(bathsl.groups) == 1 && bathsl.channels[2].temperature == 0.0
-    lsol = transientsolve(transientproblem(cl), (0.0, settle + record - dt); dt, method = GaussLegendre(), record = :checkpoints)
+    lsol = transientsolve(transientproblem(cl), (0.0, settle + record - dt); dt, record = :checkpoints)
     lplan = transientquantumplan(lsol, lsol.times[first:end], [2pi*fn])
     lnoise = transientnoise(lsol, lplan; frequencies = nfreqs, weights = fill(2pi/record, 5), inputs = lplan, commutationrtol = 3e-3)
     @test lnoise.diagnostics.passed
@@ -943,7 +966,7 @@ end
     @test isapprox(lmetrics.gain, abs2(hbl.linearized.S((0,), 1, (0,), 1, 1)); rtol = 1e-4)
     @test isapprox(lmetrics.QE, hbl.linearized.QE((0,), 1, (0,), 1, 1); rtol = 1e-4)
     @test isapprox(lmetrics.QE, hbsolve([2pi*fn], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (8,), lossy;
-        atol = 1e-14).linearized.QE((0,), 1, (0,), 1, 1); rtol = 1e-4)
+        rtol = 1e-14).linearized.QE((0,), 1, (0,), 1, 1); rtol = 1e-4)
 end
 
 @testset "the checks and the stage solve of a pumped block in time" begin
@@ -967,7 +990,7 @@ end
     phased(phase) = model(amp = 0.5, noise = NoiseCovariance([fill(10.0, 1, 1), zero1]), phase = phase)
     function idler(b)
         s = transientsolve(transientproblem(one(b); sources = [TransientSource(1, t -> 1e-9*sinpi(2*0.4e9*t))]),
-            (0.0, 30e-9); dt, method = GaussLegendre())
+            (0.0, 30e-9); dt)
         return transientiq(transientiqplan(s, s.times, [2pi*0.6e9]; duration = 10e-9, ports = [1], stride = 100), s.outgoing)[1, end]
     end
     conversion(b) = hbsolve([2pi*0.4e9], (wp,), [], (2,), (4,), one(b); threewavemixing = true).linearized.S((-1,), 1, (0,), 1, 1)
@@ -976,21 +999,17 @@ end
     # pair terms are read from: a covariance below the commutation
     # relations, and a declared losslessness the block does not have
     for b in (model(noise = NoiseCovariance([zero1, zero1])), model())
-        sol = transientsolve(transientproblem(one(b)), (0.0, 40e-9 - dt); dt, method = GaussLegendre(), record = :checkpoints)
+        sol = transientsolve(transientproblem(one(b)), (0.0, 40e-9 - dt); dt, record = :checkpoints)
         plan = transientquantumplan(sol, sol.times, [2pi*0.4e9])
         @test_throws ArgumentError transientnoise(sol, plan; frequencies = 2pi .* [0.4e9, 0.6e9], weights = fill(2pi/40e-9, 2))
     end
     # the pair terms correlate the bath frequencies, which are not split
     # over tiles: a budget too small for them is refused
     stated = model(noise = NoiseCovariance([fill(10.0, 1, 1), zero1]))
-    sol = transientsolve(transientproblem(one(stated)), (0.0, 40e-9 - dt); dt, method = GaussLegendre(), record = :checkpoints)
+    sol = transientsolve(transientproblem(one(stated)), (0.0, 40e-9 - dt); dt, record = :checkpoints)
     plan = transientquantumplan(sol, sol.times, [2pi*0.4e9])
-    JC.noisememorybudget[] = 1
-    try
-        @test_throws ArgumentError transientnoise(sol, plan; frequencies = 2pi .* [0.4e9, 0.6e9], weights = fill(2pi/40e-9, 2))
-    finally
-        JC.noisememorybudget[] = 0
-    end
+    @test_throws ArgumentError transientnoise(sol, plan; frequencies = 2pi .* [0.4e9, 0.6e9], weights = fill(2pi/40e-9, 2),
+        memorybudget = 1)
     # two outputs which share an input are correlated whatever harmonic
     # apart they are: the outputs at 0.4 and 2.4 GHz of a block
     # converting by one harmonic are both fed by the input at 1.4 GHz,
@@ -998,7 +1017,7 @@ end
     # at once, and the whole commutator matrix of the two outputs is
     # canonical and their covariance the family's
     shared = model(amp = 0.5, noise = NoiseCovariance([fill(10.0, 1, 1), zero1]))
-    ssol = transientsolve(transientproblem(one(shared)), (0.0, 20e-9 - dt); dt, method = GaussLegendre(), record = :checkpoints)
+    ssol = transientsolve(transientproblem(one(shared)), (0.0, 20e-9 - dt); dt, record = :checkpoints)
     splan = transientquantumplan(ssol, ssol.times[501:end], 2pi .* [0.4e9, 2.4e9]; ports = [1, 1])
     sfreqs = 2pi .* [0.4e9, 0.6e9, 1.4e9, 2.4e9, 3.4e9]
     sn = transientnoise(ssol, splan; frequencies = sfreqs, weights = fill(2pi/10e-9, 5))
@@ -1095,7 +1114,7 @@ end
     # is the harmonic balance solve's over its modes whatever modes
     # either keeps, since both restrict one padded completion
     bare = model(amp = 0.5, direct = 1.0, noise = NoiseCovariance([zero1, zero1]; completed = true, padding = 8))
-    bsol = transientsolve(transientproblem(one(bare)), (0.0, 20e-9 - dt); dt, method = GaussLegendre(), record = :checkpoints)
+    bsol = transientsolve(transientproblem(one(bare)), (0.0, 20e-9 - dt); dt, record = :checkpoints)
     bplan = transientquantumplan(bsol, bsol.times[501:end], [2pi*0.4e9])
     v2 = Float64[]
     for nm in (2, 4)
@@ -1124,7 +1143,7 @@ end
     fit = RationalScattering(LinearizedScattering(sideband, wp; noise = NoiseCovariance(sideband.Cnoise)), 1; noisetol = 1e-6)
     var = Float64[]
     for blk in (src, fit)
-        isol = transientsolve(transientproblem(one(blk)), (0.0, 20e-9 - dt); dt, method = GaussLegendre(), record = :checkpoints)
+        isol = transientsolve(transientproblem(one(blk)), (0.0, 20e-9 - dt); dt, record = :checkpoints)
         iplan = transientquantumplan(isol, isol.times[501:end], [2pi*0.6e9])
         inoise = transientnoise(isol, iplan; frequencies = [2pi*0.6e9], weights = [2pi/10e-9])
         @test inoise.diagnostics.passed
@@ -1137,17 +1156,17 @@ end
     # with a strongly converting block steps on one factorization, one
     # correction a step
     p = transientproblem(one(model(amp = 0.5)); sources = [TransientSource(1, t -> 1e-9*sinpi(2*0.4e9*t))])
-    lin = transientsolve(p, (0.0, 4e-9); dt, method = GaussLegendre())
+    lin = transientsolve(p, (0.0, 4e-9); dt)
     @test lin.stats.factorizations == 1 && lin.stats.newtoncorrections == lin.stats.steps
     # the stage correction is rebuilt with the factorization when the
     # junctions of the circuit ask for a fresh one
     cj = one(model(amp = 0.5, noise = NoiseCovariance([fill(10.0, 1, 1), zero1])), (:jj, 1, 0, JosephsonJunction(1e-9)), (:cap, 1, 0, Capacitor(1e-12)))
     pj = transientproblem(cj)
-    sysj = JC.transientsystem(pj, dt, GaussLegendre(), JC.CPU(), JC.KLUfactorization())
-    bfj = JC.gaussbatchfactor(sysj, 1)
-    st = JC.gaussstepper(sysj, [pj], 1e-12, 1e-13, 100, bfj)
+    sysj = JC.transientsystem(pj, dt, LobattoIIIA(), JC.CPU(), JC.KLUFactorization())
+    bfj = JC.batchfactor(sysj, 1)
+    st = JC.batchstepper(sysj, [pj], 1e-12, 1e-13, 100, bfj)
     JC.setstate!(st, zeros(length(pj), 1), zeros(length(pj), 1), nothing)
-    JC.stageweights!(st.rw, sysj, 0.18e-9, 0.22e-9)
+    JC.stageweights!(st.rw, sysj, 0.18e-9, 0.04e-9, sysj.collocation.coefficients)
     st.refresh!(nothing)
     Kold = copy(st.rw.correction.K)
     fill!(st.phi, 1.2)
@@ -1156,7 +1175,7 @@ end
     r = randn(size(st.delta))
     a, b = zero(r), zero(r)
     st.solve!(a, r)
-    JC.stagefactors!(st.rw, sysj, st.bf, sysj.gauss.coefficients, st.rc, st.zc)
+    JC.stagefactors!(st.rw, sysj, st.bf, sysj.collocation.coefficients, st.rc, st.zc)
     st.solve!(b, r)
     @test a == b
     # and that circuit in time, a weak signal through the block beside
@@ -1166,7 +1185,7 @@ end
     a0 = Is*sqrt(Z0)/2
     hb = hbsolve([2pi*fs], (wp,), [], (2,), (4,), cj; threewavemixing = true)
     tsol = transientsolve(transientproblem(cj; sources = [TransientSource(1, t -> Is*sinpi(2fs*t))]), (0.0, 80e-9);
-        dt, method = GaussLegendre())
+        dt)
     iqplan = transientiqplan(tsol, tsol.times, [2pi*fs, 2pi*fi]; duration = 40e-9, ports = [1, 1], stride = 400)
     iq = transientiq(iqplan, tsol.outgoing)
     @test isapprox(abs(iq[1, end])/a0, abs(hb.linearized.S((0,), 1, (0,), 1, 1)); rtol = 1e-3)
@@ -1207,21 +1226,23 @@ end
 @testset "the state sink's rate along a direction without capacitance" begin
     JC = JosephsonCircuits
     # an inductor of 1 H driven by the tangent current phi0 t^3: its flux
-    # is t^3 and its rate 3 t^2, which the constraint gives at every
-    # recorded time, at an unterminated port, whose voltage reads the
-    # rate, and behind a current source, which no port reads; the last
-    # rate the sink receives is the final rate
+    # is t^3 and its rate 3 t^2, which the cubic through the fluxes gives
+    # at every recorded time after the first step, whose quadratic gives
+    # 5/2, at an unterminated port, whose voltage reads the rate, and
+    # behind a current source, which no port reads; the last rate the sink
+    # receives is the final rate
     ported = Circuit([(:p, 1, 0, Port(1; Z0 = 1.0, termination = nothing)), (:l, 1, 0, Inductor(1.0))])
     sourced = Circuit([(:is, 0, 1, CurrentSource(0.0)), (:l, 1, 0, Inductor(1.0)),
         (:p, 2, 0, Port(1; Z0 = 1.0)), (:c, 2, 0, Capacitor(1.0))])
-    for (c, target) in ((ported, 1), (sourced, "is")), method in (GaussLegendre(), Trapezoidal())
-        sol = transientsolve(transientproblem(c), (0.0, 3.0); dt = 1.0, method, record = :phases)
+    for (c, target) in ((ported, 1), (sourced, "is"))
+        sol = transientsolve(transientproblem(c), (0.0, 3.0); dt = 1.0, record = :phases)
         rates = Float64[]
         tg = transienttangent(sol, reshape(JC.phi0 .* sol.times .^ 3, 1, :); targets = [target],
             statesink = (k, flux, rate, states, waves) -> push!(rates, rate[1, 1]))
-        @test rates ≈ 3 .* sol.times .^ 2 atol = 1e-9
+        expected = [i == 2 ? 2.5 : 3t^2 for (i, t) in enumerate(sol.times)]
+        @test rates ≈ expected atol = 1e-9
         @test last(rates) ≈ tg.finalrate[1] atol = 1e-9
-        target == 1 && @test vec(tg.voltage) ./ JC.phi0 ≈ 3 .* sol.times .^ 2 atol = 1e-9
+        target == 1 && @test vec(tg.voltage) ./ JC.phi0 ≈ expected atol = 1e-9
     end
 end
 
@@ -1230,12 +1251,12 @@ end
     # the JPA fed through a rational series inductor, whose state the pump
     # drives, through a two-port shunt capacitor, whose own equations
     # leave the current through it to the circuit, and through the series
-    # inductor with its port written ground first, which harmonic balance
-    # drives along the port's branch as it does the other way round: from
-    # the state of the orbit at time zero the block's equations hold, and
-    # under the drive the solution keeps the transient follows the orbit,
-    # departing from it by the step's own error alone, which falls as the
-    # fourth power of the step
+    # inductor with its port written ground first, which both solvers drive
+    # into its first terminal, the transient given the drive as written:
+    # from the state of the orbit at time zero the block's equations hold,
+    # and under the drive the transient follows the orbit, departing from
+    # it by the step's own error alone, which falls as the fourth power of
+    # the step, the Newton solve converged well below it
     R0, L, Csh = 50.0, 2e-9, 1e-12
     a, ash = 2R0/L, 2/(R0*Csh)
     u = [1.0, -1.0]
@@ -1246,8 +1267,9 @@ end
     for (block, terminals) in ((series, (1, 0)), (shunt, (1, 0)), (series, (0, 1)))
         jpa = Circuit([(:p1, terminals..., Port(1; Z0 = R0)), (:b, 1, 2, block), (:cc, 2, 3, Capacitor(100e-15)),
             (:jj, 3, 0, JosephsonJunction(1000e-12)), (:cj, 3, 0, Capacitor(1000e-15))])
-        hb = hbnlsolve((wp,), (16,), [(mode = (1,), port = 1, current = 0.00565e-6)], jpa; keyedarrays = false)
-        p = transientproblem(jpa; sources = JC.orbitsources(compile(jpa), hb))
+        Ip = 0.00565e-6
+        hb = hbnlsolve((wp,), (16,), [(mode = (1,), port = 1, current = Ip)], jpa; keyedarrays = false, rtol = 1e-12)
+        p = transientproblem(jpa; sources = [TransientSource(1, t -> 2real(Ip*cis(wp*t)))])
         state = JC.orbitstate(p, hb)
         b = only(p.blocks)
         voltage(node) = node > 0 ? JC.phi0*state.rate[node] : 0.0
@@ -1258,7 +1280,7 @@ end
         F = reshape(hb.nodeflux, length(hb.modes), :)
         phase(t) = sum(2real(F[k, 3]*cis(only(mode)*wp*t)) for (k, mode) in enumerate(hb.modes))
         function departure(steps)
-            sol = transientsolve(p, (0.0, 20T); dt = T/steps, initialstate = state, record = :states)
+            sol = transientsolve(p, (0.0, 20T); dt = T/steps, initialstate = state, record = :states, rtol = 1e-12)
             return maximum(abs(Array(sol.flux)[3, k] - phase(t)) for (k, t) in enumerate(sol.times))
         end
         coarse, fine = departure(64), departure(128)
@@ -1289,8 +1311,8 @@ end
         (:j, 2, 0, JosephsonJunction(1.0)), (:c, 2, 0, Capacitor(1.0))])
     for (c, node) in ((beside, 1), (behind, 2))
         hb = hbnlsolve((omega,), (12,), [(mode = (1,), port = 1, current = 0.04*JC.phi0)], c;
-            method = Newton(), atol = 1e-12, keyedarrays = false)
-        p = transientproblem(c; sources = JC.orbitsources(compile(c), hb))
+            method = Newton(), rtol = 1e-12, keyedarrays = false)
+        p = transientproblem(c; sources = JC.orbitsources(hb))
         F = reshape(hb.nodeflux, length(hb.modes), :)
         phase(t) = sum(2real(F[k, node]*cis(only(mode)*omega*t)) for (k, mode) in enumerate(hb.modes))
         function departure(steps)
@@ -1309,11 +1331,42 @@ end
                 v = [voltage(line.signal[e]) - voltage(line.ref[e]) for e in 1:2]
                 @test norm(v ./ sqrt(line.Z) .- state.waves[2l - 1:2l, end] .- q[2l - 1:2l]) < 1e-7*norm(v)/sqrt(line.Z)
             end
-            sol = transientsolve(p, (0.0, 20period); dt = period/steps, initialstate = state, record = :states)
+            sol = transientsolve(p, (0.0, 20period); dt = period/steps, initialstate = state, record = :states, rtol = 1e-12)
             return maximum(abs(Array(sol.flux)[node, k] - phase(t)) for (k, t) in enumerate(sol.times))
         end
         coarse, fine = departure(64), departure(128)
         @test coarse < 1e-5
         @test fine < coarse/12
+        # at 16 steps a period the read of the line's history at the start
+        # misses the orbit by more than the tolerance and by less than the
+        # read's own error, so the start is accepted, and the transient
+        # stays within the step's error of the orbit
+        if !isempty(p.lines)
+            coarsest = transientsolve(p, (0.0, period); dt = period/16, initialstate = JC.orbitstate(p, hb; dt = period/16),
+                record = :states)
+            @test maximum(abs(coarsest.flux[node, k] - phase(t)) for (k, t) in enumerate(coarsest.times)) < 1e-3
+        end
     end
+    # a flux pumped SQUID whose bias line is perfectly coupled, k = 1, to
+    # the loop on a node without capacitance: the current along the null
+    # vector of the coupled inductors, which the orbit's fluxes leave
+    # free, is read at the start from that node's equation, and the
+    # transient follows the orbit
+    Ljq = JC.phi0/(2pi*3.17e-6)
+    squid = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:cc, 1, 2, Capacitor(16e-15)), (:lr, 2, 0, Inductor(0.4e-9)),
+        (:cr, 2, 0, Capacitor(0.3e-12)), (:la, 2, 3, Inductor(20e-12)), (:j1, 3, 0, JosephsonJunction(Ljq)),
+        (:cj1, 3, 0, Capacitor(10e-15)), (:ll, 3, 4, Inductor(34e-12)), (:j2, 4, 0, JosephsonJunction(Ljq)),
+        (:cj2, 4, 0, Capacitor(10e-15)), (:ldc, 5, 0, Inductor(0.74e-12)), (:k, :ll, :ldc, MutualInductor(1.0)),
+        (:p2, 5, 0, Port(2; Z0 = 50.0))])
+    wq = 2pi*12e9
+    hbq = hbnlsolve((wq,), (8,), [(mode = (0,), port = 2, current = 60e-6), (mode = (1,), port = 2, current = 20e-6)], squid;
+        keyedarrays = false, dc = true, even = true)
+    pq = transientproblem(squid; sources = JC.orbitsources(hbq))
+    Fq = reshape(hbq.nodeflux, length(hbq.modes), :)
+    orbitphase(t) = sum((all(iszero, mode) ? 1 : 2)*real(Fq[k, 3]*cis(only(mode)*wq*t)) for (k, mode) in enumerate(hbq.modes))
+    orbitdeparture(steps) = (sol = transientsolve(pq, (0.0, 20*2pi/wq); dt = 2pi/wq/steps, initialstate = JC.orbitstate(pq, hbq),
+        record = :states); maximum(abs(Array(sol.flux)[3, k] - orbitphase(t)) for (k, t) in enumerate(sol.times)))
+    coarseq, fineq = orbitdeparture(32), orbitdeparture(64)
+    @test coarseq < 1e-4*maximum(abs, Fq[:, 3])
+    @test fineq < coarseq/12
 end

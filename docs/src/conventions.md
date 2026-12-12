@@ -9,12 +9,13 @@
 | Scattering callables, tabulated scattering frequencies, and `RationalScattering` fitting `frequencies` and `band` | rad/s |
 | `transientdemodulate`, `transientiqplan`, `transientquantumplan`, and the plans' `frequencies`, `bandwidth3db` and `noisebandwidth` | rad/s |
 | `transientnoise` `frequencies`, `cutoff` and quadrature `weights` | rad/s |
+| `LaplaceResponse(s -> ...)`, `hbstability` poles, `ShiftInvert` shifts, `ContourIntegral` center and radius | s⁻¹, with `s = iω` |
 | Time, line delays, transient step size | s |
 
 Use `w = 2pi*f` to convert Hz to rad/s. For ordinary component values,
 negative-frequency evaluation follows conjugate symmetry. A scattering
-provider can instead supply its own signed-frequency data; see
-[`ScatteringParameters`](@ref).
+provider can instead supply its own signed-frequency data,
+`negative_frequency = Native()`; see [`ScatteringParameters`](@ref).
 
 ## Current amplitudes
 

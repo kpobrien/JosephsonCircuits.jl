@@ -34,7 +34,8 @@ that inductance.
 `Port(1; Z0=50.0)` identifies port 1 and supplies a matched 50 Ω external
 termination across its two terminals. It does not connect either terminal
 to ground unless the circuit does so. An extra resistor across the port is
-an additional load, with its own internal noise.
+an additional load, with its own internal noise; one of the port's own
+`Z0` warns, since it is usually a termination written twice.
 
 Use `termination=nothing` when the port should add no physical loading.
 This is a current-source and impedance-probe boundary, with a different
@@ -49,7 +50,9 @@ itself from its first terminal to its second: it draws the current from
 the node at its first terminal and delivers it to the node at its second,
 the opposite sense of a port source. A port and a `CurrentSource` written
 on the same nodes in the same order therefore drive in opposite senses.
-See [current conventions](conventions.md#Current-amplitudes).
+See [current conventions](conventions.md#Current-amplitudes). Harmonic
+balance solves a circuit holding a nonzero `CurrentSource` only with
+`dc = true`, whose zero frequency mode it drives.
 
 ## The connection-group form
 
@@ -72,8 +75,8 @@ nothing # hide
 ```
 
 Use this form when connections are easier to express through component
-interfaces than through node names. [`Net`](@ref) names a connection
-explicitly; [`PortRef`](@ref) and [`PinRef`](@ref) address interfaces.
+interfaces than through node names. [`Net`](@ref)`(name, endpoints)` is a
+group with a name, which diagnostics and outputs carry.
 
 ## Mutual inductors
 
@@ -119,6 +122,16 @@ line = Circuit([
 compiled = compile(line)
 nothing # hide
 ```
+
+A subcircuit can also group its pins into two-terminal wave ports,
+`ports = [:in => (1, 3), :out => (2, 3)]`, whose negative pin may be
+`Ground`. Among the connections of the circuit that uses it, a pair
+`(:a, :out) => (:b, :in)` joins two such ports, signal to signal and
+reference to reference; between components without ports a pair is a
+two-element group. Where a key names both a pin and a port, write
+[`PortRef`](@ref)`(:a, 1)` or [`PinRef`](@ref)`(:a, 1)`.
+[`Interface`](@ref)`(; pins, ports)` is the positional form of the `pins`
+and `ports` keywords.
 
 Repeated instances can share one subcircuit definition. Elaboration
 flattens the hierarchy and qualifies internal names by their instance
@@ -171,14 +184,19 @@ nothing # hide
 
 Such a value is not automatically a causal time-domain realization. Use
 explicit circuit elements or a [rational scattering model](scattering.md)
-for transient simulation.
+for transient simulation. A value written as
+`FrequencyDependent(LaplaceResponse(s -> ...))` also gives
+[`hbstability`](@ref) its Laplace-domain continuation, which a function of
+real frequency alone does not have.
 
 ## Nonlinear elements and their current-phase relations
 
 A [`JosephsonJunction`](@ref) uses `I(φ) = (phi0/Lj)*sin(φ)`, where `φ`
 is reduced branch flux and `phi0` is the reduced flux quantum.
-[`NonlinearInductor`](@ref) accepts a different current-phase relation.
-The inductance sets the current scale; the relation has unit slope at zero.
+[`NonlinearInductor`](@ref) takes a [`PolynomialCPR`](@ref) in place of
+the Josephson `sin`; another callable is refused when the circuit is
+compiled. The inductance sets the current scale; the relation has unit
+slope at zero.
 
 ```@example cpr
 using JosephsonCircuits
@@ -188,8 +206,12 @@ nothing # hide
 ```
 
 [`PolynomialCPR`](@ref) represents `f(φ) = c[1]*φ + c[2]*φ^2 + ...`,
-with `c[1]=1`. It can approximate a biased SNAIL, a SQUID, a kinetic
-inductor, or a junction array over a specified phase range. For example,
+with `c[1]=1`. The current runs through the element from its first
+terminal to its second and `φ` is the phase of the first against the
+second, so a relation with terms of even degree is oriented: writing the
+terminals the other way round gives `-f(-φ)`. It can approximate a biased
+SNAIL, a SQUID, a kinetic inductor, or a junction array over a specified
+phase range. For example,
 `N` identical series junctions have normalized relation `N*sin(φ/N)`;
 expand that relation to obtain a local polynomial approximation.
 
@@ -214,12 +236,13 @@ nonlinear response, linearization, and sensitivities.
 | Representation | Harmonic balance | Transient simulation |
 |---|---|---|
 | Real constant R, C, L, mutual inductors, junctions, polynomial CPRs | Supported | Supported; initial algebraic constraints must hold |
-| Complex or frequency-dependent lumped values | Supported | Use a causal circuit or block realization instead |
-| Constant real scattering matrix | Supported | `GaussLegendre()` |
+| Constant `CurrentSource`, ports | Supported; `dc = true` for a nonzero source | Supported; a `TransientSource` naming the source replaces its constant |
+| Complex or frequency-dependent lumped values | Supported; an inductance must be real at zero frequency with `dc = true` | Use a causal circuit or block realization instead |
+| Constant real scattering matrix | Supported | Supported |
 | Tabulated, Touchstone, or callable scattering data | Supported within the provider's domain | Fit a rational model first |
-| Rational scattering realization | Supported | `GaussLegendre()` |
-| Pumped `LinearizedScattering` | Supported subject to its excitation restrictions | Fit with `RationalScattering`; `GaussLegendre()` |
-| Ideal `TransmissionLine` | Supported | `GaussLegendre()`; delay at least one step |
+| Rational scattering realization | Supported | Supported |
+| Pumped `LinearizedScattering` | Supported subject to its excitation restrictions | Fit with `RationalScattering` |
+| Ideal `TransmissionLine` | Supported | Delay at least one step |
 
 Noise calculations have additional restrictions. In particular, noise
 outputs for lossy mutually coupled inductors are rejected; an S-only

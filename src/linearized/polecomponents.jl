@@ -69,21 +69,45 @@ polefrequency(p) = 0.0
 polefrequency(d::ScatteringParameters) = polefrequency(d.provider)
 polefrequency(d::LinearizedScattering) = maximum(polefrequency, d.providers; init = 0.0)
 
-# A diagonal state similarity balances B/scale against C. It preserves
+# A diagonal state similarity balances each state's terms. It preserves
 # even hidden states, unlike a minimal transfer-function realization, and
 # avoids a GHz pole represented by B=1,C=1e10 losing accuracy in the pencil.
 function polebalanced(p::RationalScatteringProvider, scale)
-    t = statebalance(p.B, p.C, scale)
+    t = statebalance(p.A, p.B, p.C, scale)
     return (p.A ./ t).*transpose(t), p.B ./ t, p.C .* transpose(t)
 end
 
-# the factors `t` of that similarity, the states `t .* z` of the balanced
-# realization's `z`, for the inputs `B` and the outputs `C`
-function statebalance(B, C, scale)
-    t = Float64[]
-    for k in axes(B,1)
-        b, c = norm(view(B,k,:))/scale, norm(view(C,:,k))
-        push!(t, b > 0 && c > 0 ? sqrt(b)/sqrt(c) : c > 0 ? inv(c) : b > 0 ? b : 1.0)
+# The factors `t` of that similarity, the states `t .* z` of the balanced
+# realization's `z`: each state's row of [A B]/scale and its column of
+# [A; C], the diagonal of A left out, made equal in norm by Osborne's
+# iteration with the ports held fixed, or the one of them a state has made
+# a unit. The balance minimizes the norm of the similarity's off-diagonal
+# terms, so the balanced realization is the same whatever diagonal scaling
+# of the states it is given in, including the states which only A couples
+# to the ports. The iteration starts from each state's B against its C
+# and stops when no factor moves by more than `rtol`, or after `sweeps`.
+function statebalance(A, B, C, scale; sweeps::Integer = 100, rtol::Real = 1e-2)
+    n = size(A, 1)
+    t = ones(n)
+    for k in 1:n
+        b, c = norm(view(B, k, :))/scale, norm(view(C, :, k))
+        t[k] = b > 0 && c > 0 ? sqrt(b)/sqrt(c) : c > 0 ? inv(c) : b > 0 ? b : 1.0
+    end
+    for _ in 1:sweeps
+        moved = false
+        for k in 1:n
+            # the squared norms of the state's row and column at t[k] = 1
+            r, c = sum(abs2, view(B, k, :))/scale^2, sum(abs2, view(C, :, k))
+            for j in 1:n
+                j == k && continue
+                r += abs2(A[k, j]*t[j]/scale)
+                c += abs2(A[j, k]/(t[j]*scale))
+            end
+            new = r > 0 && c > 0 ? sqrt(sqrt(r/c)) : c > 0 ? inv(sqrt(c)) : r > 0 ? sqrt(r) : t[k]
+            moved |= abs(new - t[k]) > rtol*t[k]
+            t[k] = new
+        end
+        moved || break
     end
     all(x -> isfinite(x) && x > 0, t) || throw(ArgumentError("the rational state scaling is nonfinite; rescale the supplied realization."))
     return t

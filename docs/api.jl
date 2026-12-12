@@ -28,13 +28,14 @@ const GROUPS = (
         "hbsolve", "hbnlsolve", "hblinsolve", "hbstability", "HBStabilityResult",
         "Monodromy", "ShiftInvert", "DenseSpectrum", "ContourIntegral", "matchpoles",
         "NonlinearHB", "LinearizedHB", "HB", "designsensitivities", "designjacobian",
-        "hbcache", "hbsolve!", "HBCache", "reset!",
+        "hbcache", "hbsolve!", "HBCache", "reset!", "LinearizedReuse",
     ]),
     solvers = Symbol.([
-        "NewtonKrylov", "Newton", "QuasiNewton", "ExternalSolver", "GMRES", "KrylovJL",
-        "Staged", "MeasuredBand", "Automatic", "Always", "Probe", "Never",
-        "Backtracking", "KLUfactorization", "LUfactorization", "QRfactorization",
-        "CUDSSFactorization", "BlockFactorization",
+        "NewtonKrylov", "Newton", "ExternalSolver", "GMRES", "KrylovJL",
+        "Staged", "Continuation", "Natural", "Arclength", "Ramp", "Fallback",
+        "Automatic", "Always", "StaleBudget",
+        "Backtracking", "KLUFactorization", "LUFactorization", "QRFactorization",
+        "CUDSSFactorization", "StructuredFactorization", "BlockSolveError",
     ]),
     interop = Symbol.([
         "HBNonlinearProblem", "hbnonlinearproblem", "JacobianOperator", "preconditioner",
@@ -44,9 +45,9 @@ const GROUPS = (
     transient = Symbol.([
         "TransientSource", "TransientState", "transientproblem", "transientstate",
         "transientsolve", "transientsensitivity", "transientdemodulate",
-        "transienttangent", "transientadjoint", "Trapezoidal", "GaussLegendre",
-        "BackwardEuler", "WRspice", "TransientReuse", "TransientSolution",
-        "TransientBatchSolution", "TransientStepError",
+        "transienttangent", "transientadjoint", "LobattoIIIA",
+        "WRspice", "TransientReuse", "TransientSolution",
+        "TransientBatchSolution", "TransientStepError", "BatchedLUFactorization",
     ]),
     noise = Symbol.([
         "transientiqplan", "transientiq!", "transientiq", "transientiqvjp!",

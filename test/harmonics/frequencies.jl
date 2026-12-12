@@ -2,6 +2,8 @@ using JosephsonCircuits
 using Test
 using SpecialFunctions
 
+isdefined(Main, :hbconjmatind) || include(joinpath(@__DIR__, "..", "referenceroutines.jl"))
+
 @testset verbose=true "the frequency grids" begin
 
     @testset "calcfreqsrdft" begin
@@ -420,4 +422,32 @@ end
         frequencywindow = (-1.0, Inf))
     @test_throws DimensionMismatch JC.truncfreqs(JC.calcfreqsrdft((6, 4, 4)); w = w[1:2],
         frequencywindow = (2*pi*1e9, Inf))
+end
+
+@testset "signed Fourier indices of harmonic couplings" begin
+    JC = JosephsonCircuits
+    # the positions read from the axes of the grid against those of its
+    # enumerated modes, on grids with an even first dimension (a real
+    # Nyquist coordinate) and with a single mode on an axis
+    for full in (JC.calcfreqsrdft((3,)), JC.calcfreqsdft((3, 2)),
+            JC.calcfreqs((3, 2), (4, 4), (6, 4)), JC.calcfreqsrdft((2, 1, 0)))
+        grid = JC.fullmodeaxes(full)
+        positions = Dict(mode => i for (i, mode) in enumerate(full.modes))
+        probes = Iterators.product((-(n + 1):(n + 1) for n in full.Nw)...)
+        @test all(m -> JC.modeposition(grid, m) == get(positions, m, 0), probes)
+        retained = JC.removeconjfreqs(JC.truncfreqs(full; dc = true, even = false))
+        differences = JC.ModeDifferences(retained.modes)
+        @test hbconjmatind(retained) == hbconjmatind(full, retained)
+        for alias in (false, true)
+            @test JC.differenceindices(grid, full.Nt, differences, alias) ==
+                JC.hbmatindices(full, differences; alias)
+        end
+        # the same positions computed entry by entry, and as the matrix
+        # an assembly of every pair reads
+        sums = JC.FourierPairMap(retained, true)
+        @test sums == hbconjmatind(full, retained)
+        @test JC.FourierPairMap(retained, false) ==
+            JC.hbmatindices(full, differences; alias = true)
+        @test JC.denseindices(sums) == hbconjmatind(full, retained)
+    end
 end

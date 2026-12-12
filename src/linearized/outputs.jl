@@ -32,7 +32,7 @@ end
 
 """
     calcinputwaves!(inputwave, sourcecurrents, portindices, portimpedances,
-        componenttypes, wmodes)
+        componenttypes, wmodes, table = nothing)
 
 The incident power wave of each port mode `(i-1)*Nmodes+j`, driven by the
 source current `sourcecurrents[(i-1)*Nmodes+j]`, as defined in (except in
@@ -44,7 +44,11 @@ doi: 10.1109/TMTT.1965.1125964
 A port is a source current `s` in parallel with its impedance `Z`, so the
 current it drives into the circuit is `I = s - V/Z` and the incident wave
 `kval*(V + Z*I)/2` is `kval*Z*s/2`, whatever the solution; `kval` is
-[`portwavescale`](@ref).
+[`portwavescale`](@ref). A port value which depends on the frequency is
+read from `table` as [`calcoutputwaves!`](@ref) reads it, and is held to
+the contract of a reference impedance at each mode frequency (see
+[`isreferenceimpedance`](@ref)); an `ArgumentError` names the port and
+the frequency where it is not.
 
 # Examples
 ```jldoctest
@@ -55,12 +59,15 @@ julia> JosephsonCircuits.calcinputwaves!(zeros(ComplexF64, 1), ComplexF64[1],
 ```
 """
 function calcinputwaves!(inputwave, sourcecurrents, portindices,
-    portimpedances, componenttypes, wmodes)
+    portimpedances, componenttypes, wmodes, table = nothing)
     Nmodes = length(wmodes)
     for i in eachindex(portindices), j in 1:Nmodes
         r = (i-1)*Nmodes + j
         portimpedance = calcimpedance(portimpedances[i],
-            componenttypes[portindices[i]], wmodes[j])
+            componenttypes[portindices[i]], wmodes[j], table, j)
+        # the contract of a reference impedance, at the mode frequency
+        # where the waves read a frequency dependent one
+        isreferenceimpedance(portimpedance) || throw(ArgumentError(lazy"The port at index $(portindices[i]) has the reference impedance $(portimpedance) at $(abs(wmodes[j])) rad/s, which must be finite with a positive real part."))
         kval = portwavescale(portimpedance, wmodes[j])
         inputwave[r] = 1/2*kval*portimpedance*sourcecurrents[r]
     end
@@ -124,17 +131,19 @@ function calcoutputwaves!(outputwave, phin, sourcecurrents, portindices,
         # of two types, whatever the vector of values holds, so that the
         # loop over the columns is compiled for it, and a value written as
         # another number, a BigFloat say, is converted to the solve's
-        z = calcimpedance(portimpedances[i], componenttypes[portindices[i]],
-            wmodes[j], table, j)
-        portimpedance = z isa Union{Float64,ComplexF64} ? z :
-            ComplexF64(z)::ComplexF64
         if isnothing(sourcecurrents)
-            scale = noisewavescale(portimpedance, wmodes[j])
+            scale = noisewavescale(portimpedances[i],
+                impedancecode(componenttypes[portindices[i]]), wmodes[j],
+                table, j)::ComplexF64
             for k in axes(phin, 2)
                 outputwave[r,k] = scale*calcportvoltage(key1, key2, phin,
                     wmodes, Nmodes, j, k)
             end
         else
+            z = calcimpedance(portimpedances[i],
+                componenttypes[portindices[i]], wmodes[j], table, j)
+            portimpedance = z isa Union{Float64,ComplexF64} ? z :
+                ComplexF64(z)::ComplexF64
             kval = portwavescale(portimpedance, wmodes[j])
             for k in axes(phin, 2)
                 portvoltage = calcportvoltage(key1, key2, phin, wmodes,
@@ -149,26 +158,23 @@ function calcoutputwaves!(outputwave, phin, sourcecurrents, portindices,
 end
 
 """
-    pumpsourcecurrents(sources, modes, portindices, portnumbers, nodeindices)
+    pumpsourcecurrents(sources, modes, portnumbers)
 
 The source current of each port mode `(i-1)*Nmodes+j` of a pump solve, in
 units of the flux quantum: the sum of the currents the `sources` give at the
-port `i` and the mode `j`, with the sign by which the orientation of the
-port branch differs from the node order of the port, as
-[`portsourcecurrents`](@ref) reads it for a sweep. A port no source drives
-has none, even one which shares a node with a driven port.
+port `i` and the mode `j`, which the solve drives into the port's first
+terminal (see [`calcsources`](@ref)), the node order the waves read the
+port in. A port no source drives has none, even one which shares a node
+with a driven port.
 """
-function pumpsourcecurrents(sources, modes, portindices, portnumbers,
-        nodeindices)
+function pumpsourcecurrents(sources, modes, portnumbers)
     Nmodes = length(modes)
-    s = zeros(Complex{Float64}, length(portindices)*Nmodes)
+    s = zeros(Complex{Float64}, length(portnumbers)*Nmodes)
     for source in sources
+        # the solve has refused a source at a port or a mode it does not have
         i = findfirst(==(source[:port]), portnumbers)
         j = findfirst(==(source[:mode]), modes)
-        # the solve has refused a source at a port or a mode it does not have
-        p = portindices[i]
-        sign = nodeindices[1,p] > nodeindices[2,p] ? 1 : -1
-        s[(i-1)*Nmodes+j] += sign*source[:current]/phi0
+        s[(i-1)*Nmodes+j] += source[:current]/phi0
     end
     return s
 end
@@ -438,6 +444,43 @@ frequency.
 end
 
 """
+    noisewavescale(portimpedance, w, open::Bool)
+
+The [`noisewavescale`](@ref) of a noise channel, and zero when the channel's
+branch is open at `w` (see [`openbranch`](@ref)). An open branch has zero
+admittance, so its bath injects no current and the scale tends to zero
+while the voltage across the branch stays finite; its impedance there is
+infinite or, for a zero capacitance, undefined, and the formula of the
+scale would give `NaN`. A value which depends on the frequency can be open
+at some modes of a sweep and a channel at others.
+"""
+@inline function noisewavescale(portimpedance, w, open::Bool)
+    scale = noisewavescale(portimpedance, w)
+    return open ? zero(scale) : scale
+end
+
+# the scale of the channel of value `c` and impedance code `code` at the
+# mode `m` of frequency `w`, the value read as `calcimpedance` reads it,
+# and its impedance a number of the solve's type
+function noisewavescale(c, code::Integer, w, table, m)
+    value = componentvalue(c, w, table, m)
+    z = impedance(value, code, w)
+    portimpedance = z isa Union{Float64,ComplexF64} ? z :
+        ComplexF64(z)::ComplexF64
+    return noisewavescale(portimpedance, w, openbranch(value, code))
+end
+
+"""
+    openbranch(c, code::Integer)
+
+Whether a component of value `c` and [`impedance`](@ref) code `code` is an
+open circuit, of zero admittance: an infinite resistance or inductance, or
+a zero capacitance.
+"""
+@inline openbranch(c, code::Integer) =
+    code == IMPEDANCE_C ? iszero(c) : isinf(c)
+
+"""
     calcscatteringmatrix!(S, inputwave::AbstractVector, outputwave::AbstractMatrix)
 
 The scattering matrix of a sweep, whose solution column `k` is driven at the
@@ -648,11 +691,14 @@ julia> JosephsonCircuits.calcimpedance(JosephsonCircuits.FrequencyDependent(w->3
 ```
 """
 calcimpedance(c, type, w) = impedance(substitutefreq(c, w), impedancecode(type), w)
-# a frequency dependent value as its row of the table of their values at
-# the modes, read from the column `m` (see `providertable`)
-calcimpedance(c, type, w, table, m) = calcimpedance(c, type, w)
-calcimpedance(c::TableRow, type, w, table::Matrix{ComplexF64}, m) =
-    impedance(table[c.k, m], impedancecode(type), w)
+calcimpedance(c, type, w, table, m) =
+    impedance(componentvalue(c, w, table, m), impedancecode(type), w)
+
+# the value of a component at the mode `m` of frequency `w`: a frequency
+# dependent value as its row of the table of their values at the modes,
+# read from the column `m` (see `providertable`)
+componentvalue(c, w, table, m) = substitutefreq(c, w)
+componentvalue(c::TableRow, w, table::Matrix{ComplexF64}, m) = table[c.k, m]
 
 """
     NoiseReduction
@@ -668,8 +714,9 @@ noise the channels put at output `i`, each weighted by its own
 `sum_c sign(w_c)*abs2(Snoise[c,i])`, the same power weighted by the sign of
 the channel's mode frequency and without the state of the channel, which is
 why the commutation relations do not depend on temperature. A channel of
-the conjugate kind, one of a block which states its noise (see
-[`noisechannelsigns`](@ref)), enters the second sum with its sign reversed.
+the conjugate kind, that of a lumped component at a mode where it is
+active or one of a block which states its noise (see
+[`noiserowkinds!`](@ref)), enters the second sum with its sign reversed.
 The first is also the diagonal of the noise covariance matrix of
 [`calcnoisecovariance!`](@ref).
 
@@ -700,9 +747,10 @@ and the commutation relations read, into `noise`; see
 [`NoiseReduction`](@ref). `w` holds the mode frequencies, the mode of row
 `c` being `(c-1) % length(w) + 1`, `channelnoise` the symmetrized noise
 `nbar + 1/2` of each row, and `channelsigns` the sign kind of each
-channel, the channel of row `c` being `(c-1) ÷ length(w) + 1`, in the second
-sum, one everywhere when `nothing`: `1` and `-1` multiply the sign of the
-row's mode frequency, `2` and `-2` are the fixed signs `1` and `-1` (see
+channel, the channel of row `c` being `(c-1) ÷ length(w) + 1`, or of each
+row ([`noiserowkinds!`](@ref)), in the second sum, one everywhere when
+`nothing`: `1` and `-1` multiply the sign of the row's mode frequency, `2`
+and `-2` are the fixed signs `1` and `-1` (see
 [`noisechannelsigns`](@ref)). Each sum is compensated
 (Kahan-Babuska-Neumaier).
 
@@ -730,7 +778,10 @@ function noisereduction!(noise::NoiseReduction, Snoise::AbstractMatrix, w,
     if length(channelnoise) != size(Snoise, 1)
         throw(DimensionMismatch(lazy"The channel noise has $(length(channelnoise)) entries but the noise scattering matrix has $(size(Snoise, 1)) noise channel modes."))
     end
-    if !isnothing(channelsigns) && length(channelsigns)*m != size(Snoise, 1)
+    # a kind per row, or per channel
+    perrow = !isnothing(channelsigns) && length(channelsigns) == size(Snoise, 1)
+    if !isnothing(channelsigns) && !perrow &&
+            length(channelsigns)*m != size(Snoise, 1)
         throw(DimensionMismatch(lazy"The channel signs have $(length(channelsigns)) entries but the noise scattering matrix has $(size(Snoise, 1) ÷ m) noise channels."))
     end
     R = eltype(noise.symmetrized)
@@ -747,7 +798,8 @@ function noisereduction!(noise::NoiseReduction, Snoise::AbstractMatrix, w,
             # the row's sign: that of its mode frequency for a channel of
             # either mode signed kind, and fixed for a channel of a pumped
             # block, whose kinds are 2 and -2 (see `noisechannelsigns`)
-            cs = isnothing(channelsigns) ? one(R) : R(channelsigns[(c-1) ÷ m + 1])
+            cs = isnothing(channelsigns) ? one(R) :
+                R(channelsigns[perrow ? c : (c-1) ÷ m + 1])
             g = abs(cs) == 2 ? R(cs/2*a) : R(sign(real(w[(c-1) % m + 1]))*cs*a)
             t = s + g
             sc += ifelse(abs(s) >= abs(g), (s - t) + g, (g - t) + s)
@@ -760,18 +812,61 @@ function noisereduction!(noise::NoiseReduction, Snoise::AbstractMatrix, w,
 end
 
 """
-    weightedrowpower!(out, comp, A::AbstractMatrix, w)
+    noiserowkinds!(kinds, indices, impedances, componenttypes, wmodes,
+        table, channelsigns)
+
+The sign kind of each row of the noise scattering matrix in the
+commutation relations, into `kinds`, for [`noisereduction!`](@ref): the
+row of a lumped channel at the mode frequency `wmodes[j]` is of the
+conjugate kind, `-1`, where the real part of the channel's impedance there
+is negative, an active element, whose channel emits the conjugate of a
+mode, and of the first kind, `1`, otherwise; the rows of the channels of
+the scattering blocks, which follow, take the kind `channelsigns` gives
+their channel, one when it is `nothing` (see [`noisechannelsigns`](@ref)).
+The lumped channels are the components `indices`, of the values
+`impedances`, read as [`calcoutputwaves!`](@ref) reads them, a value which
+depends on the frequency from `table`.
+"""
+function noiserowkinds!(kinds::AbstractVector, indices, impedances,
+        componenttypes, wmodes, table, channelsigns)
+    m = length(wmodes)
+    nl = length(indices)
+    for i in 1:nl, j in 1:m
+        z = calcimpedance(impedances[i], componenttypes[indices[i]],
+            wmodes[j], table, j)
+        kinds[(i-1)*m + j] = real(z) < 0 ? -1.0 : 1.0
+    end
+    for r in nl*m+1:length(kinds)
+        kinds[r] = isnothing(channelsigns) ? 1.0 :
+            Float64(channelsigns[(r-1) ÷ m + 1])
+    end
+    return kinds
+end
+
+# whether a lumped channel can be active at some mode: one whose value
+# depends on the frequency, or a number whose impedance has a negative
+# real part, which it keeps at every mode frequency of either sign, the
+# impedance at a negative frequency being that of the conjugate value
+mayactive(indices, impedances, componenttypes) = any(eachindex(indices)) do i
+    z = impedances[i]
+    !(z isa Number) ||
+        real(calcimpedance(z, componenttypes[indices[i]], 1.0)) < 0
+end
+
+"""
+    weightedrowpower!(out, comp, A::AbstractMatrix, w, inputs = nothing)
 
 Overwrite `out[i]` with `sum_j weight_j*abs2(A[i,j])`, the weight of
 column `j` being the sign of the mode frequency `w[(j-1) % length(w) + 1]`
 of the column, which is the sum of the commutation relations
-([`calccm!`](@ref)). The rows are accumulated column by column for cache
+([`calccm!`](@ref)). With `inputs`, one entry per block of `length(w)`
+columns, the blocks whose entry is `nothing` are left out. The rows are accumulated column by column for cache
 efficiency, with a Kahan-Babuska-Neumaier compensated sum whose
 corrections live in `comp`, one per row: the row of a high gain amplifier
 is a cancellation between large signal and idler terms.
 """
 function weightedrowpower!(out::AbstractVector, comp::AbstractVector,
-    A::AbstractMatrix, w)
+    A::AbstractMatrix, w, inputs = nothing)
     if length(out) != size(A, 1) || length(comp) != size(A, 1)
         throw(DimensionMismatch(lazy"The row sums and their compensation need one entry per row of the matrix, $(size(A, 1))."))
     end
@@ -780,6 +875,7 @@ function weightedrowpower!(out::AbstractVector, comp::AbstractVector,
     fill!(out, zero(R))
     fill!(comp, zero(R))
     @inbounds for j in axes(A, 2)
+        isnothing(inputs) || !isnothing(inputs[(j-1) ÷ m + 1]) || continue
         f = R(sign(real(w[(j-1) % m + 1])))
         for i in axes(A, 1)
             v = f*abs2(A[i, j])
@@ -796,7 +892,8 @@ function weightedrowpower!(out::AbstractVector, comp::AbstractVector,
 end
 
 """
-    calccm!(cm, S, w, noise::NoiseReduction; comp = similar(cm))
+    calccm!(cm, S, w, noise::NoiseReduction; comp = similar(cm),
+        inputs = nothing)
 
 Overwrite `cm` with the bosonic commutation relations of a scattering
 matrix `S` in the field ladder operator basis: the sum of `abs2` along
@@ -805,6 +902,9 @@ each row, each column weighted by the sign of its mode frequency
 the [`NoiseReduction`](@ref) `noise` of the noise scattering matrix of the
 dissipative elements at each output. Represents energy conservation. The
 sum is compensated, and `comp` is its scratch, one entry per row.
+`inputs`, one entry per port, the block of `length(w)` columns of its
+modes, leaves out the ports whose entry is `nothing`: those whose
+termination sends no field in (see `portbath`).
 
 # Examples
 ```jldoctest
@@ -834,7 +934,7 @@ julia> JosephsonCircuits.calccm!(zeros(2), [1 2;3 4], w, n)
 ```
 """
 function calccm!(cm::AbstractVector, S::AbstractMatrix, w,
-    noise::NoiseReduction; comp = similar(cm))
+    noise::NoiseReduction; comp = similar(cm), inputs = nothing)
 
     m = length(w)
 
@@ -852,7 +952,7 @@ function calccm!(cm::AbstractVector, S::AbstractMatrix, w,
         throw(DimensionMismatch(lazy"First dimension of the scattering parameter matrix must equal the length of the noise reduction."))
     end
 
-    weightedrowpower!(cm, comp, S, w)
+    weightedrowpower!(cm, comp, S, w, inputs)
 
     @inbounds for i in eachindex(cm)
         cm[i] += noise.signed[i]
@@ -1049,12 +1149,29 @@ function calcCnoise(S::AbstractMatrix{T}) where {T}
     return calcCnoise!(Cnoise,S)
 end
 
+# the type in which the entries of the covariance of element type `C` are
+# accumulated from scattering parameters of element type `S`: one which
+# holds both, so that a product of small integers does not overflow and a
+# complex operand is not converted to a real covariance, where both are
+# concrete number types, and otherwise `C`
+noiseaccumulation(::Type{C}, ::Type{S}) where {C,S} =
+    isconcretetype(C) && C <: Number && isconcretetype(S) && S <: Number ?
+    promote_type(C, S) : C
+
+# an entry of the scattering parameters in the accumulation type `T`, where
+# that is a concrete number type
+noiseoperand(::Type{T}, x) where {T} =
+    isconcretetype(T) && T <: Number ? convert(T, x) : x
+
 """
     calcCnoise!(Cnoise, S)
 
 Calculate the symmetrized noise covariance `(I - S S')/2` a passive network
 emits in its vacuum, for a scattering matrix in the field ladder operator
-basis. Overwrites `Cnoise` with output.
+basis. Overwrites `Cnoise` with output. The entries are computed in a
+type which holds those of `S` and of `Cnoise`, and stored in `Cnoise`: a
+real `Cnoise` takes complex scattering parameters whose covariance is
+real.
 """
 function calcCnoise!(Cnoise::AbstractMatrix, S)
 
@@ -1066,24 +1183,24 @@ function calcCnoise!(Cnoise::AbstractMatrix, S)
         throw(DimensionMismatch(lazy"The scattering parameter and noise wave covariance matrices must be square."))
     end
 
-    # compute C = (I - S*S')/2 from Bosma's theorem
+    # compute C = (I - S*S')/2 from Bosma's theorem, each entry accumulated
+    # in a type holding the scattering parameters and the covariance, and
+    # stored in the covariance
+    T = noiseaccumulation(eltype(Cnoise), eltype(S))
     @inbounds for j in 1:size(S,2)
         for i in 1:size(S,1)
-            Cnoise[i,j] = zero(eltype(Cnoise))
+            c = zero(T)
             for k in 1:size(S,2)
+                a, b = noiseoperand(T, S[i,k]), noiseoperand(T, S[j,k])
                 # use abs2 as a cludge to make sure QE is identical for
                 # symbolic math with real variables.
-                Cnoise[i,j] -= ifelse(i==j,abs2(S[i,k]),S[i,k]*conj(S[j,k]))
+                c -= ifelse(i==j,abs2(a),a*conj(b))
             end
+            if i == j
+                c += one(T)
+            end
+            Cnoise[i,j] = c / 2
         end
-    end
-
-    @inbounds for k in 1:size(S,2)
-        Cnoise[k,k] += one(eltype(Cnoise))
-    end
-
-    @inbounds for j in 1:size(S,2), i in 1:size(S,1)
-        Cnoise[i,j] /= 2
     end
 
     return Cnoise

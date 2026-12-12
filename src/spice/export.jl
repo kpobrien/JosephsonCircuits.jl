@@ -233,7 +233,10 @@ line: the drives are given to [`wrspice_input_transient`](@ref) or
 transient problem itself. An ideal [`TransmissionLine`](@ref) is written as
 the SPICE lossless line element with its impedance and delay; any other
 scattering block has no SPICE element and is refused, as is a value which
-is complex or not a number.
+is complex or not a number. SPICE ignores the case of names, so two nets
+whose names differ only in case, or two components written as elements of
+one name up to case, `C1` and `c1` or `a/b` and `a_b` say, are refused
+rather than merged.
 
 Component values are resolved with `circuitdefs`. With `jj = true` each
 Josephson junction is written as an instance of one WRSPICE `jj` model
@@ -469,6 +472,27 @@ function exportnetlist(psc::CompiledCircuit,componentvalues::AbstractVector;
     branches, position = spicebranches(psc, componentvalues)
     couplingof = Dict(k => (l1, l2) for (k, l1, l2) in psc.couplings)
 
+    # SPICE names are case insensitive, so nets whose names differ only in
+    # case are one node to it, and are refused
+    nets = Dict{String,String}()
+    for net in uniquenodevector
+        other = get!(nets, lowercase(net), net)
+        other == net || throw(ArgumentError(
+            lazy"the nets $(other) and $(net) are one node to SPICE, which ignores the case of names; rename one of them."))
+    end
+
+    # the SPICE name of each element written, refusing one which another
+    # component's element already has up to case, which "/" written as "_"
+    # and a prefix added or a junction's "Lj" dropped can also make
+    elements = Dict{String,String}()
+    function element(path, prefix)
+        name = spicename(path, prefix)
+        other = get!(elements, lowercase(name), string(path))
+        other == string(path) || throw(ArgumentError(
+            lazy"the components $(other) and $(path) are both written as the SPICE element $(name), whose names SPICE reads ignoring case; rename one of them."))
+        return name
+    end
+
     # the capacitance on the branch of each junction, which the jj model
     # takes its share of, wherever the capacitors sit in the table
     function shunt(b)
@@ -512,29 +536,29 @@ function exportnetlist(psc::CompiledCircuit,componentvalues::AbstractVector;
         if b.type == :K
             # the coupled inductors by the names their own lines carry
             l1, l2 = couplingof[i]
-            push!(netlist,"$(spicename(componentnames[i],'K')) $(spicename(componentnames[l1],'L')) $(spicename(componentnames[l2],'L')) $(value)")
+            push!(netlist,"$(element(componentnames[i],'K')) $(spicename(componentnames[l1],'L')) $(spicename(componentnames[l2],'L')) $(value)")
             continue
         end
         node1 = uniquenodevector[nodeindexarray[1, i]]
         node2 = uniquenodevector[nodeindexarray[2, i]]
         if b.type == :Lj && jj
             Ictmp = LjtoIc(value)
-            push!(netlist,"$(spicename(componentnames[i],'B')) $(node1) $(node2) $(phasenode) jjk ics=$(LjtoIc(value)*micro)u")
+            push!(netlist,"$(element(componentnames[i],'B')) $(node1) $(node2) $(phasenode) jjk ics=$(LjtoIc(value)*micro)u")
             push!(junctions,(index = i, phasenode = string(phasenode)))
             phasenode += 1
 
             # the shunt capacitance beyond the model's
             capvalue, capindex = shunt(b)
             if capvalue > Ictmp*CjoIc
-                push!(netlist,"$(spicename(componentnames[capindex],'C')) $(node1) $(node2) $(femto*(capvalue-Ictmp*CjoIc))f")
+                push!(netlist,"$(element(componentnames[capindex],'C')) $(node1) $(node2) $(femto*(capvalue-Ictmp*CjoIc))f")
             end
         elseif b.type == :Lj || b.type == :L
-            push!(netlist,"$(spicename(componentnames[i],'L')) $(node1) $(node2) $(value*pico)p")
+            push!(netlist,"$(element(componentnames[i],'L')) $(node1) $(node2) $(value*pico)p")
         elseif b.type == :C
             # a junction's shunt capacitance is written with the junction
             n1, n2 = minmax(nodeindexarray[1, i], nodeindexarray[2, i])
             jj && haskey(position, (:Lj, n1, n2)) && continue
-            push!(netlist,"$(spicename(componentnames[i],'C')) $(node1) $(node2) $(value*femto)f")
+            push!(netlist,"$(element(componentnames[i],'C')) $(node1) $(node2) $(value*femto)f")
         elseif b.type == :R
             # every resistor, the environment a port owns included. The port
             # itself writes no line, so its source impedance reaches the
@@ -542,7 +566,7 @@ function exportnetlist(psc::CompiledCircuit,componentvalues::AbstractVector;
             # lowering artifact would export a different circuit. An
             # infinite resistance is an open, which is no element at all.
             isfinite(value) || continue
-            push!(netlist,"$(spicename(componentnames[i],'R')) $(node1) $(node2) $(value)")
+            push!(netlist,"$(element(componentnames[i],'R')) $(node1) $(node2) $(value)")
         end
     end
 
@@ -553,7 +577,7 @@ function exportnetlist(psc::CompiledCircuit,componentvalues::AbstractVector;
         (isfinite(provider.Z0) && provider.Z0 > 0 && isfinite(provider.delay) && provider.delay > 0) || throw(ArgumentError(
             lazy"the transmission line at $(b.path) needs a finite positive impedance and a positive delay to be written as a SPICE element."))
         node = i -> uniquenodevector[i]
-        push!(netlist,"$(spicename(b.path,'T')) $(node(b.signalnodes[1])) $(node(b.refnodes[1])) $(node(b.signalnodes[2])) $(node(b.refnodes[2])) z0=$(provider.Z0) td=$(provider.delay)")
+        push!(netlist,"$(element(b.path,'T')) $(node(b.signalnodes[1])) $(node(b.refnodes[1])) $(node(b.signalnodes[2])) $(node(b.refnodes[2])) z0=$(provider.Z0) td=$(provider.delay)")
     end
 
     if !isempty(junctions)

@@ -70,28 +70,53 @@ function jjnodeadjacency(Ljb::SparseVector, nodesandsigns, Nnodes::Integer)
 end
 
 """
-    activemoderows(Nmodes::Integer, Amatrixindices::Matrix,
-        Bmatrixindices::Union{Matrix,Nothing} = nothing)
+    activemoderows(Nmodes::Integer, Amatrixindices::AbstractMatrix,
+        Bmatrixindices::Union{AbstractMatrix,Nothing} = nothing)
 
 For each column mode, return the sorted list of row modes for which the
 frequency domain index matrix `Amatrixindices` (or, if provided,
 `Bmatrixindices`) has a nonzero entry, ie. the row modes which contribute to
-the Jacobian sparsity structure in that column mode.
+the Jacobian sparsity structure in that column mode. The index matrices of
+a restricted coupling, both sparse on one pattern, are read on the entries
+they hold.
 """
-function activemoderows(Nmodes::Integer, Amatrixindices::Matrix,
-    Bmatrixindices::Union{Matrix,Nothing} = nothing)
+function activemoderows(Nmodes::Integer, Amatrixindices::AbstractMatrix,
+    Bmatrixindices::Union{AbstractMatrix,Nothing} = nothing)
     return [[m1 for m1 in 1:Nmodes if !iszero(Amatrixindices[m1, m2]) ||
         (!isnothing(Bmatrixindices) && !iszero(Bmatrixindices[m1, m2]))]
         for m2 in 1:Nmodes]
 end
 
+# the rows of each column held by either matrix, merged from their sorted
+# rows
+function activemoderows(Nmodes::Integer, a::SparseMatrixCSC, b::SparseMatrixCSC)
+    ra, va, rb, vb = rowvals(a), nonzeros(a), rowvals(b), nonzeros(b)
+    return map(1:Nmodes) do j
+        rows = Int[]
+        p, pend = first(nzrange(a, j)), last(nzrange(a, j))
+        q, qend = first(nzrange(b, j)), last(nzrange(b, j))
+        while p <= pend || q <= qend
+            i = min(p <= pend ? Int(ra[p]) : typemax(Int),
+                q <= qend ? Int(rb[q]) : typemax(Int))
+            keep = false
+            while p <= pend && ra[p] == i
+                keep |= !iszero(va[p]); p += 1
+            end
+            while q <= qend && rb[q] == i
+                keep |= !iszero(vb[q]); q += 1
+            end
+            keep && push!(rows, i)
+        end
+        rows
+    end
+end
 
 
 """
     plancomplexjacobian(Amatrixindices::Matrix, Ljb::SparseVector, Lscale,
         Rbnm::SparseMatrixCSC, Nmodes::Integer, Nbranches::Integer,
         Nfreq::Integer, invLnm::SparseMatrixCSC, Gnm::SparseMatrixCSC,
-        Cnm::SparseMatrixCSC)
+        Cnm::SparseMatrixCSC; indextype = nothing)
 
 Build the complex Jacobian sparse matrix `Jx` (with the same sparsity
 structure `spaddkeepzeros` applied to `Rbnm'*AoLjbm*Rbnm` and the linear term
@@ -110,12 +135,16 @@ with [`planstructurecomplexjacobian`](@ref), which takes this plan as its
 `josephson`; the linearized solve builds its own index maps for the
 matrices it substitutes per frequency.
 
+The plan is indexed in `Int32` when the number of stored entries allows
+it and in `Int` otherwise (see [`planstructurecomplexjosephson`](@ref)),
+or in `indextype` where it is given: `Int` shares the indices of `Jx`.
+
 Returns the tuple `(Jx, josephson)`.
 """
 function plancomplexjacobian(Amatrixindices::Matrix, Ljb::SparseVector,
     Lscale, Rbnm::SparseMatrixCSC, Nmodes::Integer, Nbranches::Integer,
     Nfreq::Integer, invLnm::SparseMatrixCSC, Gnm::SparseMatrixCSC,
-    Cnm::SparseMatrixCSC)
+    Cnm::SparseMatrixCSC; indextype = nothing)
 
     size(Amatrixindices) == (Nmodes, Nmodes) || throw(DimensionMismatch(
         lazy"Amatrixindices must be Nmodes x Nmodes."))
@@ -144,13 +173,14 @@ function plancomplexjacobian(Amatrixindices::Matrix, Ljb::SparseVector,
     activem1 = activemoderows(Nmodes, Amatrixindices)
     C = devicecomplexjacobianpattern(n, Nmodes, adjacency, activem1,
         (invLnm, Gnm, Cnm), CPU())
-    colptr, rowval = Array(C.colptr), Array(C.rowval)
-    Jx = SparseMatrixCSC(n, n, colptr, rowval, zeros(Tc, length(rowval)))
+    # built on the host, so the structure's arrays are the matrix's own
+    Jx = SparseMatrixCSC(n, n, C.colptr, C.rowval, zeros(Tc, length(C.rowval)))
 
     # Second pass: the Josephson term as a structure plan over the pattern
     # just built, which reads the incidence triple product backwards at
     # assembly time
-    josephson = planstructurecomplexjosephson(Jx, junctions, CPU())
+    josephson = isnothing(indextype) ? planstructurecomplexjosephson(Jx, junctions) :
+        planstructurecomplexjosephson(indextype, Jx, junctions)
 
     return Jx, josephson
 end

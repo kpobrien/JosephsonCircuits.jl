@@ -57,6 +57,75 @@ function testresonatorcircuit()
     return circuit, circuitdefs
 end
 
+# two identical SQUIDs biased at 0.4 flux quantum by one flux line, each
+# shunted on one side and joined there by a stiff link, unterminated and
+# unpumped: a loaded resonance of the pair sits on the pump frequency at
+# the bias, not at zero flux, so the single precision structured factors of
+# the default are regular at the first Newton point and meet a singular
+# pivot, a Schur complement no matching of the first point avoids, at a
+# later one. Its sources and the angular pump frequency are returned with
+# the circuit; the window of the singular pivot is a few parts in a million
+# of the flux current.
+function testsquidpaircircuit()
+    Lj = 2.067833848e-15/(2pi*3e-6)
+    C = 1.012494453152611e-12
+    circuit = Circuit([(:p1, 1, 0, Port(1; termination = nothing)),
+        (:j1a, 1, 0, JosephsonJunction(Lj)), (:c1, 1, 0, Capacitor(C)), (:l1, 1, 3, Inductor(34e-12)),
+        (:j1b, 3, 0, JosephsonJunction(Lj)),
+        (:j2a, 2, 0, JosephsonJunction(Lj)), (:c2, 2, 0, Capacitor(C)), (:l2, 2, 4, Inductor(34e-12)),
+        (:j2b, 4, 0, JosephsonJunction(Lj)),
+        (:link, 1, 2, Inductor(1e-12)),
+        (:f1, 5, 6, Inductor(0.74e-12)), (:f2, 6, 0, Inductor(0.74e-12)),
+        (:k1, :l1, :f1, MutualInductor(0.999)), (:k2, :l2, :f2, MutualInductor(0.999)),
+        (:p2, 5, 0, Port(2; termination = nothing))])
+    sources = [(mode = (0,), port = 2, current = 165e-6), (mode = (1,), port = 1, current = 0.0)]
+    return circuit, sources, 2pi*5e9
+end
+
+# A linear circuit with a perfectly coupled pair of inductors, the drive of
+# a two tone operating point and two signal frequencies: in the linearized
+# sweep at its mixing frequencies, the second frequency's matrix, ordered
+# by the matching the device's structured factors make at the first, has a
+# zero pivot within a node block whose row is in another node, which a
+# matching of its own values leaves there too.
+function testk1sweepcircuit()
+    circuit = Circuit([(:l7, 1, 2, Inductor(9.607846334907016e-10)), (:l8, 1, 3, Inductor(9.424753052927099e-11)),
+        (:l9, 3, 4, Inductor(9.979189803838298e-10)), (:l10, 3, 5, Inductor(2.0043782098186888e-9)),
+        (:r13, 2, 4, Resistor(14655.634150624264)), (:cc15, 1, 5, Capacitor(8.941641013473688e-15)),
+        (:cc17, 5, 6, Capacitor(6.301881897658988e-16)), (:m18, :l7, :l8, MutualInductor(1.0)),
+        (:p19, 1, 0, Port(1; Z0 = 50.0)), (:p20, 2, 0, Port(2; Z0 = 50.0))])
+    wp = (8.743163131146886e10, 2.1453828068009758e10)
+    sources = [(mode = (1, 0), port = 1, current = 6.356858203905874e-8),
+        (mode = (0, 1), port = 1, current = 3.268587067231662e-7)]
+    return circuit, wp, sources, [1.249215614829645e10, 1.7637730836724186e10]
+end
+
+# A junction resonator coupled through a capacitor to a 50 ohm port, driven
+# below its resonance: with the fundamental retained alone and a fine
+# transform grid the harmonic balance equation is the junction's describing
+# function, a current Ic 2 J1(a)/a times the phase phasor of amplitude a,
+# and the drive along the branch is closed form (`besselj1` is
+# SpecialFunctions', which the caller loads). Its local maximum and
+# minimum in a are the folds of the hysteresis loop.
+function testcontinuationresonator(; Ic = 1e-6, C = 3.0e-12, Cc = 50e-15, R = 50.0,
+        detuning = 8)
+    Phi0 = 2.067833848e-15
+    LJ = Phi0/(2pi*Ic)
+    w0 = 1/sqrt(LJ*(C + Cc))
+    w = w0*(1 - detuning*w0*Cc^2*R/(C + Cc))
+    circuit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = R)),
+        (:cc, 1, 2, Capacitor(Cc)), (:c, 2, 0, Capacitor(C)),
+        (:j, 2, 0, JosephsonJunction(LJ))])
+    k = Phi0/(2pi)
+    # the source amplitude which holds the phase amplitude `a` at the
+    # junction: node 2 gives the port node's phase, node 1 the current
+    function drive(a)
+        p1 = a*(w^2*k*(Cc + C) - Ic*2*besselj1(a)/a)/(w^2*k*Cc)
+        return abs((im*w*k/R)*p1 - w^2*k*Cc*(p1 - a))
+    end
+    return circuit, w, drive
+end
+
 # --- the cross check matrix -------------------------------------------------
 #
 # The circuits the systematic comparisons of test/crosscheck.jl run over: one
@@ -230,7 +299,7 @@ end
 # term matrices from `d.sys` so that the assembly is the one the solver
 # performs; `d` is the named tuple `hbnlsolve(...; debugJacobian = true)`
 # returns. The assembly and the mode coupling tests share it.
-function structurejacobian(d, Amatrixindices::Matrix, Amatrixconjindices::Matrix, Ljb, Lscale, Rbnm,
+function structurejacobian(d, Amatrixindices, Amatrixconjindices, Ljb, Lscale, Rbnm,
         Nmodes, Nbranches, Nfreq, invLnm, Gnm, Cnm, layout)
     JC = JosephsonCircuits
     P = JC.realjacobianstructure(Amatrixindices, Amatrixconjindices, Ljb, Rbnm, Nmodes, Nbranches,

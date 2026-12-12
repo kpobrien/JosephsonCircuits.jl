@@ -201,10 +201,11 @@ end
 
 The name and the node of a rawfile variable, which
 [`calcspicesortperms`](@ref) sorts by. A number after the leading word of
-the variable, `V1(5)` or `V-1`, is the node and the word the name; else a
-number within the leading word splits it, `V1` being the name `V` and the
-node `1`; and a variable without a number is its own name and node. A
-variable which does not start with a word character is refused.
+the variable with nothing but punctuation around it, `V1(5)` or `V-1`, is
+the node and the word the name; else a number within the leading word
+splits it, `V1` being the name `V` and the node `1`; and a variable
+without such a number, `v(out2)` say, is its leading word, as name and as
+node. A variable which does not start with a word character is refused.
 
 # Examples
 ```jldoctest
@@ -229,16 +230,19 @@ function parsespicevariable(variable::String)
         throw(ArgumentError(lazy"No match found."))
     end
 
-    m2 = match(r"\d+",s)
-    m3 = match(r"\d+",s[m1.offset+length(m1.match):end])
+    # the rest of the variable after its leading word, sliced at a byte
+    # index; a number there is the node only with nothing but punctuation
+    # around it, so the word node of v(out2) is not read as the number 2
+    m3 = match(r"^\W*(\d+)\W*$", s[m1.offset+ncodeunits(m1.match):end])
+    m2 = match(r"\d+", m1.match)
 
     if !isnothing(m3)
         #if there is a separate number, use that
         key = m1.match
-        val = parse(Int,m3.match)
+        val = parse(Int,m3.captures[1])
     elseif !isnothing(m2)
-        key = m1.match[1:m2.offset-1]
-        #otherwise if there is a symbol separated by a number 
+        key = m1.match[1:prevind(m1.match, m2.offset)]
+        #otherwise if there is a symbol separated by a number
         val = parse(Int,m2.match)
     else
         key = m1.match

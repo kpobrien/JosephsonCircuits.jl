@@ -128,9 +128,9 @@ orderingpermutation(o::FillOrdering) = o.perm
 [`FillOrdering`](@ref), or `nothing` for KLU's own. KLU's
 own default, AMD on the pattern of `A + A'`, is the right ordering for
 most circuit matrices and a pathological one for some of the mode-coupling
-patterns the preconditioners of this package factorize: the harmonic band
-of a two-tone line is a mode lattice crossed with the spatial chain, a
-grid-like graph, on which minimum degree fills many times more than nested
+patterns the preconditioners of this package factorize: a coupling set
+restricted to nearby harmonics of a two-tone line is a mode lattice
+crossed with the spatial chain, a grid-like graph, on which minimum degree fills many times more than nested
 dissection. Nested dissection is not uniformly better either: on the full
 Jacobian of the same line it fills more than AMD.
 
@@ -138,15 +138,19 @@ So both permutations are computed, AMD and METIS nested dissection, each
 through the CHOLMOD library that ships with Julia, the flops of the
 factorization each would need are predicted from the elimination tree
 ([`symbolicfill`](@ref)), and the cheaper one is handed to KLU as a given
-ordering; a harmonic balance sweep has METIS order the graph of its nodes
+ordering; where AMD's fills nothing, as on a line, no ordering needs
+fewer and the dissection is not computed. A harmonic balance sweep has
+METIS order the graph of its nodes
 rather than of its rows ([`fillordering`](@ref)'s `blocksize`). KLU takes
 a given ordering without the maximum transversal it finds for its own, so
 where the diagonal of `A` has structural zeros, as the Jacobian of a
 circuit with scattering blocks can have, a maximum transversal matches its
 rows to columns first: the pattern so permuted is ordered, its fill
 predicted, and KLU is handed the row and the column permutations, a
-zero-free diagonal for its pivots. Should either ordering fail, KLU's
-default is used. Everything before the numeric factorization is symbolic
+zero-free diagonal for its pivots. An ordering CHOLMOD cannot form is
+passed over for the other, and KLU's own is used when neither can be
+formed, when CHOLMOD reports an error, as an exhausted memory, and for a
+matrix of one row. Everything before the numeric factorization is symbolic
 and depends only on the sparsity pattern: the numeric refactorizations of
 the pattern reuse the whole analysis, and a [`FactorizationCache`](@ref)
 keeps the ordering for every fresh factorization of it.
@@ -157,16 +161,26 @@ factorization is done. A `FillOrdering` carries the fill its choice
 predicted, which is the size of each factor under it without pivoting, so
 KLU is asked for that, with the margin it gives its own AMD estimate, and
 grows a factor which pivoting fills beyond it. `kwargs` are `check` and
-`allowsingular` of `KLU.klu`.
+`allowsingular` of `KLU.klu`, and `pivoting`, KLU's partial pivoting
+tolerance: `nothing` for its default, 0.001, which takes the diagonal
+entry as a column's pivot when it is at least that fraction of the
+column's largest; one takes the largest.
 """
 function kluordered(A::SparseMatrixCSC{Tv,Ti},
-    ordering::Union{Nothing,FillOrdering} = fillordering(KLUfactorization(), A);
-    check::Bool = true, allowsingular::Bool = false) where {Tv,Ti}
-    isnothing(ordering) && return KLU.klu(A; check = check, allowsingular = allowsingular)
-    perm = orderingpermutation(ordering)
+    ordering::Union{Nothing,FillOrdering} = fillordering(KLUFactorization(), A);
+    check::Bool = true, allowsingular::Bool = false,
+    pivoting::Union{Nothing,Real} = nothing) where {Tv,Ti}
+    isnothing(ordering) && isnothing(pivoting) &&
+        return KLU.klu(A; check = check, allowsingular = allowsingular)
     nzval = Tv <: Complex ? convert(Vector{ComplexF64}, A.nzval) :
         convert(Vector{Float64}, A.nzval)
     K = KLU.KLUFactorization(size(A, 1), A.colptr .- one(Ti), A.rowval .- one(Ti), nzval)
+    isnothing(pivoting) || (K.common.tol = pivoting)
+    if isnothing(ordering)
+        KLU.klu_analyze!(K; check = check)
+        return KLU.klu_factor!(K; check = check, allowsingular = allowsingular)
+    end
+    perm = orderingpermutation(ordering)
     if nnz(A) > 0
         # KLU reserves `initmem*nnz(A) + n` for each factor of a given
         # ordering; `initmem_amd` is the margin it puts on its own estimate
@@ -180,7 +194,7 @@ end
     fillordering(factorization::AbstractFactorization, A; blocksize = 1)
 
 The fill reducing ordering `factorization` chooses for the sparsity
-pattern of `A`: for a [`KLUfactorization`](@ref) the better of AMD and
+pattern of `A`: for a [`KLUFactorization`](@ref) the better of AMD and
 METIS nested dissection by predicted flops ([`kluordered`](@ref)), as a
 [`FillOrdering`](@ref) carrying its predicted fill, or `nothing` for KLU's
 own when neither can be formed or `A` is not square; `nothing` for any
@@ -194,7 +208,7 @@ pattern, so one choice serves every factorization of it: a
 elsewhere can be handed to it ([`seedordering!`](@ref)).
 """
 fillordering(::AbstractFactorization, A; blocksize::Integer = 1) = nothing
-function fillordering(::KLUfactorization, A::SparseMatrixCSC;
+function fillordering(::KLUFactorization, A::SparseMatrixCSC;
     blocksize::Integer = 1)
     # a matrix which is not square is left to `KLU.klu` to refuse
     size(A, 1) == size(A, 2) || return nothing
@@ -239,14 +253,22 @@ function _bestordering(A::SparseMatrixCSC; blocksize::Integer = 1)
     common = CHOLMOD.getcommon()
     Sc = CHOLMOD.Sparse(S, 1)
     blocked = blocksize > 1 && n % blocksize == 0
-    Gc = blocked ? CHOLMOD.Sparse(_nodegraph(S, blocksize), 1) : Sc
     best = nothing
     bestflops = Inf
+    # The fill no ordering is below: the factor holds its `n` pivots and
+    # every edge of `S`, of whose entries at most `n` are diagonal. An
+    # ordering which attains it fills nothing, and none takes fewer flops:
+    # the later neighbors of each pivot are then a clique, so the squares of
+    # the column counts sum to the edges and triangles of `S`, whatever the
+    # ordering, and a filled pattern has more of both. The other ordering
+    # is not computed then
+    fillbound = (nnz(S) + n) ÷ 2
     for order in (:amd, :metis)
         perm = Vector{Int64}(undef, order === :metis && blocked ? n ÷ blocksize : n)
         ok = if order === :amd
             LibSuiteSparse.cholmod_l_amd(Sc, C_NULL, 0, perm, common)
         else
+            Gc = blocked ? CHOLMOD.Sparse(_nodegraph(S, blocksize), 1) : Sc
             LibSuiteSparse.cholmod_l_metis(Gc, C_NULL, 0, true, perm, common)
         end
         ok == 1 || continue
@@ -258,6 +280,7 @@ function _bestordering(A::SparseMatrixCSC; blocksize::Integer = 1)
                 FillOrdering(cols[perm], fillcount, perm)
             bestflops = flops
         end
+        fillcount == fillbound && break
     end
     return best
 end
@@ -429,7 +452,7 @@ function myldiv!(x::StridedVecOrMat{<:Number},Fadj::LinearAlgebra.AdjointFactori
 end
 
 """
-    FactorizationCache(factorization = nothing)
+    FactorizationCache(factorization = nothing; blocksize = 1)
 
 A mutable holder for a factorization object, so that
 [`tryfactorize!`](@ref) can refactorize into it across calls, and for the
@@ -438,6 +461,13 @@ fresh factorization of the same pattern takes that ordering rather than
 choosing again ([`fillordering`](@ref)). Starts empty (`nothing`) when
 constructed without an argument. The ordering is chosen by the first fresh
 factorization of a pattern, or handed in by [`seedordering!`](@ref).
+`blocksize` is the number of rows of each node of the matrices it
+factorizes, the `blocksize` of [`fillordering`](@ref): a harmonic balance
+Jacobian's rows come in node blocks of every mode, in the real
+representation the real and imaginary parts of each and the real part
+alone of a self conjugate one, the direct current mode
+([`noderows`](@ref)), and on the graph of the nodes the ordering costs a
+fraction of its time on the graph of the rows.
 
 # Examples
 ```jldoctest
@@ -452,10 +482,13 @@ mutable struct FactorizationCache
     # one is chosen
     ordering
     pattern
+    # the rows of a node of the matrices factorized, which the ordering is
+    # chosen on the graph of
+    blocksize::Int
 end
 
-FactorizationCache(factorization = nothing) =
-    FactorizationCache(factorization, nothing, nothing)
+FactorizationCache(factorization = nothing; blocksize::Integer = 1) =
+    FactorizationCache(factorization, nothing, nothing, Int(blocksize))
 
 """
     seedordering!(cache::FactorizationCache, A::SparseMatrixCSC, ordering)
@@ -492,7 +525,7 @@ end
 
 """
     tryfactorize!(cache::FactorizationCache,
-        factorization::AbstractFactorization, A; kwargs...)
+        factorization::AbstractFactorization, A)
 
 Factorize `A`, a matrix or a [`BlockJacobian`](@ref), with the method
 `factorization` and store the result in `cache`. When the cache already
@@ -503,18 +536,21 @@ fail numerically where a fresh one succeeds. (KLU checks the pivots it
 reuses itself and repivots in place; see [`klurefactor!`](@ref).)
 A fresh factorization by a method which is handed its fill reducing
 ordering (KLU) takes the ordering the cache holds for the pattern of `A`,
-choosing and keeping one when it holds none. `kwargs` are forwarded to
-`factorize` (the block size of a [`BlockFactorization`](@ref) of a sparse
-matrix).
+choosing and keeping one when it holds none.
 """
 function tryfactorize!(cache::FactorizationCache,
-    factorization::AbstractFactorization, A; kwargs...)
+    factorization::AbstractFactorization, A)
 
     if !isnothing(cache.factorization)
         refreshed = try
             # the sparsity structure is unchanged, so refactorize in place;
-            # a method without in place refactorization (QR) returns nothing
-            refactorize!(factorization, cache.factorization, A)
+            # a method without in place refactorization (QR) returns nothing.
+            # The cache holds its factors untyped, so they are handed over
+            # through `invokelatest`, a barrier inference does not cross: a
+            # plain call is also inferred for factors of unknown type, each
+            # method's refactorization of an instance which never runs
+            Base.invokelatest(refactorize!, factorization,
+                cache.factorization, A)
         catch e
             # reusing the symbolic analysis can fail numerically; factorize
             # afresh
@@ -523,20 +559,18 @@ function tryfactorize!(cache::FactorizationCache,
         end
         isnothing(refreshed) || return cache
     end
-    cache.factorization = freshfactorization!(cache, factorization, A;
-        kwargs...)
+    cache.factorization = freshfactorization!(cache, factorization, A)
     return cache
 end
 
 # a fresh factorization of `A`, with the ordering the cache holds for its
 # pattern when the method is handed one
 freshfactorization!(cache::FactorizationCache,
-    factorization::AbstractFactorization, A; kwargs...) =
-    factorize(factorization, A; kwargs...)
+    factorization::AbstractFactorization, A) = factorize(factorization, A)
 function freshfactorization!(cache::FactorizationCache,
-    factorization::KLUfactorization, A::SparseMatrixCSC)
+    factorization::KLUFactorization, A::SparseMatrixCSC)
     orderedfor(cache, A) ||
-        seedordering!(cache, A, fillordering(factorization, A))
+        seedordering!(cache, A, fillordering(factorization, A; cache.blocksize))
     return kluordered(A, cache.ordering; factorization.kwargs...)
 end
 
@@ -561,6 +595,18 @@ function trysolve!(x,factorization,b)
     end
     return x
 end
+
+# The error a factorization's solves left apart from their results, which
+# a device factorization reports asynchronously (cuDSS's device-side error
+# information, `CUDSSFactorization`): read at the end of an operation which
+# takes the results of solves on device arrays, since such a solve returns
+# without waiting for them. A host factorization's solves raise their
+# errors as they run, and have nothing to read. The device extensions add
+# their reading to `solveerrors`, which is called through `invokelatest`:
+# the callers hold their factorization untyped, and a method added to a
+# function they call would invalidate their precompiled code at load.
+checksolves(F) = Base.invokelatest(solveerrors, F)
+solveerrors(F) = nothing
 
 """
     trysolvetranspose!(x,factorization,b)

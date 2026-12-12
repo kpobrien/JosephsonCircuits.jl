@@ -5,7 +5,7 @@ Taper the unit-cell parameters of a traveling-wave amplifier, then add dielectri
 The plotting code requires `Plots` in addition to `JosephsonCircuits`.
 
 Gain and HB convergence do not establish temporal stability. Use the
-[pole-analysis workflow](../stability.md#stability-jpa)
+[pole-analysis workflow](../stability.md#stability-line)
 to search about a converged periodic solution, refine harmonics, and inspect
 mode profiles. The constant complex dielectric-loss values used below are
 frequency-domain models: replace them with an appropriate causal model
@@ -149,7 +149,7 @@ plot(p1, p2, p3,p4,layout = (2, 2))
 
 ## Floquet JTWPA with dissipation
 
-Dissipation due to capacitors with dielectric loss, parameterized by a loss tangent. Run the above code block to define the circuit then run the following:
+Dielectric loss enters through complex capacitances, `C/(1 + i tanδ)`, so each loss tangent builds its own circuit with `floquetcircuit`; the plots reuse `ws` from the block above:
 
 ```julia
 results = []

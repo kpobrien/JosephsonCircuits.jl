@@ -3,8 +3,8 @@
 # the operating point through the implicit function theorem.
 
 """
-    HBOperatingPoint(sys, x, jacobian, modelayout, Lscale, wmodes,
-        coupledbranches, Nmodes, dc)
+    HBOperatingPoint(sys, x, jacobian, modelayout, Lscale, wmodes, Nmodes,
+        dc)
 
 The converged pump operating point of [`hbnlsolve`](@ref) together with
 everything needed to propagate a component perturbation through it: the
@@ -15,8 +15,7 @@ scale and layout of the augmented system.
 Requested with `returnoperatingpoint = true`. The Jacobian is the exact
 Jacobian of the equivalent real system, assembled with
 [`assemblerealjacobian!`](@ref), rather than the complex holomorphic
-Jacobian of the [`QuasiNewton`](@ref) method, which is only an approximation: the
-harmonic balance residual is not complex differentiable, so the implicit
+Jacobian, which is only an approximation: the harmonic balance residual is not complex differentiable, so the implicit
 function theorem does not hold with the holomorphic Jacobian, while in the
 real representation it applies directly.
 """
@@ -29,7 +28,6 @@ struct HBOperatingPoint
     modelayout::ModeLayout
     Lscale::Complex{Float64}
     wmodes::Vector{Float64}
-    coupledbranches::Vector{Int}
     Nmodes::Int
     # The explicit direct current block when the circuit has one, and
     # nothing otherwise: the canonical work, the canonical state the solve
@@ -94,10 +92,11 @@ junction are open circuits, a short and a short at zero frequency, none of
 which carries a conductance, so they contribute nothing here, and their
 derivative is the harmonic rows alone.
 
-The perturbation is relative by default: `G0` is proportional to `1/R`,
-so a relative change in `R` scales the whole stamp by `-1`; `alphas`
-carries an absolute direction `dv/dp` instead, of which only the real part
-reaches the direct current conductance rows.
+The perturbation is relative: `G0` holds the real part of each
+resistor's admittance `1/r`, so a relative change `alpha` of `r` moves its
+stamp by `-real(alpha/r)` times the scale, which is `-1/r` for a real
+resistor. `alphas` scales each column as in
+[`calcresidualsensitivity`](@ref), `alpha = (dv/dp)/v`, one by default.
 """
 function dcresidualsensitivity(dc::DCOperatingPoint, psc::CompiledCircuit,
         nm::CircuitMatrices, scale, sensitivityindices,
@@ -119,10 +118,11 @@ function dcresidualsensitivity(dc::DCOperatingPoint, psc::CompiledCircuit,
         psc.componenttypes[idx] === :R || continue
         r = nm.vvn[idx]
         (r isa Number && isfinite(r) && !iszero(r)) || continue
-        # the conductance the assembly gives this resistor at zero
-        # frequency, which is its own value scaled the way every other
-        # entry of the system is; a relative perturbation scales it by -1
-        g = -real(alphas[k])*gscale/real(r)
+        # the derivative of the conductance the assembly gives this
+        # resistor at zero frequency, the real part of its admittance
+        # `1/r` scaled the way every other entry of the system is: a
+        # relative perturbation `alpha` of `r` moves it by `-real(alpha/r)`
+        g = -real(alphas[k]/r)*gscale
         n1, n2 = psc.nodeindices[1, idx], psc.nodeindices[2, idx]
         v1 = n1 > 1 ? nodev[n1-1] : zero(eltype(nodev))
         v2 = n2 > 1 ? nodev[n2-1] : zero(eltype(nodev))
@@ -168,17 +168,18 @@ sensitivitydim(op::HBOperatingPoint) =
     isnothing(op.dc) ? size(op.jacobian, 1) : canonicaldim(op.dc.work.layout)
 
 """
-    componentlookups(coupledbranches, Ljb)
+    componentlookups(psc::CompiledCircuit, Ljb)
 
 Constant time lookups for [`componentstamp`](@ref), built once per stamp
 table rather than searched per component: the set of mutually coupled
-branches and the ordinal of a junction branch within `Ljb.nzind`. Without
+inductors, by component index, and the ordinal of a junction branch within
+`Ljb.nzind`. Without
 these the classification repeats linear searches per component, which
 becomes quadratic over a large sensitivity set.
 """
-function componentlookups(coupledbranches, Ljb)
+function componentlookups(psc::CompiledCircuit, Ljb)
     return (
-        coupled = Set(coupledbranches),
+        coupled = Set(i for (_, i1, i2) in psc.couplings for i in (i1, i2)),
         junctionordinal = Dict(b => j for (j, b) in enumerate(Ljb.nzind)))
 end
 
@@ -201,7 +202,8 @@ Returns a named tuple `(kind, rows, cols, vals, junction)`:
 
 The entries are the ones the stamp plans of the system matrices
 ([`nodalstampplan`](@ref) and [`inverseinductanceplan`](@ref)) give a
-single component, written from its own two terminals: its value on the
+single component, an inductor between the nodes of a coupled one
+included, written from its own two terminals: its value on the
 diagonal of each of its nodes and its negative between them, a
 conductance being the reciprocal of the resistance, formed after the
 sign as the plan forms it, and an inverse inductance that of the
@@ -242,8 +244,7 @@ function componentstamp(idx::Integer, psc::CompiledCircuit,
         rows, cols, vals = twoterminalstamp(n1, n2, 1/v, 1/(-v), Nmodes)
         return (kind = :G, rows, cols, vals, junction = 0)
     elseif componenttype == :L
-        b = topology.edge2indexdict[(n1, n2)]
-        if b in lookups.coupled
+        if idx in lookups.coupled
             throw(ArgumentError(lazy"Sensitivities are not supported for the mutually coupled inductor $(psc.componentnames[idx])."))
         end
         y = 1/v
@@ -351,7 +352,7 @@ function calcresidualsensitivity(op::HBOperatingPoint,
 
     Ntot = length(op.x)
     Nmodes = op.Nmodes
-    lookups = componentlookups(op.coupledbranches, op.sys.Ljb)
+    lookups = componentlookups(psc, op.sys.Ljb)
     stamps = [sensitivitystamp(idx, psc, nm, lookups, Nmodes)
         for idx in sensitivityindices]
     # the Josephson terms of the junctions asked for, on their own rows,
@@ -479,20 +480,24 @@ end
 
 """
     calcnodefluxsensitivity(op::HBOperatingPoint, dFr::AbstractMatrix;
-        factorization = KLUfactorization())
+        factorization = KLUFactorization(), ordering = nothing)
 
 Solve `dx/dr = -inv(J)*(dF/dr)` for the residual sensitivities `dFr` of
 [`calcresidualsensitivity`](@ref), with one factorization of
 [`sensitivityjacobian`](@ref) at the operating point: the canonical
 Jacobian when a direct current block is active, the harmonic one
-otherwise. Returns a matrix whose columns are `dx/dr`
-for each component, in the complex representation of the augmented state.
+otherwise, starting from the fill reducing `ordering` of it where one is
+given ([`seedordering!`](@ref)). Returns a matrix whose columns are
+`dx/dr` for each component, in the complex representation of the
+augmented state.
 """
 function calcnodefluxsensitivity(op::HBOperatingPoint, dFr::AbstractMatrix;
-    factorization = KLUfactorization())
+    factorization = KLUFactorization(), ordering = nothing)
 
     Ntot = length(op.x)
     cache = FactorizationCache()
+    isnothing(ordering) ||
+        seedordering!(cache, sensitivityjacobian(op), ordering)
     if !isnothing(op.dc)
         # the implicit function theorem applies to the canonical system, so
         # the solve is there and the answer is scattered back: the average
@@ -592,7 +597,7 @@ function josephsonterms(sys, js, Nmodes)
 end
 
 """
-    ReverseSensitivity(op, sys, dFr, T, fftplan, nzrow, nzcol,
+    ReverseSensitivity(op, sys, dFr, T, fftplan, places, weights,
         realindexmap, branchnodes, slots)
 
 Everything the reverse mode contraction of [`calcSsensitivityreverse!`](@ref)
@@ -608,12 +613,16 @@ struct ReverseSensitivity
     # rather than over the whole state.
     dFr::SparseMatrixCSC{Float64,Int}
     T::Matrix{Float64}
-    # the transpose of the frequency to time domain map is a forward
-    # transform again (the discrete Fourier matrix is symmetric), executed
-    # with this plan by applyffttranspose! against per-thread work arrays.
+    # the complex transform over the pump harmonic grid of a covector placed
+    # on that grid's full spectrum, executed against per-thread work arrays
     fftplan
-    nzrow::Vector{Int}
-    nzcol::Vector{Int}
+    # what the Josephson map of the linearized system reads: the place on
+    # the full spectrum of one junction's grid of the coefficient each pair
+    # of signal modes couples through (`fullgridplace`), zero where the
+    # coupling is dropped, and the coefficient `Lscale/Lj` of each junction
+    # divided by the size of the grid, the normalization of the transform
+    places::Matrix{Int}
+    weights::Vector{Float64}
     realindexmap::Vector{Int}
     branchnodes
     # the output slot of each residual derivative column: the design
@@ -622,20 +631,33 @@ struct ReverseSensitivity
 end
 
 """
-    ReverseSensitivityBuffers(rev::ReverseSensitivity, NPM::Integer)
+    ReverseSensitivityBuffers(rev::ReverseSensitivity, NPM::Integer;
+        bytes = REVERSESENSITIVITYCHUNKBYTES)
 
 The mutable work arrays of one invocation of
 [`calcSsensitivityreverse!`](@ref), allocated once per batch of signal
 frequencies rather than at every frequency. Each thread of
 [`hblinsolve`](@ref) owns its own set; the [`ReverseSensitivity`](@ref)
-itself is shared read only. The time domain arrays of the transposed
-transform have one dimension per pump tone and one per junction, and
-their type is the parameter, so that the contraction reads them
-concretely.
+itself is shared read only. The arrays on the pump harmonic grid have one
+dimension per pump tone and one per junction, and their type is the
+parameter, so that the contraction reads them concretely. The groups of
+inputs and the chunks of output pairs they hold are sized so that the
+arrays take at most `bytes` wherever it holds those of one input and one
+pair ([`reverseblocks`](@ref)).
 """
 struct ReverseSensitivityBuffers{A<:Array{Complex{Float64}}}
-    P::Vector{Complex{Float64}}
-    Q::Vector{Complex{Float64}}
+    # the covector block: the branch fluxes of the forward solutions of a
+    # group of inputs, `[input, mode, junction]`, the weighted ones of an
+    # output's adjoint solution at a junction, and the transpose of the
+    # Josephson map applied to the covectors of one output against the
+    # group, at one junction, `[input, place]` on the full spectrum of the
+    # junction's grid, the inputs contiguous where the map scatters into
+    # them, and at every junction, `[place, input]`, an input's covector
+    # contiguous where its transform reads it
+    phib::Array{Complex{Float64},3}
+    lam::Vector{Complex{Float64}}
+    Vj::Matrix{Complex{Float64}}
+    V::Matrix{Complex{Float64}}
     # the output functional covectors of a chunk of output pairs, and their
     # solutions through the transposed pump Jacobian, batched so the sparse
     # solver amortizes its per-call overhead over many right hand sides.
@@ -648,47 +670,105 @@ struct ReverseSensitivityBuffers{A<:Array{Complex{Float64}}}
     Psi::Matrix{Float64}
     eta::Matrix{Complex{Float64}}
     c::Matrix{Complex{Float64}}
-    # the zero padded input and the single output grid of the transposed
-    # transform: the holomorphic and antiholomorphic halves are folded into
-    # eta one after the other, so their transforms need not coexist.
-    padded::A
+    # one pair's covector on the full spectrum, and its transform
+    spectrum::A
     tgrid::A
-    # the covector of one output pair per stored entry of the Josephson plan
-    wcov::Vector{Complex{Float64}}
+    # the output and the input of each column of a chunk
+    pairs::Vector{NTuple{2,Int}}
 end
 
-# The byte budget of the right hand side and solution buffers of one
-# frequency batch of the reverse contraction, `nr` by `2*chunk` real
-# each for a chunk of `chunk` output pairs. Together they cost
-# `32*nr*chunk` bytes, so a pump system of 8000 real unknowns gets a
-# chunk of about 128 output pairs and a system a hundred times
-# larger degrades toward single column solves. Batching amortizes the per
-# call overhead of the sparse triangular solves, and a byte budget rather
-# than a fixed column count keeps the memory per batch bounded; one set of
-# these buffers is active per `hblinsolve` batch.
 """
     REVERSESENSITIVITYCHUNKBYTES
 
-The byte budget of one chunk of the reverse contraction's dense buffers,
-which sets the column count [`calcSsensitivityreverse!`](@ref) works in.
+The byte budget of the dense buffers of one worker of the reverse
+contraction ([`reverseblocks`](@ref)), one set of which is active per
+[`hblinsolve`](@ref) batch: the arrays of one pair's covector on the full
+spectrum, the covector block of a group of inputs, and the right hand
+sides and solutions of a chunk of output pairs, whose solves are batched
+to amortize the per-call overhead of the sparse triangular solves.
 """
 const REVERSESENSITIVITYCHUNKBYTES = 32*2^20
 
-function ReverseSensitivityBuffers(rev::ReverseSensitivity, NPM::Integer)
+"""
+    reverseblocks(NPM, nr, spectrum, NLj, Nsignalmodes, Ncolumns;
+        bytes = REVERSESENSITIVITYCHUNKBYTES)
+
+The inputs of a group and the output pairs of a chunk the reverse
+contraction works in, so that the arrays of a worker
+([`ReverseSensitivityBuffers`](@ref)) take at most `bytes` wherever it
+holds the fixed ones, one input and one pair. The fixed ones, one pair's
+covector on the full spectrum of every junction's grid, `spectrum` time
+samples, its transform, the transform times the relation's second
+derivative, that through the `Ncolumns` columns of the branch flux map at
+the `NLj` junctions, and an output's branch fluxes at the `Nsignalmodes`
+modes, take `16*(3*spectrum + Ncolumns*NLj + Nsignalmodes)` bytes first.
+A group's covector block holds, per input, its covectors of one output on
+the full spectrum and on one junction's grid and its branch fluxes at the
+modes of the junctions, `16*(spectrum + spectrum/NLj +
+Nsignalmodes*NLj)` bytes, and takes at most half of what is left, one
+input at least; a chunk holds, per pair, two real right hand side and two
+solution columns of the `nr` unknowns of the pump Jacobian and the pair,
+`32*nr + 16` bytes, and takes the rest, one pair at least. A pump system
+of 8000 real unknowns and a small block gets a chunk of about a hundred
+pairs, and larger ones degrade toward one input and one pair at a time,
+whose work is the same but less of it shared.
+"""
+function reverseblocks(NPM::Integer, nr::Integer, spectrum::Integer,
+        NLj::Integer, Nsignalmodes::Integer, Ncolumns::Integer;
+        bytes::Integer = REVERSESENSITIVITYCHUNKBYTES)
+    left = max(bytes - 16*(3*spectrum + Ncolumns*NLj + Nsignalmodes), 0)
+    perinput = 16*(spectrum + spectrum ÷ NLj + Nsignalmodes*NLj)
+    Ninputs = clamp((left ÷ 2) ÷ perinput, 1, NPM)
+    chunk = clamp((left - Ninputs*perinput) ÷ (32*nr + 16), 1, NPM^2)
+    return Ninputs, chunk
+end
+
+# the dimensions the buffers of `rev` take for `NPM` port mode pairs
+function reversebufferdims(rev::ReverseSensitivity, NPM::Integer;
+        bytes::Integer = REVERSESENSITIVITYCHUNKBYTES)
     sys = rev.sys
     NLj = size(sys.phimatrix)[end]
-    NF = length(sys.phimatrix)
     nr = sensitivitydim(rev.op)
-    chunk = clamp(REVERSESENSITIVITYCHUNKBYTES ÷ (32*nr), 1, NPM^2)
+    Nsignalmodes = size(rev.places, 1)
+    Ninputs, chunk = reverseblocks(NPM, nr, length(sys.phitd), NLj,
+        Nsignalmodes, size(rev.T, 2); bytes)
+    return (; NLj, nr, Nsignalmodes, Ninputs, chunk)
+end
+
+"""
+    reversebufferbytes(rev::ReverseSensitivity, NPM::Integer;
+        bytes = REVERSESENSITIVITYCHUNKBYTES)
+
+The bytes of the arrays of one worker's [`ReverseSensitivityBuffers`](@ref),
+which a host sweep's batch is sized with ([`sensitivityworkerbytes`](@ref)).
+"""
+function reversebufferbytes(rev::ReverseSensitivity, NPM::Integer;
+        bytes::Integer = REVERSESENSITIVITYCHUNKBYTES)
+    (; NLj, nr, Nsignalmodes, Ninputs, chunk) = reversebufferdims(rev, NPM; bytes)
+    spectrum = length(rev.sys.phitd)
+    complexes = Ninputs*Nsignalmodes*NLj + Nsignalmodes +
+        Ninputs*(spectrum ÷ NLj) + spectrum*Ninputs +
+        (size(rev.T, 1) + size(rev.T, 2))*NLj + 2spectrum
+    return complexes*sizeof(Complex{Float64}) + 4nr*chunk*sizeof(Float64) +
+        chunk*sizeof(NTuple{2,Int})
+end
+
+function ReverseSensitivityBuffers(rev::ReverseSensitivity, NPM::Integer;
+        bytes::Integer = REVERSESENSITIVITYCHUNKBYTES)
+    sys = rev.sys
+    (; NLj, nr, Nsignalmodes, Ninputs, chunk) = reversebufferdims(rev, NPM; bytes)
     return ReverseSensitivityBuffers(
-        zeros(Complex{Float64}, NF), zeros(Complex{Float64}, NF),
+        zeros(Complex{Float64}, Ninputs, Nsignalmodes, NLj),
+        zeros(Complex{Float64}, Nsignalmodes),
+        zeros(Complex{Float64}, Ninputs, length(sys.phitd) ÷ NLj),
+        zeros(Complex{Float64}, length(sys.phitd), Ninputs),
         zeros(Float64, nr, 2*chunk),
         zeros(Float64, nr, 2*chunk),
         zeros(Complex{Float64}, size(rev.T, 1), NLj),
         zeros(Complex{Float64}, size(rev.T, 2), NLj),
         zeros(Complex{Float64}, size(sys.phitd)),
         zeros(Complex{Float64}, size(sys.phitd)),
-        zeros(Complex{Float64}, length(rev.nzrow)))
+        Vector{NTuple{2,Int}}(undef, chunk))
 end
 
 """
@@ -731,8 +811,10 @@ end
 
 Precompute the reverse mode contraction data: the branch flux map
 ([`calcbranchtimedomainmap`](@ref)), the transform of the pump harmonic grid,
-the row and the column of each nonzero of the linearized system matrix, and
-the offset of each entry of the augmented state in its real representation.
+the place on that grid's full spectrum of the coefficient each pair of
+signal modes of the linearized system `lsys` couples through
+([`fullgridplace`](@ref)) and the junction coefficients, and the offset of
+each entry of the augmented state in its real representation.
 `dFr` holds the residual derivative columns and `slots[k]` is the output
 slot of `Ssensitivity` column `k` accumulates into, so that several columns
 belonging to one design parameter can share a slot.
@@ -750,27 +832,24 @@ function ReverseSensitivity(op::HBOperatingPoint, lsys, dFr,
     sys = pointsystem(op)
     _negsecond!(sys)
     NLj = size(sys.phimatrix)[end]
-    A = lsys.Asparse
-    nzrow = zeros(Int, nnz(A))
-    nzcol = zeros(Int, nnz(A))
-    rows = rowvals(A)
-    for j in axes(A, 2)
-        for p in nzrange(A, j)
-            nzrow[p] = rows[p]
-            nzcol[p] = j
-        end
-    end
     realindexmap = realoffsets(op)
     Nbranches = size(sys.Rbnm, 1) ÷ Nmodes
+    # the Josephson map of the linearized system, a host plan, couples each
+    # pair of signal modes through the pump coefficient its index names
+    js = lsys.complexjacobianplan.junctions
+    fdims = size(sys.phimatrix)[1:end-1]
+    tdims = size(sys.phitd)[1:end-1]
+    places = [ind == 0 ? 0 : fullgridplace(ind, fdims, tdims)
+        for ind in Matrix{Int}(js.ami)]
+    weights = Vector{Float64}(js.lmolj) ./ prod(tdims)
     return ReverseSensitivity(op, sys, SparseMatrixCSC{Float64,Int}(dFr),
         calcbranchtimedomainmap(sys, Nmodes, NLj),
-        plan_applyffttranspose(sys.phitd), nzrow, nzcol,
-        realindexmap, branchnodesandsigns(sys.Rbnm, Nmodes, Nbranches),
-        slots)
+        plan_ffttranspose(sys.phitd), places, weights, realindexmap,
+        branchnodesandsigns(sys.Rbnm, Nmodes, Nbranches), slots)
 end
 
 """
-    calcSsensitivityreverse!(Ssensitivity, rev::ReverseSensitivity, lsys,
+    calcSsensitivityreverse!(Ssensitivity, rev::ReverseSensitivity,
         phin, phinadjoint, gamma, beta, cache,
         bufs::ReverseSensitivityBuffers)
 
@@ -784,33 +863,42 @@ For each pair of output and input port modes `(a,b)`, the transpose of the
 Josephson scatter of [`addjosephsonterm!`](@ref) gives
 
     transpose(lam_a)*dAop_k*phi_b
-        = sum_s P[s]*dcos_k[s] + Q[s]*conj(dcos_k[s]),
+        = sum_s P[s]*dcos_k[s] + Q[s]*conj(dcos_k[s]).
 
-with `P` and `Q` accumulated over the scatter lists of the plan. Since
-`dcos_k` is the directional derivative of the Fourier coefficients of
-`cos(phi_b(t))` along the operating point shift
+The Josephson map is the incidence triple product `Rbnm'*AoLjbm*Rbnm`, so
+the pair's term at junction `j` and signal modes `(m1,m2)` is
+`lmolj[j]*lamb_a[m1]*phib_b[m2]`, the product of the junction's branch
+fluxes in the two solutions, on the coefficient the coupling index of
+`(m1,m2)` names, in `P`, or in `Q` where the index is negative. It is
+accumulated for one output against a group of inputs at once, the inputs
+contiguous innermost. Since `dcos_k` is the directional derivative of the
+Fourier coefficients of `cos(phi_b(t))` along the operating point shift
 ([`cosdirectionalderivative!`](@ref)), that is a linear functional of the
-shift, and with
+shift. Placed on the full spectrum of the pump grid, `P` at the stored
+coefficients and `Q` at their conjugates, the negated frequencies
+([`fullgridplace`](@ref)), the two are one covector `W`, and with
 
-    alpha = T(P),  gam = conj(T(Q)),  eta = -sin(phi_b(t)).*(alpha + gam)
+    eta = -sin(phi_b(t)).*fft(W)/prod(Nt),
 
-with `T` the transposed transform ([`applyffttranspose!`](@ref) through
-`rev.fftplan`), and its covector is the transpose of the branch flux map applied to `eta`.
+the transpose of [`applyfft!`](@ref) on the stored coefficients and on
+their conjugates at once ([`plan_ffttranspose`](@ref)), its covector is the
+transpose of the branch flux map applied to `eta`.
 Finally the implicit function theorem gives `dx_k = -inv(J)*dF_k`, so pushing
 that covector through the transposed Jacobian once per output pair leaves a
 sparse inner product with `dF_k` for each component. The cost per signal
 frequency is `(Nports*Nmodes)^2` transposed solves, independent of the number
 of components, instead of one product against the full sparsity structure per
-component. The solves are batched into multi right hand side calls whose
-column count is set by the `REVERSESENSITIVITYCHUNKBYTES` budget, which
-amortizes the per-call overhead of the sparse triangular solves while
-keeping the per batch work matrices memory bounded.
+component. The solves are batched into multi right hand side calls, and
+the inputs are taken in groups, both sized within the
+[`REVERSESENSITIVITYCHUNKBYTES`](@ref) budget ([`reverseblocks`](@ref)),
+which amortizes the per-call overhead of the sparse triangular solves while
+keeping the per batch work arrays memory bounded.
 
 The transform of the pump harmonic grid is applied one dimension at a time,
 so this supports any number of pump tones.
 """
 function calcSsensitivityreverse!(Ssensitivity, rev::ReverseSensitivity,
-    lsys, phin, phinadjoint, gamma, beta, cache,
+    phin, phinadjoint, gamma, beta, cache,
     bufs::ReverseSensitivityBuffers)
 
     # The operating point holds its system, its layout and its direct current
@@ -826,131 +914,180 @@ function calcSsensitivityreverse!(Ssensitivity, rev::ReverseSensitivity,
     # here.
     sintd = reshape(_negsecond!(sys), :, NLj)
     return reversecontraction!(Ssensitivity, rev.dFr, rev.T, rev.fftplan,
-        rev.nzrow, rev.nzcol, rev.realindexmap, rev.branchnodes, rev.slots,
-        lsys.complexjacobianplan, op.Nmodes, op.modelayout.isreal, sintd,
-        size(sys.phimatrix), sys.Ljb.nzind, phin, phinadjoint, gamma, beta,
-        cache, bufs)
+        rev.places, rev.weights, rev.realindexmap, rev.branchnodes,
+        rev.slots, op.Nmodes, op.modelayout.isreal, sintd, sys.Ljb.nzind,
+        phin, phinadjoint, gamma, beta, cache, bufs)
 end
 
 # the loops of `calcSsensitivityreverse!`, with every argument concrete
-function reversecontraction!(Ssensitivity, dFr, T, fftplan, nzrow, nzcol,
-    realindexmap, branchnodes, slots, plan, Nmodes, isrealmode, sintd,
-    wsize, junctionbranches, phin, phinadjoint, gamma, beta, cache,
+function reversecontraction!(Ssensitivity, dFr, T, fftplan, places, weights,
+    realindexmap, branchnodes, slots, Nmodes, isrealmode, sintd,
+    junctionbranches, phin, phinadjoint, gamma, beta, cache,
     bufs::ReverseSensitivityBuffers)
 
     NPM = size(phin, 2)
-    NLj = wsize[end]
-    Ncomponents = size(dFr, 2)
+    Nsignalmodes = size(places, 1)
     nmd = length(isrealmode)
-    P = bufs.P
-    Q = bufs.Q
+    phib = bufs.phib
+    lam = bufs.lam
+    Vj = bufs.Vj
+    V = bufs.V
     G = bufs.G
     Psi = bufs.Psi
     eta = bufs.eta
     c = bufs.c
-    padded = bufs.padded
+    spectrum = bufs.spectrum
     tgrid = bufs.tgrid
-    dFrows = rowvals(dFr)
-    dFvals = nonzeros(dFr)
+    pairs = bufs.pairs
+    # the places of one junction's grid
+    Ngrid = prod(size(spectrum)[1:end-1])
 
     # The output pairs are independent, so their solves through the
     # transposed pump Jacobian are batched: the covectors of a chunk of
     # pairs are accumulated as the columns of G, their real parts and then
     # their imaginary parts, and pushed through the factorization in one
     # multi right hand side call, which amortizes the per-call overhead of
-    # the sparse triangular solves over the chunk.
-    wcov = bufs.wcov
-    pairs = vec(CartesianIndices((NPM, NPM)))
-    for chunk in Iterators.partition(eachindex(pairs), size(G, 2) ÷ 2)
-        ncols = length(chunk)
-        for (col, pi) in enumerate(chunk)
-            a, b = Tuple(pairs[pi])
-            # the transpose of the Josephson scatter
-            fill!(P, 0)
-            fill!(Q, 0)
-            # the covector per destination, then the transpose of the
-            # Josephson map applied to it. The plain and conjugated halves
-            # separate by the sign of the mode coupling index.
-            @inbounds for p in eachindex(wcov)
-                wcov[p] = phinadjoint[nzrow[p],a]*phin[nzcol[p],b]
-            end
-            josephsonadjoint!(P, Q, plan, wcov)
-
-            # the transpose of the cos directional derivative: a forward
-            # transform of the zero padded coefficients through the plan of
-            # the operating point grid (the transform matrix is symmetric),
-            # and the antiholomorphic half by conjugating around the same
-            # transform. the two halves are folded into eta one after the
-            # other through the same output grid.
-            applyffttranspose!(tgrid, reshape(P, wsize), padded, fftplan)
-            tf = reshape(tgrid, :, NLj)
-            @inbounds for i in eachindex(eta)
-                eta[i] = -sintd[i]*tf[i]
-            end
-            @inbounds for i in eachindex(Q)
-                Q[i] = conj(Q[i])
-            end
-            applyffttranspose!(tgrid, reshape(Q, wsize), padded, fftplan)
-            @inbounds for i in eachindex(eta)
-                eta[i] -= sintd[i]*conj(tf[i])
-            end
-            mul!(c, transpose(T), eta)
-
-            # the transpose of the branch flux map, into the real
-            # representation of the augmented state, its real part in
-            # column `col` and its imaginary part in column `ncols + col`.
-            # The outputs depend on the state through the harmonic
-            # coordinates, so this is where the covector is built whether or
-            # not there is a direct current block. The canonical coordinates
-            # of one lead with the harmonic ones, so the covector is already
-            # carried into them, which is the transpose of the scatter the
-            # residual applies going the other way; the voltage rows stay
-            # zero, since no output reads an average voltage directly, only
-            # through the state the block moves.
-            gre = view(G, :, col)
-            gim = view(G, :, ncols + col)
-            fill!(gre, 0)
-            fill!(gim, 0)
-            @inbounds for (jj, branch) in enumerate(junctionbranches)
-                for m in 1:Nmodes
-                    # the covector of the real and of the imaginary part of
-                    # the mode's branch flux
-                    cre = c[2*(m-1)+1, jj]
-                    cim = c[2*(m-1)+2, jj]
-                    for (node, sgn) in branchnodes[branch]
-                        j = (node-1)*Nmodes + m
-                        k = realindexmap[j]
-                        gre[k] += sgn*real(cre)
-                        gim[k] += sgn*imag(cre)
-                        if !isrealmode[(j-1) % nmd + 1]
-                            gre[k+1] += sgn*real(cim)
-                            gim[k+1] += sgn*imag(cim)
-                        end
+    # the sparse triangular solves over the chunk. The inputs are taken in
+    # groups, as many as the covector block holds, and within a group
+    # output by output and input by input.
+    capacity = size(G, 2) ÷ 2
+    Npairs = NPM^2
+    done = 0
+    ncols = min(capacity, Npairs)
+    col = 0
+    for inputs in Iterators.partition(1:NPM, size(phib, 1))
+        # the branch fluxes of the group's forward solutions; a junction's
+        # nodes and signs are the same on every mode grid, the pump's as
+        # the signal's
+        fill!(phib, 0)
+        @inbounds for (j, branch) in enumerate(junctionbranches)
+            for (node, sgn) in branchnodes[branch]
+                for m in 1:Nsignalmodes
+                    row = (node - 1)*Nsignalmodes + m
+                    for (i, b) in enumerate(inputs)
+                        phib[i, m, j] += sgn*phin[row, b]
                     end
                 end
             end
         end
-
-        # through the transposed Jacobian once for the whole chunk
-        Gc = view(G, :, 1:2*ncols)
-        Psic = view(Psi, :, 1:2*ncols)
-        trysolvetranspose!(Psic, cache.factorization, Gc)
-
-        # the sparse inner products with the residual derivatives
-        for (col, pi) in enumerate(chunk)
-            a, b = Tuple(pairs[pi])
-            @inbounds for k in 1:Ncomponents
-                accre = 0.0
-                accim = 0.0
-                for r in nzrange(dFr, k)
-                    row = dFrows[r]
-                    v = dFvals[r]
-                    accre += Psi[row, col]*v
-                    accim += Psi[row, ncols + col]*v
+        Ninputs = length(inputs)
+        for a in 1:NPM
+            # the transpose of the Josephson map applied to the covectors
+            # `lam_a*transpose(phi_b)` of every input `b` of the group at
+            # once, junction by junction from the branch fluxes
+            @inbounds for (j, branch) in enumerate(junctionbranches)
+                for m in 1:Nsignalmodes
+                    z = zero(Complex{Float64})
+                    for (node, sgn) in branchnodes[branch]
+                        z += sgn*phinadjoint[(node - 1)*Nsignalmodes + m, a]
+                    end
+                    lam[m] = weights[j]*z
                 end
-                Ssensitivity[a,b,slots[k]] +=
-                    gamma[a]*beta[b]*complex(accre, accim)
+                fill!(Vj, 0)
+                for m2 in 1:Nsignalmodes, m1 in 1:Nsignalmodes
+                    place = places[m1, m2]
+                    place == 0 && continue
+                    z = lam[m1]
+                    @simd for i in 1:Ninputs
+                        Vj[i, place] = muladd(z, phib[i, m2, j], Vj[i, place])
+                    end
+                end
+                offset = Ngrid*(j - 1)
+                for i in 1:Ninputs, place in 1:Ngrid
+                    V[offset + place, i] = Vj[i, place]
+                end
             end
+
+            for (i, b) in enumerate(inputs)
+                col += 1
+                pairs[col] = (a, b)
+
+                # the transpose of the cos directional derivative: the
+                # forward transform of this input's covector on the full
+                # spectrum through the plan of the operating point grid
+                # (the transform matrix is symmetric), normalized by the
+                # weights
+                copyto!(spectrum, 1, V, length(spectrum)*(i - 1) + 1,
+                    length(spectrum))
+                mul!(tgrid, fftplan, spectrum)
+                @inbounds for t in eachindex(eta)
+                    eta[t] = -sintd[t]*tgrid[t]
+                end
+                mul!(c, transpose(T), eta)
+
+                # the transpose of the branch flux map, into the real
+                # representation of the augmented state, its real part in
+                # column `col` and its imaginary part in column
+                # `ncols + col`. The outputs depend on the state through
+                # the harmonic coordinates, so this is where the covector
+                # is built whether or not there is a direct current block.
+                # The canonical coordinates of one lead with the harmonic
+                # ones, so the covector is already carried into them,
+                # which is the transpose of the scatter the residual
+                # applies going the other way; the voltage rows stay zero,
+                # since no output reads an average voltage directly, only
+                # through the state the block moves.
+                gre = view(G, :, col)
+                gim = view(G, :, ncols + col)
+                fill!(gre, 0)
+                fill!(gim, 0)
+                @inbounds for (jj, branch) in enumerate(junctionbranches)
+                    for m in 1:Nmodes
+                        # the covector of the real and of the imaginary
+                        # part of the mode's branch flux
+                        cre = c[2*(m-1)+1, jj]
+                        cim = c[2*(m-1)+2, jj]
+                        for (node, sgn) in branchnodes[branch]
+                            j = (node-1)*Nmodes + m
+                            k = realindexmap[j]
+                            gre[k] += sgn*real(cre)
+                            gim[k] += sgn*imag(cre)
+                            if !isrealmode[(j-1) % nmd + 1]
+                                gre[k+1] += sgn*real(cim)
+                                gim[k+1] += sgn*imag(cim)
+                            end
+                        end
+                    end
+                end
+                col < ncols && continue
+
+                reversechunk!(Ssensitivity, G, Psi, cache, dFr, slots, gamma,
+                    beta, pairs, ncols)
+                done += ncols
+                col = 0
+                ncols = min(capacity, Npairs - done)
+            end
+        end
+    end
+    return nothing
+end
+
+# The solves of a chunk of `ncols` output and input pairs, `pairs`,
+# through the transposed pump Jacobian, the real parts of their covectors
+# in the first `ncols` columns of `G` and the imaginary parts in the next,
+# and the sparse inner products of the solutions with the residual
+# derivatives, added to the pairs' sensitivities
+function reversechunk!(Ssensitivity, G, Psi, cache, dFr, slots, gamma, beta,
+    pairs, ncols)
+
+    Gc = view(G, :, 1:2*ncols)
+    Psic = view(Psi, :, 1:2*ncols)
+    trysolvetranspose!(Psic, cache.factorization, Gc)
+    dFrows = rowvals(dFr)
+    dFvals = nonzeros(dFr)
+    for col in 1:ncols
+        a, b = pairs[col]
+        @inbounds for k in axes(dFr, 2)
+            accre = 0.0
+            accim = 0.0
+            for r in nzrange(dFr, k)
+                row = dFrows[r]
+                v = dFvals[r]
+                accre += Psi[row, col]*v
+                accim += Psi[row, ncols + col]*v
+            end
+            Ssensitivity[a,b,slots[k]] +=
+                gamma[a]*beta[b]*complex(accre, accim)
         end
     end
     return nothing

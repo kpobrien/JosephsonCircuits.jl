@@ -40,7 +40,27 @@ using Test
         # the linear coefficient is the normalization which makes `L0` the
         # small signal inductance
         @test_throws ArgumentError PolynomialCPR([2.0, 0.0, -1/6])
+        @test_throws ArgumentError PolynomialCPR(ComplexF64[2, 0, -1/6])
         @test_throws ArgumentError PolynomialCPR(Float64[])
+    end
+
+    @testset "the linearization at zero phase has the inductance L0" begin
+        # a slope accepted within the tolerance is held as one, so the
+        # linearization without a pump and the one about a zero pump
+        # solution are both the tank of L0, whose reflection the shunt
+        # admittance gives
+        L, C, R = 1e-9, 1e-12, 5e5
+        w = 1/sqrt(L*C)
+        tank = Circuit([(:p, 1, 0, Port(1; Z0 = R)), (:c, 1, 0, Capacitor(C)),
+            (:n, 1, 0, NonlinearInductor(L, PolynomialCPR([1.001]; atol = 0.002)))])
+        ws = 0.97*w
+        Y = im*(ws*C - 1/(ws*L))
+        zeropump = hbnlsolve((w/2,), (1,), NamedTuple[], tank; keyedarrays = false)
+        for point in (nothing, zeropump)
+            S = only(hblinsolve(ws, tank; nonlinear = point,
+                Nmodulationharmonics = (0,), keyedarrays = false).S)
+            @test S ≈ (1 - R*Y)/(1 + R*Y) rtol = 1e-12
+        end
     end
 
     @testset "a polynomial junction compiles as a junction" begin
@@ -100,7 +120,7 @@ using Test
             [("jj$k", k == 1 ? "2" : "n$(k-1)", k == N ? "0" : "n$k",
                 JosephsonJunction(Lj)) for k in 1:N]))
         run(c) = hbsolve([2*pi*fs], (2*pi*fp,),
-            [(mode = (1,), port = 1, current = ip)], (8,), (16,), c; atol = 1e-14)
+            [(mode = (1,), port = 1, current = ip)], (8,), (16,), c; rtol = 1e-14)
         a = run(explicit)
         gain = abs2(a.linearized.S((0,),1,(0,),1,1))
         @test gain > 2                      # the array is driven into gain
@@ -122,7 +142,7 @@ using Test
         fs, ip = 4.74e9, 0.1e-6
         run(jj) = hbsolve([2*pi*fs], (2*pi*2*4.75e9,),
             [(mode = (1,), port = 1, current = ip)], (8,), (16,), jpa(jj);
-            atol = 1e-14, threewavemixing = true)
+            rtol = 1e-14, threewavemixing = true)
         snail = run(NonlinearInductor(L0, PolynomialCPR([1.0, 0.3, -1/6])))
         junction = run(JosephsonJunction(L0))
         @test abs2(snail.linearized.S((0,),1,(0,),1,1)) > 3
@@ -149,6 +169,26 @@ using Test
             Dict{Symbol,Float64}(); keyedarrays = false)
         @test maximum(abs, mixed.nodeflux .- both.nodeflux) <
             1e-9*maximum(abs, both.nodeflux)
+    end
+
+    @testset "a relation is oriented by the order of its terminals" begin
+        # the current f(φ) runs through the element from its first terminal
+        # to its second: with f = φ + 0.2φ^2 and half the current scale into
+        # node 1, written (1, 0) the static phase solves φ + 0.2φ^2 = 1/2,
+        # and written (0, 1) φ - 0.2φ^2 = 1/2, in harmonic balance and in
+        # the transient, which rings down to it through the port
+        closed = Dict((1, 0) => (sqrt(1.4) - 1)/0.4, (0, 1) => (1 - sqrt(0.6))/0.4)
+        for nodes in ((1, 0), (0, 1))
+            c = Circuit([(:p, 1, 0, Port(1)),
+                (:ib, 0, 1, CurrentSource(0.5*JC.phi0/L0)),
+                (:lk, nodes..., NonlinearInductor(L0, PolynomialCPR([1.0, 0.2]))),
+                (:c, 1, 0, Capacitor(1e-12))])
+            hb = hbnlsolve((2pi*5e9,), (1,), [], c; dc = true, rtol = 1e-12,
+                keyedarrays = false)
+            @test real(hb.nodeflux[findfirst(==((0,)), hb.modes)]) ≈ closed[nodes] rtol = 1e-9
+            s = transientsolve(transientproblem(c), (0.0, 3e-9); dt = 2e-12)
+            @test Array(s.finalflux)[1] ≈ closed[nodes] rtol = 1e-6
+        end
     end
 
     @testset "the second and third derivatives of the problem" begin
@@ -193,7 +233,7 @@ using Test
                 ("lj","2","0",NonlinearInductor(L0,
                     PolynomialCPR([1.0, 0.0, -1/6, 0.0, 1/120]))),
                 ("c2","2","0",Capacitor(1e-12))]);
-            atol = 1e-14, keyedarrays = false, kw...)
+            rtol = 1e-14, keyedarrays = false, kw...)
         s = run(Cc; returnSsensitivity = true, sensitivitynames = ["c1"])
         @test size(s.linearized.Ssensitivity, 3) == 1
         dS = s.linearized.Ssensitivity[1, 1, 1]
@@ -229,7 +269,7 @@ using Test
             expected = 2im*2*pi*fp*JC.phi0*hb.nodeflux[k]
             sol = transientsolve(transientproblem(c;
                 sources = [TransientSource(1, pump)]), (0.0, 60e-9);
-                dt = 4e-12, method = GaussLegendre())
+                dt = 4e-12)
             got = transientdemodulate(sol, 1, 2pi*fp; quantity = :voltage, window)
             @test got ≈ expected rtol=1e-4
         end
@@ -247,14 +287,14 @@ using Test
         prob = transientproblem(jpa(NonlinearInductor(L, cpr));
             sources = [TransientSource(1, drive)])
         rec = transientsolve(prob, (0.0, T); dt, record = :phases,
-            method = GaussLegendre(), rtol = 1e-12)
+            rtol = 1e-12)
         currents = [probe(t, 1.0) for _ in 1:1, t in rec.times]
         tg = transienttangent(rec, currents)
         eps = 1e-3
         shifted(s) = transientproblem(prob; sources = [TransientSource(1,
             let s = s; t -> drive(t) + s*eps*probe(t, 1.0); end)])
-        sp = transientsolve(shifted(1), (0.0, T); dt, method = GaussLegendre(), rtol = 1e-12)
-        sm = transientsolve(shifted(-1), (0.0, T); dt, method = GaussLegendre(), rtol = 1e-12)
+        sp = transientsolve(shifted(1), (0.0, T); dt, rtol = 1e-12)
+        sm = transientsolve(shifted(-1), (0.0, T); dt, rtol = 1e-12)
         @test tg.outgoing ≈ (sp.outgoing .- sm.outgoing)./(2*eps) rtol=1e-5
         # the adjoint contracts the same responses as the tangent
         weights = [cospi(2*1.7e9*t) for _ in 1:1, t in rec.times]
@@ -263,15 +303,15 @@ using Test
         # a batch of two conditions equals its members
         half = transientproblem(prob; sources = [TransientSource(1, t -> drive(t)/2)])
         b = transientsolve([prob, half], (0.0, T); dt, record = :phases,
-            method = GaussLegendre(), rtol = 1e-12)
+            rtol = 1e-12)
         @test b[1].outgoing ≈ rec.outgoing rtol=1e-10
         @test transienttangent(b, currents).outgoing[:, :, 1] ≈ tg.outgoing rtol=1e-9
     end
 
-    @testset "the transient's projected constraint and noise" begin
+    @testset "the transient's algebraic constraint and noise" begin
         # a junction alone across an unterminated port is an algebraic
-        # constraint, which the Gauss-Legendre rule projects onto: the
-        # projection evaluates the relation of its own junctions
+        # constraint, which every stage holds with the relation of its own
+        # junctions
         L, w, a = 1e-9, 2*pi*1e9, 0.2
         p = transientproblem(Circuit([("p","1","0",Port(1; termination = nothing)),
             ("lj","1","0",NonlinearInductor(L, PolynomialCPR([1.0, 0.0, -1/6])))]);
@@ -279,7 +319,7 @@ using Test
         @test p.inertialess == [[1]] && p.algebraic == [[1]]
         # the flux solves the constraint `f(phi) = L*I(t)/phi0` at every
         # time, which for this relation is a cubic in the phase
-        s = transientsolve(p, (0.0, 1e-9); dt = 1e-9/80, method = GaussLegendre(),
+        s = transientsolve(p, (0.0, 1e-9); dt = 1e-9/80,
             record = :states, rtol = 1e-12, atol = 1e-13)
         phi = vec(s.flux)
         drive = [a*(1 - cos(w*t)) for t in s.times]
@@ -289,7 +329,7 @@ using Test
         rest = transientproblem(jpa(
             NonlinearInductor(L, PolynomialCPR([1.0, 0.0, -1/6, 0.0, 1/120]))))
         nsol = transientsolve(rest, (0.0, 1e-9 - 2e-12); dt = 2e-12,
-            record = :phases, method = GaussLegendre())
+            record = :phases)
         plan = transientquantumplan(nsol, nsol.times, [2pi*4/1e-9])
         noise = transientnoise(nsol, plan; frequencies = 2pi .* [3/1e-9, 4/1e-9],
             weights = [2pi*1e9, 2pi*1e9], inputs = plan)

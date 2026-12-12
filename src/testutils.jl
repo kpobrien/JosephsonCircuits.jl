@@ -146,10 +146,23 @@ compare(x::AbstractArray{Float64},y::AbstractArray{Float64}) = comparearray(x,y)
 
 compare(x::JosephsonCircuits.AbstractSparseVector,y::JosephsonCircuits.AbstractSparseVector) = compare(x.nzval,y.nzval) && compare(x.nzind,y.nzind)
 compare(x::JosephsonCircuits.HB,y::JosephsonCircuits.HB) = comparestruct(x,y)
-compare(x::JosephsonCircuits.NonlinearHB,y::JosephsonCircuits.NonlinearHB) = comparestruct(x,y)
+# a solution's circuit is compared by its equations (see
+# `checkoperatingpoint`), so that a circuit written in names and one written
+# in the numbers they stand for hold the same solution
+function compare(x::JosephsonCircuits.NonlinearHB,y::JosephsonCircuits.NonlinearHB)
+    out = true
+    for f in fieldnames(JosephsonCircuits.NonlinearHB)
+        a, b = getfield(x, f), getfield(y, f)
+        f === :equationhashes && continue
+        out &= f === :circuit ? isnothing(JosephsonCircuits.equationsdifference(
+            a, x.equationhashes, b)) : compare(a, b)
+    end
+    return out
+end
 # the solver diagnostics depend on the solver method and the iteration
 # counts, so two solutions with different diagnostics still compare equal
 compare(x::JosephsonCircuits.SolverInfo,y::JosephsonCircuits.SolverInfo) = true
+compare(x::JosephsonCircuits.RefinementInfo,y::JosephsonCircuits.RefinementInfo) = true
 compare(x::JosephsonCircuits.LinearizedHB,y::JosephsonCircuits.LinearizedHB) = comparestruct(x,y)
 compare(x::JosephsonCircuits.CircuitMatrices,y::JosephsonCircuits.CircuitMatrices) = comparestruct(x,y)
 compare(x::JosephsonCircuits.CompiledCircuit,y::JosephsonCircuits.CompiledCircuit) = comparestruct(x,y)

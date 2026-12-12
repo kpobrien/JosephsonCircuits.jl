@@ -35,16 +35,18 @@ terminverts(kind::Integer) = kind != TERM_CAPACITANCE
 
 """
     CircuitMatrices(Cnm::SparseMatrixCSC, Gnm::SparseMatrixCSC, Lb::SparseVector,
-        Ljb::SparseVector, Ljbm::SparseVector, Mb::SparseMatrixCSC,
-        invLnm::SparseMatrixCSC, Rbnm::SparseMatrixCSC{Int, Int},
+        Ljb::SparseVector, Ljbm::SparseVector, Lc::SparseMatrixCSC,
+        coupledbranches::Vector{Int}, invLnm::SparseMatrixCSC,
+        Rbnm::SparseMatrixCSC{Int, Int},
         portindices::Vector{Int}, portnumbers::Vector{Int},
         portimpedances::Vector, portenvironmentindices::Vector{Int}, Lmean,
         vvn)
 
 The matrices of a compiled circuit at a given mode count: the capacitance,
 conductance and inverse inductance matrices in the node basis, the
-inductance vectors in the branch basis, the mutual inductance matrix, the
-incidence matrix, the port data, and the resolved component values. Built
+inductance vectors in the branch basis, the inductance matrix of the
+mutually coupled inductors, the incidence matrix, the port data, and the
+resolved component values. Built
 by [`numericmatrices`](@ref) and [`symbolicmatrices`](@ref).
 
 # Fields
@@ -52,15 +54,22 @@ by [`numericmatrices`](@ref) and [`symbolicmatrices`](@ref).
     element duplicated along the diagonal Nmodes times.
 - `Gnm`: the conductance matrix in the node basis with each
     element duplicated along the diagonal Nmodes times.
-- `Lb`: vector of branch linear inductances.
+- `Lb`: vector of branch linear inductances, the inductors of a branch
+    combined in parallel as if none were coupled.
 - `Ljb`: vector of branch Josephson junction inductances.
 - `Ljbm`: vector of branch Josephson junction inductances with
     each element duplicated Nmodes times.
-- `Mb`: the mutual inductance matrix in the branch basis.
+- `Lc`: the inductance matrix of the mutually coupled inductors, a row for
+    each inductor a coupling names: its inductance on the diagonal and its
+    mutual inductances off it, in the orientation of the branches.
+- `coupledbranches`: the branch each coupled inductor is on, in the order
+    of the rows of `Lc`. A branch appears once for each coupled inductor
+    on it.
 - `invLnm`: the inverse inductance matrix in the node basis, with each
-    element duplicated along the diagonal Nmodes times. It excludes the
-    mutually coupled inductor branches, which the solvers represent with
-    auxiliary branch current variables (see circuit/mna.jl).
+    element duplicated along the diagonal Nmodes times. It holds every
+    inductor apart from the mutually coupled ones, which the solvers
+    represent with auxiliary current variables (see circuit/mna.jl); an
+    inductor between the nodes of a coupled one is held here.
 - `Rbnm::SparseMatrixCSC{Int, Int}`: incidence matrix to convert between the
     node and branch bases.
 - `portindices::Vector{Int}`: vector of indices at which ports occur.
@@ -87,7 +96,8 @@ struct CircuitMatrices{TC,TG,TLb,TLj,TLjm,TM,TiL,TLmean}
     Lb::TLb
     Ljb::TLj
     Ljbm::TLjm
-    Mb::TM
+    Lc::TM
+    coupledbranches::Vector{Int}
     invLnm::TiL
     Rbnm::SparseMatrixCSC{Int, Int}
     portindices::Vector{Int}
@@ -102,13 +112,14 @@ end
 # the flat value table is stored as `Vector{Any}` whatever it was built as,
 # so that the matrices of a circuit have one type per element type of the
 # assembled groups rather than one per way the table was typed
-function CircuitMatrices(Cnm, Gnm, Lb, Ljb, Ljbm, Mb, invLnm,
+function CircuitMatrices(Cnm, Gnm, Lb, Ljb, Ljbm, Lc,
+        coupledbranches::Vector{Int}, invLnm,
         Rbnm::SparseMatrixCSC{Int,Int}, portindices::Vector{Int},
         portnumbers::Vector{Int}, portimpedances::Vector,
         portenvironmentindices::Vector{Int}, Lmean, vvn::AbstractVector,
         frequencydependent = nothing)
-    return CircuitMatrices(Cnm, Gnm, Lb, Ljb, Ljbm, Mb, invLnm, Rbnm,
-        portindices, portnumbers, portimpedances, portenvironmentindices,
+    return CircuitMatrices(Cnm, Gnm, Lb, Ljb, Ljbm, Lc, coupledbranches,
+        invLnm, Rbnm, portindices, portnumbers, portimpedances, portenvironmentindices,
         Lmean, Vector{Any}(vvn), frequencydependent)
 end
 
@@ -118,9 +129,9 @@ end
 
 The [`CircuitMatrices`](@ref) of a circuit with its component values left
 symbolic, so that the capacitance and inverse inductance matrices can be
-inspected as expressions. The mutually coupled inductor branches are
-excluded from the inverse inductance matrix and represented by auxiliary
-branch currents instead (see circuit/mna.jl), so no symbolic linear solve is
+inspected as expressions. The mutually coupled inductors are
+excluded from the inverse inductance matrix and represented by their
+currents instead (see circuit/mna.jl), so no symbolic linear solve is
 needed. The expressions are those of Symbolics, which is loaded for them
 (`using Symbolics`): a value written as a name is the variable of that
 name, and one written as a Symbolics value is itself.
@@ -202,7 +213,7 @@ circuitdefs = Dict(:Lj => 1000.0e-12, :Cc => 100.0e-15, :Cj => 1000.0e-15, :Rlef
 JosephsonCircuits.testshow(stdout,numericmatrices(circuit,circuitdefs))
 
 # output
-JosephsonCircuits.CircuitMatrices(sparse([1, 2, 1, 2], [1, 1, 2, 2], [1.0e-13, -1.0e-13, -1.0e-13, 1.1e-12], 2, 2), sparse([1], [1], [0.02], 2, 2), sparsevec(Int64[], Float64[], 2), sparsevec([2], [1.0e-9], 2), sparsevec([2], [1.0e-9], 2), sparse(Int64[], Int64[], Float64[], 2, 2), sparse(Int64[], Int64[], Float64[], 2, 2), sparse([1, 2], [1, 2], [1, 1], 2, 2), [1], [1], [50.0], [2], 1.0e-9, Any[50.0, 50.0, 1.0e-8, 1.0e-13, 1.0e-9, 1.0e-12], nothing)
+JosephsonCircuits.CircuitMatrices(sparse([1, 2, 1, 2], [1, 1, 2, 2], [1.0e-13, -1.0e-13, -1.0e-13, 1.1e-12], 2, 2), sparse([1], [1], [0.02], 2, 2), sparsevec(Int64[], Float64[], 2), sparsevec([2], [1.0e-9], 2), sparsevec([2], [1.0e-9], 2), sparse(Int64[], Int64[], Float64[], 0, 0), Int64[], sparse(Int64[], Int64[], Float64[], 2, 2), sparse([1, 2], [1, 2], [1, 1], 2, 2), [1], [1], [50.0], [2], 1.0e-9, Any[50.0, 50.0, 1.0e-8, 1.0e-13, 1.0e-9, 1.0e-12], nothing)
 ```
 ```jldoctest
 circuit = Circuit(
@@ -220,7 +231,7 @@ psc = JosephsonCircuits.compile(circuit)
 JosephsonCircuits.testshow(stdout,numericmatrices(psc, circuitdefs))
 
 # output
-JosephsonCircuits.CircuitMatrices(sparse([1, 2, 1, 2], [1, 1, 2, 2], [1.0e-13, -1.0e-13, -1.0e-13, 1.1e-12], 2, 2), sparse([1], [1], [0.02], 2, 2), sparsevec(Int64[], Float64[], 2), sparsevec([2], [1.0e-9], 2), sparsevec([2], [1.0e-9], 2), sparse(Int64[], Int64[], Float64[], 2, 2), sparse(Int64[], Int64[], Float64[], 2, 2), sparse([1, 2], [1, 2], [1, 1], 2, 2), [1], [1], [50.0], [2], 1.0e-9, Any[50.0, 50.0, 1.0e-8, 1.0e-13, 1.0e-9, 1.0e-12], nothing)
+JosephsonCircuits.CircuitMatrices(sparse([1, 2, 1, 2], [1, 1, 2, 2], [1.0e-13, -1.0e-13, -1.0e-13, 1.1e-12], 2, 2), sparse([1], [1], [0.02], 2, 2), sparsevec(Int64[], Float64[], 2), sparsevec([2], [1.0e-9], 2), sparsevec([2], [1.0e-9], 2), sparse(Int64[], Int64[], Float64[], 0, 0), Int64[], sparse(Int64[], Int64[], Float64[], 2, 2), sparse([1, 2], [1, 2], [1, 1], 2, 2), [1], [1], [50.0], [2], 1.0e-9, Any[50.0, 50.0, 1.0e-8, 1.0e-13, 1.0e-9, 1.0e-12], nothing)
 ```
 """
 function numericmatrices(circuit::CompilableCircuit,
@@ -261,18 +272,23 @@ solvers evaluate as plain `sin` and `cos`.
 
 `junctioncprs` is keyed by the flat component index, as it is on a
 [`CompiledCircuit`](@ref); a junction is placed by the branch its two
-nodes make, the same way the assembly places its inductance.
+nodes make, the same way the assembly places its inductance. The phase of
+a branch is that of its higher node against its lower (see
+[`circuittopology`](@ref)), so a relation written from the lower node to
+the higher is reversed onto its branch, `-f(-φ)`.
 """
 function calcjunctionrelations(componenttypes::Vector{Symbol},
         nodeindices::Matrix{Int}, junctioncprs::AbstractDict,
         edge2indexdict::Dict, Ljb::SparseVector)
     isempty(junctioncprs) && return nothing
-    # the relation of each branch which holds a junction
+    # the relation of each branch which holds a junction, along the branch
     bycpr = Dict{Int,Any}()
     for (i, type) in enumerate(componenttypes)
         type === :Lj || continue
-        b = edge2indexdict[(nodeindices[1,i], nodeindices[2,i])]
-        bycpr[b] = get(junctioncprs, i, nothing)
+        n1, n2 = nodeindices[1,i], nodeindices[2,i]
+        cpr = get(junctioncprs, i, nothing)
+        bycpr[edge2indexdict[(n1, n2)]] =
+            isnothing(cpr) || n1 > n2 ? cpr : reversedcpr(cpr)
     end
     return junctionrelations([get(bycpr, b, nothing) for b in Ljb.nzind])
 end

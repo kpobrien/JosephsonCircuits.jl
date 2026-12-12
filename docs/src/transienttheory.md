@@ -4,7 +4,10 @@ The transient solver integrates the same circuit equations used by
 harmonic balance. Its tangent and adjoint differentiate the recorded
 discrete trajectory. The [usage guide](transient.md) covers simulation
 choices; the [noise guide](transientnoise.md) explains temporal modes and
-physical baths.
+physical baths. The problem is compiled by the harmonic balance compiler at
+one mode, and each step's Jacobian is filled by harmonic balance's
+real-Jacobian plan with the step's linear term and factorized by the same
+KLU or cuDSS interfaces.
 
 ## The equations
 
@@ -34,7 +37,7 @@ The row scaling is equivalent to multiplying physical current balance by
 the circuit and kept fixed across steps and continuations. Auxiliary
 currents use scale `Lscale*i/φ₀`.
 
-Mutually coupled inductors retain branch currents, avoiding inversion of a
+Mutually coupled inductors retain their currents, avoiding inversion of a
 nearly singular inductance matrix. Gauge rows fix undetermined static flux
 offsets. Scattering port currents and rational-block or line states extend
 the equations as described below.
@@ -57,67 +60,91 @@ of its terminals alone would suggest otherwise. The solver derives the
 constraint directions from the rate equations, rather than guessing their
 rank from connectivity.
 
-The initial state must satisfy these constraints. For a flux constraint,
-the initial rate must also satisfy its differentiated equation. Full
-nominal order applies to differential variables; algebraic output rates
-can have lower order and need their own convergence checks.
+The initial state must satisfy these constraints. The rate along a flux
+constraint enters no equation and is not checked. Full nominal order
+applies to differential variables; such a rate is of lower order and
+needs its own convergence check where it is reported.
 
-## The stepping rules
+## The stepping rule
 
-The solver supports trapezoidal integration, two-stage Gauss–Legendre
-collocation, and backward Euler. Their nominal differential orders are
-two, four, and one. Trapezoidal and Gauss–Legendre preserve linear
-lossless oscillations without numerical damping; backward Euler damps
-them. Symplecticity of Gauss collocation applies to the unconstrained
-Hamiltonian problem, not automatically to every projected circuit DAE.
+The solver steps by three-stage Lobatto IIIA collocation, of order four
+on the differential variables. Its first stage is the state at the start
+of the step and its last the end, so two stages are solved per step, and
+the endpoint, flux and rate, is the last stage: every equation of the
+circuit, the algebraic ones included, holds at every reported time. Its
+stability function is the (2,2) Padé approximant of the exponential, so
+the rule is A-stable without numerical damping: a resolved lossless
+oscillation keeps its amplitude, its frequency is warped by
+`(ω h)^4/720`, and a step's multiplier has a modulus above one exactly
+where the mode grows. It is not L-stable: a mode the step does not
+resolve is carried rather than damped.
 
 ### Solve for increments
 
-A trapezoidal step solves for `d=x_{n+1}-x_n`:
-
-```math
-\left[\frac{4}{h^2}\widetilde C+
-\frac{2}{h}\widetilde G+\widetilde K\right]d
-+j(x_n+d)=r_n.
-```
-
-The right-hand side contains the sources, the previous rate, and the old
-stiffness and nonlinear-current contributions. Formulating the step in
-increments avoids a large term proportional to `C*x_n` when flux
-accumulates without contributing to capacitor current. The residual
-tolerance then scales with the currents being balanced.
+A step solves for the stage increments `d_i=X_i-x_n` rather than the
+stage states. Formulating the step in increments avoids a large term
+proportional to `C*x_n` when flux accumulates without contributing to
+capacitor current. The residual tolerance then scales with the currents
+being balanced.
 
 Newton reuses a factorization while corrections reduce the residual
 sufficiently. It refreshes when the contraction deteriorates. A linear
 circuit can reuse one factorization; nonlinear circuits refresh according
-to their trajectory. A failed step throws rather than silently continuing.
+to their trajectory. A rejected correction is retried once on a fresh
+factorization at its base point, then halved by an Armijo line search,
+per condition. A failed step throws rather than silently continuing.
 
-### Gauss–Legendre stages
+### Lobatto IIIA stages
 
-The two-stage tableau and nodes are
+The nodes are `c = (0, 1/2, 1)`. With `A` the block of the tableau of
+the two implicit stages and `α` their column on the first,
 
 ```math
-A=\begin{pmatrix}
-1/4&1/4-\sqrt3/6\\
-1/4+\sqrt3/6&1/4
-\end{pmatrix},\qquad
-c=\begin{pmatrix}1/2-\sqrt3/6\\1/2+\sqrt3/6\end{pmatrix}.
+A=\begin{pmatrix}1/3&-1/24\\2/3&1/6\end{pmatrix},\qquad
+\alpha=\begin{pmatrix}5/24\\1/6\end{pmatrix},
 ```
 
-With step size `h`, stage increments `d_i`, and initial rate `v_n`, the
-scaled lumped stage equations are
+the stage rates and accelerations are `V = A^{-1}d/h - r v_n` and
+`a = A^{-2}d/h^2 - w v_n/h - r a_n`, with `r = A^{-1}α = (1/2, -1)` and
+`w = A^{-2}α + A^{-1}\mathbf 1`. With step size `h` and stage increments
+`d_i`, the scaled lumped stage equations are
 
 ```math
 \sum_l\frac{(A^{-2})_{il}}{h^2}\widetilde C d_l+
 \sum_l\frac{(A^{-1})_{il}}{h}\widetilde G d_l+
 \widetilde K(x_n+d_i)+j(x_n+d_i)
-=b(t_n+c_i h)+\frac{(A^{-1}\mathbf1)_i}{h}\widetilde C v_n.
+=b(t_n+c_i h)+\frac{w_i}{h}\widetilde C v_n
++r_i\left(\widetilde C a_n+\widetilde G v_n\right).
 ```
 
-The **inverse** tableau has eigenvalues `μ=3±i√3`; `A` itself has
-eigenvalues `1/4±i√3/12`. Freezing the junction stiffness at the mean of
-the two stages decouples the approximate Newton operator into a complex
-system and its conjugate:
+The capacitive current at the start, `C a_n`, is carried from the last
+stage of the previous step, a product with the capacitance and so in its
+range: a row without capacitance carries nothing from one step to the
+next. At the first step it is formed from the equations at the start.
+
+A group of nodes which capacitors tie to each other and none ties to
+ground is in the null space of the capacitance too: the sum of its
+equations holds no rate, the start must satisfy it, and its capacitive
+current carries no mean. Whether a group is such a one is read from the
+circuit's capacitors, not from the size of the matrix' entries: a
+capacitor to ground, however small, gives the group inertia, and its
+rate then follows that capacitance. A step's matrix, `α C + β G + K`
+with `α` of order `1/h²` and `β` of order `1/h`, holds what moves such a
+group as a whole, its capacitance, conductance and stiffness to ground
+and to the rest of the circuit over the step, as the difference of the
+entries of the elements among its nodes, so [`transientsolve`](@ref)
+refuses a step whose matrix keeps less than the square root of the
+rounding of those entries for a group, where less than half the digits
+of that difference remain. The verdict depends on the step: a group
+whose weak capacitance a conductance holds over a long step can be
+refused at a short one, where the capacitances dominate. Above the
+refusal a step's residual still stops on the rounding of the entries
+among the nodes, which for a group held by the part `r` is of the order
+of `eps/r` at each step.
+
+`A^{-1}` has eigenvalues `μ=3±i√3`. Freezing the junction stiffness at
+the mean of the two stages decouples the approximate Newton operator
+into a complex system and its conjugate:
 
 ```math
 (\mu/h)^2\widetilde C+(\mu/h)\widetilde G+
@@ -129,11 +156,12 @@ the true stage residual, so the frozen stiffness is an iteration device,
 not a replacement for the nonlinear equations. It is refreshed when
 corrections no longer contract adequately.
 
-The endpoint is obtained from the collocation polynomial, then projected
-where constraints require it. The next step extrapolates the polynomial
-for its predictor. Tolerances are checked per equation and per condition,
-including a roundoff floor based on the magnitudes of the balanced terms.
-A small row is not judged solely against the largest drive elsewhere.
+The endpoint is the last stage: `x_{n+1} = x_n + d_2` and
+`v_{n+1} = (A^{-1}d)_2/h - r_2 v_n`. The next step extrapolates the
+collocation polynomial for its predictor. Tolerances are checked per
+equation and per condition, including a roundoff floor based on the
+magnitudes of the balanced terms. A small row is not judged solely
+against the largest drive elsewhere.
 
 ### Source values at stages
 
@@ -143,34 +171,60 @@ when enough points exist, or a line on very short records. Inputs supplied
 at both grid and stage times use those values directly. Pulsed gain and
 noise use this form to preserve probe support and sinusoidal phase.
 
-### The projection of the endpoint
+### Algebraic variables
 
-A collocation endpoint need not exactly satisfy a nonlinear algebraic
-constraint. The solver projects it to the roundoff of the terms in that
-constraint. Trapezoidal and backward Euler endpoints are also projected
-where their Newton tolerance leaves a constraint residual.
-
-Let `Z_R` span constrained state directions and `Z_L^T` select the
-corresponding constraint equations. A block can make the operator
-unsymmetric, so these are not interchangeable. The correction `Z_R*α`
-solves
+The stage equations contain every equation of the circuit, so the
+algebraic variables are unknowns of the step as the fluxes are: a flux
+along a direction without capacitance or conductance satisfies its
+constraint at every stage, a rate along a resistive direction and a
+block's port current satisfy their equations there, and the endpoint,
+the last stage, inherits all of them. Nothing is projected after the
+step. The rate along a direction with neither capacitance nor
+conductance enters no equation, and the rule's own endpoint rate would
+carry it from step to step with a multiplier of one, and with it an
+inconsistent start, the Newton tolerance and the rounding of every step.
+The endpoint takes it from the fluxes instead, the derivative at the end
+of the step of the cubic through the flux at the start of the last
+step, at this step's start and at its two stages,
 
 ```math
-Z_L^T[\widetilde K(x+Z_R\alpha)+j(x+Z_R\alpha)-b]=0,
+v_{n+1}=\frac{1}{h}\left(\tfrac16 d^{(n-1)}_2-\tfrac{16}{3}d_1+\tfrac72 d_2\right),
 ```
 
-with the small Newton matrix
-`Z_L^T*(K̃+J')*Z_R`. Linear invariants that the steps already preserve need
-no repeated nonlinear correction. Index-one rates and block currents are
-read from the rate equations on their determined range.
+with `d^{(n-1)}_2 = x_n - x_{n-1}` recovered from the predictor the step
+carries; the first step takes the quadratic, `(3d_2-4d_1)/h`. It is
+third order, and nothing along these directions passes from one step to
+the next. The tangent and the adjoint differentiate it. A direction a
+transmission line's port reaches is the exception: the line's waves read
+its rate, which stays the rule's carried endpoint rate, with the Newton
+tolerance of every step in it.
 
-For other algebraic directions, reported rates come from differentiated
-constraints. The source derivative is evaluated by a small central
-difference. Where a block couples its moving internal state into the
-constraint, Gauss–Legendre reads the projected-direction rate from the
-cubic through the initial state, two stages, and endpoint. Its rate
-accuracy is third order in that case. Tangent and adjoint calculations
-differentiate the projection and rate-reading operations as well.
+A perfect coupling, `|k| = 1`, makes the inductance matrix `L_c` of its
+group singular, with null vectors `w`: the fluxes obey
+`w^T R_c φ = 0`, and the current along `w` is the constraint's
+multiplier, an unknown of the stage equations like the other currents.
+Every stage holds the constraint on the fluxes; the rate and the
+acceleration of one node per constraint, which the step would carry
+with a multiplier of one, are read from the others', the constraint
+differentiated, so that nothing along the constraint grows out of its
+rounding. A group is judged singular on its unit diagonal scale at
+sixteen roundings of its largest row sum, the rounding a perfect
+coupling's entries carry.
+
+The start is the first stage, so an initial state must meet the
+algebraic equations itself. The flux is projected onto the constraints
+that a junction or a source touches where a harmonic balance orbit
+supplies the start; otherwise an inconsistent start is refused.
+
+### Fast modes and abrupt drives
+
+Without damping, a mode the step does not resolve, of a leakage
+inductance or of a capacitance small beside the circuit's, keeps
+whatever amplitude it is given. A drive that switches on abruptly
+excites every fast mode of the circuit: ramp the drive over several
+steps, or choose a step that resolves the edge. A transformer coupled
+to the precision of the design is exact with `k = ±1`, which removes
+its leakage mode.
 
 ## Scattering blocks
 
@@ -189,22 +243,23 @@ can be unsymmetric, so adjoints use transposed solves.
 ### Rational internal states
 
 For `S(s)=D+C_b*(sI-A_b)^(-1)*B_b`, denote internal states by `z` and the
-incident waves at the two stages by `U`. Their stage values satisfy
+incident waves at the two implicit stages by `U` and at the start by
+`u_n`. Their stage values satisfy
 
 ```math
-Z=Z_z z_n+Z_u U,\qquad
-Z_z=(I-hA\otimes A_b)^{-1}(\mathbf1\otimes I),\qquad
-Z_u=(I-hA\otimes A_b)^{-1}(hA\otimes B_b).
+Z=Z_z z_n+Z_u U+Z_0 u_n,\qquad
+M=I-hA\otimes A_b,
 ```
-
-The outgoing stages are `(I₂⊗D)U+(I₂⊗C_b)Z`. The Gauss weights are one
-half, giving
 
 ```math
-z_{n+1}=E_z z_n+E_u U,\qquad
-E_z=I+\frac h2(A_b,A_b)Z_z,\qquad
-E_u=\frac h2[(A_b,A_b)Z_u+(B_b,B_b)].
+Z_z=M^{-1}(\mathbf1\otimes I+h\alpha\otimes A_b),\qquad
+Z_u=M^{-1}(hA\otimes B_b),\qquad
+Z_0=M^{-1}(h\alpha\otimes B_b).
 ```
+
+The outgoing stages are `(I₂⊗D)U+(I₂⊗C_b)Z`. The state at the end is
+the last stage's, `z_{n+1}=E_z z_n+E_u U+E_0 u_n`, the last block row of
+the stage algebra.
 
 These are algebraic eliminations of the discrete block stages, not a
 separate time integrator. In the complex stage basis the frozen operator
@@ -264,9 +319,11 @@ initialization, not just a delay applied to the final port trace.
 
 The fitter uses common poles across scattering entries. Relaxed vector
 fitting relocates them through a shared least-squares problem, then fits
-residues and the direct term. Per-entry QR reductions eliminate local
-unknowns before the shared solve, avoiding a dense matrix spanning every
-entry and sample. See [Gustavsen and Semlyen, Gustavsen, and Deschrijver et al.](numerical-references.md#Rational-fitting).
+residues and the direct term. The relocation runs on the singular
+components of the samples, found by a randomized range finder, or on the
+entries when the samples are weighted. A QR of each column eliminates its
+own residues before the shared solve, so nothing spanning every entry and
+sample is formed. See [Gustavsen and Semlyen, Gustavsen, and Deschrijver et al.](numerical-references.md#Rational-fitting).
 
 Pole pruning and merging are accepted only when the refitted response
 stays within the allowed error. A state-space realization uses the ranks
@@ -319,10 +376,11 @@ independent circuit model.
 ## The tangent and the adjoint
 
 The tangent differentiates the stage equations about the recorded
-junction phases, including block states, line interpolation, endpoint
-projection, and output feedthrough. Each step's differentiated stage
-equations, the real matrix of both stages, each at its own recorded
-junction stiffness, are factorized at the step and solved directly.
+junction phases, including block states, line interpolation, and output
+feedthrough. Each step's differentiated stage equations, the real matrix
+of both stages, each at its own recorded junction stiffness, are
+factorized at the step and solved directly: the derivative of the steps
+the solve took, exact to roundoff.
 
 The adjoint applies the transposes of the same operations in reverse time.
 Its initial-state derivatives include flux, rate, block states, and line
@@ -343,10 +401,9 @@ to physical noise sources. Contracting them with sinusoidal bath
 quadratures gives covariance and commutator contributions. A stationary
 initial term includes fluctuations already stored at the start.
 
-For trapezoidal and backward Euler, the stationary operator uses discrete
-rates `i*(2/h)*tan(w*h/2)` and `(1-exp(-i*w*h))/h` respectively.
-Gauss–Legendre uses the continuous stationary response. At resolved
-frequencies its rate mismatch is fourth order, but near Nyquist the
+The stationary operator uses the continuous stationary response. At
+resolved frequencies its mismatch with the rule's own response is fourth
+order, but near Nyquist the
 continuous and discrete responses can differ substantially. This is why
 cutoff, grid spacing, and time step require separate convergence checks.
 
@@ -359,7 +416,7 @@ joint frequency ladders; see [implementation notes](implementation.md#Pumped-blo
 
 See [performance](performance.md#GPU-execution) for the user-facing
 choices and [implementation notes](implementation.md#Device-execution)
-for kernels, synchronization, and host-assisted projection.
+for kernels and synchronization.
 
 ## Validation
 
@@ -370,5 +427,5 @@ products. WRspice comparisons are documented in the
 [JPA recipe](recipes/transient-wrspice.md). GPU tests compare the device
 paths with their CPU counterparts.
 
-See [numerical references](numerical-references.md) for Gauss collocation,
+See [numerical references](numerical-references.md) for Lobatto collocation,
 vector fitting, norm calculations, and traveling-wave formulations.

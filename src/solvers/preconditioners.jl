@@ -29,8 +29,8 @@ when it is a bare in-place product.
 The Krylov solvers of this package apply the Jacobian through `mul!`, which
 is the interface every external linear algebra package in the ecosystem
 consumes. Normalizing here means a `JacobianOperator` can be handed
-straight through with no wrapper, while the older closure form keeps
-working.
+straight through with no wrapper, and a bare in-place product works as
+well.
 """
 asoperator(f::Function, n::Integer) = FunctionOperator(f, Int(n))
 asoperator(A, ::Integer) = A
@@ -68,22 +68,19 @@ inverted cheaply, and must implement two methods:
 
 The Jacobian itself is never required, only its approximation, so the nonlinear
 solve stays matrix-free. See [`ModeCouplingPreconditioner`](@ref) for the harmonic balance Jacobian with
-its mode coupling restricted, and [`FloquetPreconditioner`](@ref) for that
-wrapped in a deflation subspace.
+its mode coupling restricted.
 
 The rest of the interface is hooks the driver calls with an inert default,
 which a preconditioner implements when it has something to say:
 
 | hook | default | who implements it |
 |---|---|---|
-| `pointmoved!(pc)` | nothing | a deflation, whose pair goes stale |
-| `stalled!(pc)` | nothing | `Clusters`, which remeasures |
-| `escalatepreconditioner!(pc)` | `false` | mode coupling, a deflation deferring it |
-| `usescycleharvest(pc)`, `harvestcycle!(pc, ws, j)` | `false`, nothing | a deflation |
+| `stalled!(pc)` | `false` | `Clusters`, which remeasures |
+| `escalatepreconditioner!(pc)` | `false` | mode coupling |
 | `isexactpreconditioner(pc)` | `false` | an exact factorization |
-| `hasnewcandidates(pc)` | `false` | a deflation with candidates its last build did not take in |
-| `deflationsize`, `deflationrebuilds` | `0`, `0` | a deflation |
-| `deflationproducts` | `0` | a deflation, a cluster probe |
+| `preconditionerproducts(pc)` | `0` | a cluster probe |
+| `memoryfallback(pc)` | `false` | mode coupling, whose automatic full Jacobian or grown coupling ran out of device memory |
+| `singularpivots(pc)` | `(0, 0)` | mode coupling, which recovers from a singular pivot |
 
 A preconditioner which wraps another subtypes
 [`AbstractWrappedPreconditioner`](@ref) and defines
@@ -97,14 +94,12 @@ abstract type AbstractPreconditioner end
     AbstractWrappedPreconditioner
 
 A preconditioner which wraps another and presents it in different
-coordinates, at a different size or under a correction. Subtypes define
+coordinates, at a different size or with its type erased. Subtypes define
 [`innerpreconditioner`](@ref) and their own `updatepreconditioner!` and
 `applypreconditioner!`; every other hook of the interface forwards to the
-inner preconditioner unless the wrapper defines it, so escalation,
-deflation and its diagnostics reach the inner one through any number of
-wrappers. A wrapper which changes coordinates must define the hooks whose
-arguments carry vectors of its own coordinates (`harvestcycle!`) if the
-inner preconditioner reads them in its own.
+inner preconditioner unless the wrapper defines it, so escalation, the
+report of a slow solve and the count of products reach the inner one
+through any number of wrappers.
 """
 abstract type AbstractWrappedPreconditioner <: AbstractPreconditioner end
 
@@ -130,118 +125,6 @@ Overwrite `z` with the action of the inverse of the preconditioner `pc` on `r`
 and return `z`.
 """
 function applypreconditioner! end
-
-"""
-    KrylovSolveInfo
-
-Diagnostics for a single linear solve of [`nlsolvekrylov!`](@ref).
-
-There is one record per GMRES call, not per Newton step. A Newton step can
-contain up to three: the first solve, a refresh-and-retry when the
-preconditioner has drifted, and a rescue solve when the resulting direction is
-not a descent direction. Recording per solve rather than per step is what makes
-the retry structure visible; a one-entry-per-step vector cannot express it, and
-the extra solves are exactly where the expensive failures hide.
-
-# Fields
-- `iteration`: the outer Newton step this solve belongs to. Repeated values
-    mark a retry or a rescue.
-- `role`: `:step` for the solve which produces the step, `:retry` for the
-    refresh-and-retry after a solve that did not reach tolerance, `:rescue`
-    for the solve after a non-descent direction.
-- `normF`: the nonlinear residual norm at the point of the solve, the right
-    hand side norm.
-- `forcing`: the requested relative tolerance, the Eisenstat-Walker forcing
-    term for this step.
-- `residualratio`: the *achieved* explicit linear residual ratio. The pair
-    (`forcing`, `residualratio`) is the diagnosis of an oversolving or
-    undersolving forcing sequence: a loose `forcing` satisfied in one
-    iteration at a `residualratio` near one is a solve that did almost
-    nothing while reporting success.
-- `iterations`, `cycles`, `reason`: as returned by [`gmres!`](@ref).
-- `refreshed`: whether the preconditioner was rebuilt immediately before this
-    solve.
-- `escalated`: whether [`escalatepreconditioner!`](@ref) grew the
-    preconditioner after this solve.
-- `stagnated`: whether the step was discarded and replaced by the
-    preconditioner solve.
-- `slope`: `dot(F, J*deltax)/normF^2`, a scale free measure of direction
-    quality from an exact matrix-free product. `-1` is the Newton direction;
-    a small magnitude is a weak descent direction, which is what a loose
-    solve against a stale preconditioner produces. `NaN` when not computed.
-- `alpha`, `backtracks`, `armijo`: the linesearch outcome for the step this
-    solve produced. `armijo` is false when the step was merely the best
-    decreasing trial rather than an Armijo accepted one.
-- `time`: seconds since the start of the nonlinear solve, so that the
-    residual history can be plotted against wall time with the refreshes and
-    escalations marked.
-- `escalationrequested`: whether an escalation was requested after this
-    solve; with `escalated` false, that is an escalation the preconditioner
-    refused: it was exact already, had no larger coupling set to grow into,
-    or the grown factors would not fit its memory budget.
-- `deflationsize`, `deflationrebuilds`, `precondtime`: the active rank of
-    the recycled deflation, how many times it has been built, and the wall
-    time spent applying the preconditioner in this solve.
-- `products`, `deflationproducts`: the exact operator products this linear
-    solve took, and the running count of those the preconditioner took
-    itself, a deflation wrapper for its builds and a [`Clusters`](@ref)
-    request for its probes. The cost of a solve is in these, not in
-    `iterations` alone: every restart cycle recomputes the residual.
-"""
-Base.@kwdef struct KrylovSolveInfo
-    iteration::Int
-    role::Symbol
-    normF::Float64
-    forcing::Float64
-    residualratio::Float64
-    iterations::Int
-    cycles::Int
-    reason::Symbol
-    refreshed::Bool
-    escalated::Bool
-    stagnated::Bool
-    slope::Float64
-    alpha::Float64
-    backtracks::Int
-    armijo::Bool
-    time::Float64
-    # whether an escalation was requested for this solve; with `escalated`
-    # this distinguishes an escalation never requested from one requested
-    # and refused
-    escalationrequested::Bool
-    # the width of the deflation subspace and how many times it has been
-    # rebuilt, which is what recycling costs
-    deflationsize::Int
-    deflationrebuilds::Int
-    # wall time applying the preconditioner, which tells a weaker and cheaper
-    # preconditioner from a worse one when the iteration counts look alike
-    precondtime::Float64
-    # exact operator products: those the linear solve took (Arnoldi steps
-    # and the residual recomputed at every restart) and, in the running
-    # count `deflationproducts`, those the preconditioner took itself, for
-    # a deflation's builds and a cluster probe; Arnoldi steps alone
-    # understate the cost of a restart
-    products::Int
-    deflationproducts::Int
-end
-
-function Base.show(io::IO, ::MIME"text/plain", k::KrylovSolveInfo)
-    print(io, "KrylovSolveInfo(", k.iteration, " ", k.role,
-        ": |F|=", round(k.normF, sigdigits = 3),
-        " eta=", round(k.forcing, sigdigits = 2),
-        " achieved=", round(k.residualratio, sigdigits = 2),
-        " its=", k.iterations, "/", k.cycles, " ", k.reason,
-        k.refreshed ? " refreshed" : "",
-        k.escalated ? " escalated" :
-            (k.escalationrequested ? " escalation-refused" : ""),
-        k.deflationsize > 0 ? " deflation=$(k.deflationsize)" : "",
-        " products=", k.products,
-        k.stagnated ? " stagnated" : "",
-        " slope=", round(k.slope, sigdigits = 2),
-        " alpha=", round(k.alpha, sigdigits = 2),
-        k.armijo ? "" : " (non-Armijo)", ")")
-end
-
 
 # the step outcome is only known after the linesearch, so the record is
 # completed then
@@ -273,8 +156,8 @@ Apply the inverse of the preconditioner, forwarding to
 `Pl`/`Pr` in LinearSolve.jl and IterativeSolvers.jl, `M`/`N` in Krylov.jl,
 `Pl` in BifurcationKit's linear solvers. The domain knowledge of this
 solver lives in the preconditioner, so defining `ldiv!` is what makes
-[`ModeCouplingPreconditioner`](@ref) and [`FloquetPreconditioner`](@ref)
-reusable outside the package without an adapter.
+[`ModeCouplingPreconditioner`](@ref) reusable outside the package without
+an adapter.
 """
 LinearAlgebra.ldiv!(z::AbstractVector, pc::AbstractPreconditioner,
     r::AbstractVector) = applypreconditioner!(z, pc, r)
@@ -322,91 +205,87 @@ machine.
 escalatepreconditioner!(::AbstractPreconditioner) = false
 
 """
-    pointmoved!(pc::AbstractPreconditioner)
-
-Tell the preconditioner that the operator it approximates has changed
-without it having been rebuilt, and return `pc`. The default does nothing.
-A [`FloquetPreconditioner`](@ref) marks its image pair stale, so that the
-next application rebuilds it from the current Jacobian. Called by
-[`nlsolvekrylov!`](@ref) at every Newton step which does not rebuild the
-preconditioner; wrappers forward it.
-"""
-pointmoved!(pc::AbstractPreconditioner) = pc
-
-"""
     stalled!(pc::AbstractPreconditioner)
 
 Tell the preconditioner that the last linear solve reduced its residual
 slowly, by a factor worse than the `slowrate` of [`nlsolvekrylov!`](@ref)
-per Arnoldi step, and return `pc`. The default does nothing. A
+per Arnoldi step, and return whether its next rebuild may build something
+else for it. The default does nothing and returns `false`. A
 [`ModeCouplingPreconditioner`](@ref) with [`Clusters`](@ref) takes it as
 the sign that the coupling has outgrown its clusters and remeasures them
-at the next update. Called by [`nlsolvekrylov!`](@ref) after each slow
-linear solve, except under [`Never`](@ref); wrappers forward it.
+at the next update, and returns `true` while a probe can add to them; a
+remeasure at a point already probed finds what it found, so its rebuild
+may build the same. Called by [`nlsolvekrylov!`](@ref) after each slow
+linear solve; the driver retries a step with
+no decrease from a preconditioner rebuilt at its point only when this
+returned `true`. Wrappers forward it.
 """
-stalled!(pc::AbstractPreconditioner) = pc
+stalled!(pc::AbstractPreconditioner) = false
 
 """
-    hasnewcandidates(pc::AbstractPreconditioner)
-
-Whether `pc` holds deflation candidates its last build did not take in,
-which a rebuild at the same point would: those a
-[`FloquetPreconditioner`](@ref) banked from the harvests of the solves
-since its last build. `false` for a preconditioner which does not deflate.
-[`nlsolvekrylov!`](@ref) reads it to tell whether retrying a step whose
-line search found no decrease, from a preconditioner rebuilt at its point,
-can change the step.
-"""
-hasnewcandidates(::AbstractPreconditioner) = false
-
-"""
-    deflationsize(pc)
-
-The number of directions the active deflation pair of a
-[`FloquetPreconditioner`](@ref) spans. Zero for a preconditioner which does
-not deflate.
-"""
-deflationsize(::AbstractPreconditioner) = 0
-
-"""
-    deflationrebuilds(pc)
-
-How many times the image pair of a [`FloquetPreconditioner`](@ref) has been
-built.
-"""
-deflationrebuilds(::AbstractPreconditioner) = 0
-
-"""
-    deflationproducts(pc)
+    preconditionerproducts(pc)
 
 The number of Jacobian products the preconditioner `pc` has taken itself:
-a [`FloquetPreconditioner`](@ref)'s, one per candidate at every build, and
 a [`ModeCouplingPreconditioner`](@ref)'s with [`Clusters`](@ref), one per
 mode at every probe. Together with `products` in
 [`KrylovSolveInfo`](@ref) this is the exact cost of a solve.
 """
-deflationproducts(::AbstractPreconditioner) = 0
+preconditionerproducts(::AbstractPreconditioner) = 0
 
-# the hooks of a wrapper forward to what it wraps; the one which takes a
-# `GMRESWorkspace` is in gmres.jl, after the type is defined
-pointmoved!(pc::AbstractWrappedPreconditioner) =
-    (pointmoved!(innerpreconditioner(pc)); pc)
+"""
+    rebuildsolves(pc)
+
+The arithmetic of a rebuild of the preconditioner `pc` in solves with
+it: the flops its factorization counts over the two flops a solve takes
+for each entry of its factors, which [`StaleBudget`](@ref) compares with
+its `rebuildsolves`. `Inf` for a preconditioner whose factorization counts
+no flops, which is then kept by the budget alone; the structured factors
+([`StructuredFactorization`](@ref)) count theirs.
+"""
+rebuildsolves(::AbstractPreconditioner) = Inf
+rebuildsolves(F) = Inf
+
+"""
+    memoryfallback(pc)
+
+Whether the preconditioner `pc` fell back after the device ran out of
+memory: a [`ModeCouplingPreconditioner`](@ref)'s, which takes
+[`Clusters`](@ref) when the full Jacobian an [`Automatic`](@ref) request
+attempted does not fit, and keeps the coupling set it has when a grown
+one does not ([`growcoupling!`](@ref)), recorded in the solve's
+[`IterationInfo`](@ref).
+"""
+memoryfallback(::AbstractPreconditioner) = false
+
+"""
+    singularpivots(pc)
+
+The recoveries of the preconditioner `pc` from a singular pivot of its
+factors so far, `(promotions, perturbations)`: a
+[`ModeCouplingPreconditioner`](@ref)'s promotions of reduced precision
+factors to the iteration's precision and the pivots its factors
+perturbed, summed over its factorizations ([`refactorize!`](@ref)), whose
+growth over a solve its [`IterationInfo`](@ref) records.
+"""
+singularpivots(::AbstractPreconditioner) = (0, 0)
+
+# the hooks of a wrapper forward to what it wraps
 stalled!(pc::AbstractWrappedPreconditioner) =
-    (stalled!(innerpreconditioner(pc)); pc)
+    stalled!(innerpreconditioner(pc))
 escalatepreconditioner!(pc::AbstractWrappedPreconditioner) =
     escalatepreconditioner!(innerpreconditioner(pc))
-usescycleharvest(pc::AbstractWrappedPreconditioner) =
-    usescycleharvest(innerpreconditioner(pc))
 isexactpreconditioner(pc::AbstractWrappedPreconditioner) =
     isexactpreconditioner(innerpreconditioner(pc))
-hasnewcandidates(pc::AbstractWrappedPreconditioner) =
-    hasnewcandidates(innerpreconditioner(pc))
-deflationsize(pc::AbstractWrappedPreconditioner) =
-    deflationsize(innerpreconditioner(pc))
-deflationrebuilds(pc::AbstractWrappedPreconditioner) =
-    deflationrebuilds(innerpreconditioner(pc))
-deflationproducts(pc::AbstractWrappedPreconditioner) =
-    deflationproducts(innerpreconditioner(pc))
+preconditionerproducts(pc::AbstractWrappedPreconditioner) =
+    preconditionerproducts(innerpreconditioner(pc))
+rebuildsolves(pc::AbstractWrappedPreconditioner) =
+    rebuildsolves(innerpreconditioner(pc))
+memoryfallback(pc::AbstractWrappedPreconditioner) =
+    memoryfallback(innerpreconditioner(pc))
+singularpivots(pc::AbstractWrappedPreconditioner) =
+    singularpivots(innerpreconditioner(pc))
+checksolves(pc::AbstractWrappedPreconditioner) =
+    checksolves(innerpreconditioner(pc))
 
 """
     ErasedPreconditioner(pc::AbstractPreconditioner)
@@ -439,6 +318,61 @@ end
 # the application to column `j` of `V`, specialized on the preconditioner
 applycolumn!(z, pc, V, j) =
     (applypreconditioner!(z, pc, view(V, :, j)); nothing)
+
+"""
+    RowScaledResidual(f, d, on)
+    RowScaledOperator(op, d, on)
+    RowScaledPreconditioner(pc, d, scratch, on)
+
+The residual `f(F, J, x)`, the Jacobian product `op` and the right
+preconditioner `pc` of a system whose equations are divided by the
+weights `d` ([`rowweights!`](@ref)) when `on`: the residual `D⁻¹F`, the
+product `D⁻¹J` and the preconditioner solve `P⁻¹D`, with `D` the
+diagonal of the weights, so that the preconditioned operator `D⁻¹JP⁻¹D`
+is similar to the unweighted one. A linear solve and a line search on
+them measure every equation in its own units. The weights are read at
+each call, so the caller changes them in place between the steps of an
+iteration; `scratch` holds the weighted vector the preconditioner is
+applied to. Not `on`, each is the object it holds.
+"""
+struct RowScaledResidual{F,V} <: Function
+    f::F
+    d::V
+    on::Bool
+end
+function (r::RowScaledResidual)(F, J, x)
+    r.f(F, J, x)
+    r.on && !isnothing(F) && (F ./= r.d)
+    return nothing
+end
+
+struct RowScaledOperator{A,V}
+    op::A
+    d::V
+    on::Bool
+end
+Base.size(A::RowScaledOperator) = size(A.op)
+Base.size(A::RowScaledOperator, i::Integer) = size(A.op, i)
+Base.eltype(A::RowScaledOperator) = eltype(A.op)
+function LinearAlgebra.mul!(y::AbstractVector, A::RowScaledOperator,
+        v::AbstractVector)
+    mul!(y, A.op, v)
+    A.on && (y ./= A.d)
+    return y
+end
+
+struct RowScaledPreconditioner{P<:AbstractPreconditioner,V} <: AbstractPreconditioner
+    pc::P
+    d::V
+    scratch::V
+    on::Bool
+end
+function applypreconditioner!(z::AbstractVector, S::RowScaledPreconditioner,
+        r::AbstractVector)
+    S.on || return applypreconditioner!(z, S.pc, r)
+    S.scratch .= S.d .* r
+    return applypreconditioner!(z, S.pc, S.scratch)
+end
 
 """
     erased(f)

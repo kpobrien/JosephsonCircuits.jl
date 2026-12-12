@@ -132,9 +132,8 @@ have to know. See [`DCAugmentation`](@ref).
 - `Pwork`, `Qwork`, `betawork`, `dirtd3`: transform workspaces.
 - `augmentation`: the direct current block, or `nothing`.
 - `atol`: the residual tolerance a root is held to, `norm(F) <= atol` with
-  the norm finite: the solve's `atol`, raised to the rounding floor of the
-  source, or its `rtol` times the residual at `u0` when that is finite,
-  whichever is larger.
+  the norm finite: the norm the residual at `u0` would have with its
+  largest equation at the tolerance of the solve ([`normtolerance`](@ref)).
 """
 struct HBNonlinearProblem{S,ML,J,X,B,TP,FD,TD,A}
     sys::S
@@ -153,9 +152,7 @@ struct HBNonlinearProblem{S,ML,J,X,B,TP,FD,TD,A}
 end
 
 function HBNonlinearProblem(sys, ml, u0, J, parts; augmentation = nothing,
-        atol::Real, rtol::Real = 0.0)
-    0 <= rtol < Inf || throw(ArgumentError(
-        lazy"`rtol` = $(rtol) must be finite and nonnegative."))
+        atol::Real)
     fd = sys.phimatrix; td = sys.phitd
     # The transpose plan is built here rather than on first use so the field
     # is concretely typed. A `Ref{Any}` filled lazily makes every call into
@@ -163,17 +160,9 @@ function HBNonlinearProblem(sys, ml, u0, J, parts; augmentation = nothing,
     # Jacobian application in the innermost Krylov loop; the build itself is
     # a counting sort over the plan's own index arrays and costs nothing.
     tp = plannonlineartermtranspose(sys.nonlineartermplan, ml, fd, td)
-    p = HBNonlinearProblem(sys, ml, u0, J, parts, copy(sys.bnm),
+    return HBNonlinearProblem(sys, ml, u0, J, parts, copy(sys.bnm),
         tp, Ref(similar(fd)), Ref(similar(fd)), Ref(similar(td)),
         Ref(similar(td)), augmentation, Ref(0), Float64(atol))
-    iszero(rtol) && return p
-    # a relative tolerance is one of the residual at the problem's point,
-    # and a residual whose norm is not finite scales none
-    r0 = norm(hbresidual!(similar(u0), p, u0))
-    tol = isfinite(r0) ? max(atol, rtol*r0) : atol
-    return HBNonlinearProblem(p.sys, p.modelayout, p.u0, p.jacobian, p.parts,
-        p.bnm0, p.tplan, p.Pwork, p.Qwork, p.betawork, p.dirtd3,
-        p.augmentation, p.pointstamp, Float64(tol))
 end
 
 """
@@ -223,8 +212,8 @@ without solving it, by calling [`hbnlsolve`](@ref) with
 optional when every component value is numeric, as it is there. The
 problem lives on the host: a device `backend` is refused.
 `assemblejacobian = false` leaves out the assembled real Jacobian, which a
-matrix-free solver does not need. The tolerance a solve would hold a root to, from `atol`
-and `rtol`, is the problem's `atol`.
+matrix-free solver does not need. The problem's `atol` is the norm of the
+residual which meets the solve's `rtol` and `atol` at the start point.
 """
 function hbnonlinearproblem(w, Nharmonics, sources, circuit,
         circuitdefs = Dict{Symbol,Any}(); assemblejacobian::Bool = true,
@@ -239,7 +228,7 @@ function hbnonlinearproblem(w, Nharmonics, sources, circuit,
     d = hbnlsolve(w, Nharmonics, sources, circuit, circuitdefs;
         returnsystem = true, assemblejacobian = assemblejacobian, kwargs...)
     d.dcexplicit || return HBNonlinearProblem(d.sys, d.modelayout,
-        copy(d.xr), d.Jr, d; atol = d.atol, rtol = d.rtol)
+        copy(d.xr), d.Jr, d; atol = d.atol)
     # with an explicit direct current block the unknowns are the canonical
     # state and the Jacobian is the canonical one, so the problem handed out
     # is the system which was solved rather than the harmonic part of it
@@ -249,7 +238,7 @@ function hbnonlinearproblem(w, Nharmonics, sources, circuit,
     gathercanonical!(u0, d.xr, L)
     return HBNonlinearProblem(d.sys, d.modelayout, u0,
         isnothing(a.jplan) ? nothing : a.jplan.J, d; augmentation = a,
-        atol = d.atol, rtol = d.rtol)
+        atol = d.atol)
 end
 
 """
@@ -430,10 +419,18 @@ function LinearAlgebra.mul!(y::AbstractVector, J::JacobianOperator,
         jacobianvectorproduct!(y, J.prob.sys, v)
 end
 
+# `alpha J v + beta y`, the destination not read where `beta` is zero, as
+# `mul!` takes it for arrays, so that a destination of NaN is overwritten
 function LinearAlgebra.mul!(y::AbstractVector, J::JacobianOperator,
         v::AbstractVector, alpha::Number, beta::Number)
-    tmp = mul!(similar(y), J, v)
-    @. y = alpha*tmp + beta*y
+    return scaledproduct!(y, mul!(similar(y), J, v), alpha, beta)
+end
+function scaledproduct!(y, product, alpha, beta)
+    if iszero(beta)
+        @. y = alpha*product
+    else
+        @. y = alpha*product + beta*y
+    end
     return y
 end
 
@@ -468,6 +465,9 @@ for W in (:(LinearAlgebra.Adjoint), :(LinearAlgebra.Transpose))
             _synchronize!(J)
             return _hbvjpat!(y, J.prob, w)
         end
+        LinearAlgebra.mul!(y::AbstractVector{Float64}, Jt::$W{<:Any,<:JacobianOperator},
+            w::AbstractVector, alpha::Number, beta::Number) =
+            scaledproduct!(y, mul!(similar(y), Jt, w), alpha, beta)
         Base.:*(Jt::$W{<:Any,<:JacobianOperator}, w::StridedVector) =
             mul!(similar(w, Float64, size(Jt,1)), Jt, w)
     end
@@ -502,7 +502,7 @@ function preconditioner(p::HBNonlinearProblem, u::AbstractVector;
     pc = ModeCouplingPreconditioner(p.sys, d.Amatrixindicesaliased,
         d.Amatrixconjindices, d.Rbnm, d.Nmodes, d.Nbranches, d.Nfreq,
         p.modelayout; spec = spec, precision = precision,
-        Amatrixmodes = d.Amatrixmodes)
+        Amatrixmodes = d.Amatrixmodes, leading = d.leading)
     # with an explicit direct current block, the same wrapper the internal
     # solve uses: the mode coupling preconditioner in the canonical
     # coordinates, with the direct current subsystem factorized and solved
@@ -795,8 +795,8 @@ difference in the parameter.
 """
 function hbdFdp!(out::AbstractVector{<:Real}, p::HBNonlinearProblem)
     checklength(p, out, "out")
-    b = similar(p.sys.bnm)
-    copyto!(b, p.bnm0)
+    # the drive in double precision, whatever the precision of the system
+    b = convert(Vector{ComplexF64}, Array(p.bnm0))
     if !isaugmented(p)
         br = zeros(Float64, length(out))
         complex_to_real!(br, b, p.modelayout.isreal)

@@ -296,7 +296,10 @@ passivity enforcement, which keeps the poles. The result is a real state
 space realization, stable by construction, with as many states per pole
 as its residue has rank. The fitted block keeps the reference
 impedances, grounding and noise model of `block`, a stated covariance
-completed (see below).
+completed (see below). A fit at `npoles` poles needs at least `npoles + 1`
+sample frequencies, as many as determine one entry's residues and
+constant beside the relocation's weight, whatever the ports and the
+weights; fewer are refused by name.
 
 `weights`, an array of the samples' shape, `(nports, nports, K)` for `K`
 frequencies, of positive numbers, weighs each entry at each sample: the
@@ -1077,11 +1080,10 @@ function RationalScattering(block::ScatteringParameters; tol::Real,
     (isfinite(noisefloor) && noisefloor > 0) || throw(ArgumentError("noisefloor must be finite and positive."))
     fitting.start isa Symbol || throw(ArgumentError("the search fits many orders and starting poles given as a vector fix one: fit at their order with RationalScattering(block, npoles), or start the search from a spacing, :linear, :log or :linlog."))
     ws, S, options, own = fitsetup(block, frequencies, delays; atol, fitting, passivity, maxstates, weights, noisetol)
-    # fitting N poles needs N + 1 samples, so a scan from minpoles needs
-    # at least that many; refusing here names the samples rather than
+    # a scan from minpoles needs the samples its first order does (see
+    # fewestsamples); refusing here names the samples rather than
     # reporting a scan of no orders
-    length(ws) >= Int(minpoles) + 1 || throw(ArgumentError(
-        lazy"fitting $(minpoles) poles needs at least $(Int(minpoles) + 1) sample frequencies; there are $(length(ws))."))
+    checksamples(Int(minpoles), ws)
     supported = supporteddegree(S, ws, Float64(noisefloor))
     # weighted, each entry is fitted by the basis weighed by its own
     # weights, so no bound on the rank of their fit rules out an order
@@ -1120,9 +1122,9 @@ function RationalScattering(block::ScatteringParameters; tol::Real,
     #
     # Without `maxpoles` the degree estimate is a budget and not a wall:
     # it can be short of what the block needs, so the scan continues to
-    # twice the estimate, and never to the sample count, since `N` poles
-    # take `N + 1` samples. A caller's `maxpoles` is a wall.
-    stop = isnothing(maxpoles) ? min(2*ceiling, length(ws) - 1) : ceiling
+    # twice the estimate, and never past the most poles the samples fit
+    # (see fewestsamples). A caller's `maxpoles` is a wall.
+    stop = isnothing(maxpoles) ? min(2*ceiling, mostpoles(ws)) : ceiling
     floorpoles <= stop || throw(ArgumentError(lazy"no fit of at most $(stop) poles can meet a tolerance of $(tol): the samples' own singular values put the error of any fit of that many poles above it. Loosen tol, raise maxpoles, or fit a narrower band."))
     np, barren, stalled, overstates = max(Int(minpoles), floorpoles), 0, false, 0
     while np <= stop
@@ -1227,6 +1229,36 @@ function searchorder!(failures::Dict{String,Vector{Int}}, block::ScatteringParam
     end
 end
 
+# The fewest sample frequencies of `ws` a fit at `npoles` poles takes,
+# counted from its least squares. A relocation solves, for each column it
+# runs on, the column's residues and constant, `npoles + 1` real
+# unknowns, or `npoles` where the fit is `proper`, beside the weight's
+# `npoles + 1`, from the column's real and imaginary parts at every
+# sample, `2K` equations, less the imaginary part at a sample at zero
+# frequency, which vanishes for any real rational function, and from the
+# relaxation, one more. The columns are the samples' components (see
+# relocationcolumns), as few as one whatever the ports, and weights take
+# no equation away, so one column's equations must cover its unknowns and
+# the weight's: `2K - zero + 1 >= 2 npoles + 1 + constant`. The residue
+# fit at the settled poles, an entry's residues and constant from its own
+# `2K - zero` equations, less one where a value at zero is stated, needs
+# fewer. Two samples at least whatever the count, since the starting
+# poles span the samples and a pole's resolution is their spacing (see
+# mergeclusters).
+samplesbeyondpoles(ws::AbstractVector, proper::Bool) = cld(!proper + any(iszero, ws), 2)
+fewestsamples(npoles::Integer, ws::AbstractVector; proper::Bool = false) =
+    max(2, npoles + samplesbeyondpoles(ws, proper))
+# the most poles the samples `ws` fit, by the same count
+mostpoles(ws::AbstractVector; proper::Bool = false) =
+    length(ws) < 2 ? 0 : length(ws) - samplesbeyondpoles(ws, proper)
+function checksamples(npoles::Integer, ws::AbstractVector; proper::Bool = false)
+    K, need = length(ws), fewestsamples(npoles, ws; proper)
+    are = K == 1 ? "is" : "are"
+    K >= need || throw(ArgumentError(
+        lazy"fitting $(npoles) poles needs at least $(need) sample frequencies; there $(are) $(K)."))
+    return nothing
+end
+
 # No value stated at zero frequency, which the fit's functions take as an
 # empty matrix rather than `nothing`: a statement is then one type, and
 # the functions are compiled once for fits with and without one.
@@ -1262,6 +1294,7 @@ function vectorfit(S::AbstractArray{<:Complex,3}, ws::AbstractVector, npoles::In
         components::Matrix{ComplexF64} = relocationcolumns(S, weights),
         scale::Real = largestopnorm(weightedsamples(S, weights)))
     lastpole in (:refuse, :drop, :keep) || throw(ArgumentError("lastpole is :refuse, :drop or :keep."))
+    checksamples(npoles, ws; proper)
     # a real rational function is real at zero frequency, so a complex
     # statement there cannot be met by any fit
     maximum(abs, imag.(dc); init = 0.0) == 0 || throw(ArgumentError(
@@ -2001,7 +2034,7 @@ function relocate(E::AbstractMatrix{<:Complex}, ws::AbstractVector, poles::Vecto
     # solved from all of them and the relaxation at once, so nothing the
     # size of every column's every sample is ever formed (Deschrijver's
     # fast fit).
-    K >= N + 1 || throw(ArgumentError(lazy"fitting $(N) poles needs at least $(N + 1) sample frequencies."))
+    checksamples(N, ws; proper)
     Ae = proper ? [real.(Phi); imag.(Phi)] : [real.(Phi) ones(K); imag.(Phi) zeros(K)]
     m = size(Ae, 2)
     # `A_e` is the same matrix for every column, so its reflectors are
@@ -2009,8 +2042,11 @@ function relocate(E::AbstractMatrix{<:Complex}, ws::AbstractVector, poles::Vecto
     # `A_e = Q [R1; 0]`, the triangle of `[A_e B_e]` has as its trailing
     # block the triangle of the rows of `Q' B_e` below `R1`, which is a
     # factorization of `N + 1` columns per column of `E` instead of
-    # `N + 1 + m`. Weighted, each entry's rows are its own weights times
-    # those of `A_e`, and each entry takes reflectors of its own.
+    # `N + 1 + m`; it has `2K - m` rows, one short of `N + 1` for a
+    # proper fit at the fewest samples, where the relaxation makes up the
+    # count (see fewestsamples). Weighted, each entry's rows are its own
+    # weights times those of `A_e`, and each entry takes reflectors of its
+    # own.
     F = weighted ? nothing : qr(Ae)
     # the weight's columns scaled to their size over every column, from
     # each sample's energy over the columns, `sum_e |E[k, e]|^2`, each
@@ -2021,6 +2057,7 @@ function relocate(E::AbstractMatrix{<:Complex}, ws::AbstractVector, poles::Vecto
     end
     squares = [[sum(k -> energy[k]*abs2(Phi[k, p]), 1:K) for p in 1:N]; sum(energy)]
     scale = max.(sqrt.(squares), floatmin(Float64))
+    trailing = min(2K - m, N + 1)
     reduced = zeros(ne*(N + 1) + 1, N + 1)
     rhs = zeros(ne*(N + 1) + 1)
     # The columns are independent, each writing its own rows, so they are
@@ -2047,7 +2084,9 @@ function relocate(E::AbstractMatrix{<:Complex}, ws::AbstractVector, poles::Vecto
                 lmul!(F.Q', Be)
             end
             T = qr!(view(Be, m + 1:2K, :)).factors
-            reduced[(e - 1)*(N + 1) + 1:e*(N + 1), :] .= UpperTriangular(view(T, 1:N + 1, :))
+            @inbounds for p in 1:N + 1, i in 1:min(p, trailing)
+                reduced[(e - 1)*(N + 1) + i, p] = T[i, p]
+            end
         end
         return nothing
     end
@@ -4218,8 +4257,7 @@ end
 # residuespaces), as the realization is.
 function checkrawpassive(poles::Vector{ComplexF64}, residues::AbstractArray{<:Complex,3}, D::AbstractMatrix,
         ws::AbstractVector, spaces::Vector{Matrix{ComplexF64}}; atol::Real, maxtime::Real = sweepmaxtime)
-    margin = passivitymargin(D)
-    margin < -atol && throw(ArgumentError(lazy"The rational scattering block is not passive at infinite frequency: the minimum eigenvalue of I - D*D' is $(margin)."))
+    passivitymet(D, atol) || throw(ArgumentError(lazy"The rational scattering block is not passive at infinite frequency: the minimum eigenvalue of I - D*D', each row in units of its own scale, is $(passivitymargin(D))."))
     lo = findfirst(>(0), ws)
     wref = sqrt(ws[lo]*maximum(ws))
     m = ResidueForm(poles, residues, D, wref, spaces)
@@ -4253,7 +4291,11 @@ rad/s when given: a block built from a solve carries every sideband its
 mode truncation reached, far above the band a signal occupies, and a
 harmonic with no sample in the band is realized as zero; no passivity is
 enforced, since the harmonic transfer functions of a pumped block are
-not passive one by one, whatever the block is as a whole. A harmonic is
+not passive one by one, whatever the block is as a whole. `H_0` needs
+`npoles + 1` samples, as the `ScatteringParameters` method does; a
+strictly proper part has no constant to determine and needs `npoles`,
+or `npoles + 1` with a sample at zero frequency, whose imaginary part
+any real function leaves at zero, and two at least. A harmonic is
 read where its data covers a frequency and is zero
 beyond its tables, and `H_0`, a real function, is read at whichever sign
 of a frequency its data holds and mirrored to the other,
@@ -4366,8 +4408,8 @@ function RationalScattering(block::LinearizedScattering, npoles::Integer; freque
     filter!(>(0), nus)
     declared = declaredtolerance(block)
     for (rows, cols, K) in ladderfamilies(block, nus)
-        v = pumpedviolation(block, rows, cols, K)
-        v <= declared || throw(ArgumentError(lazy"the block's data does not meet what it declares: over the modes its harmonics reach from $(rows[argmin(abs.(rows))]) rad/s the violation of its losslessness or of the commutation relations of its stated covariance is $(v) of the square of its largest entry, against the $(declared) of its atol and its noise model's; state its noise, or raise atol if that is meant."))
+        v = pumpedviolation(block, rows, cols, K, declared)
+        isnothing(v) || throw(ArgumentError(lazy"the block's data does not meet what it declares: over the modes its harmonics reach from $(rows[argmin(abs.(rows))]) rad/s the violation of its losslessness or of the commutation relations of its stated covariance is $(v) in units of the scale of each row, against the $(declared) of its atol and its noise model's; state its noise, or raise atol if that is meant."))
     end
     # the largest deviation of a fitted function from its data over the
     # samples, in the spectral norm, and the largest response, the data

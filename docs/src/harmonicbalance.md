@@ -39,7 +39,8 @@ Parameterized circuits take their definitions after the circuit argument.
 Sources are named tuples `(mode, port, current)`. With two independent
 pumps, use `(1, 0)` and `(0, 1)` for their fundamentals. For commensurate
 pumps, use one fundamental in `wp` and drive its harmonics with different
-mode indices.
+mode indices; pumps which put two retained modes at one frequency are
+refused.
 
 ## Reading the results
 
@@ -90,7 +91,8 @@ In four-wave mixing, `(-2,)` is the conjugate idler coordinate at
 | `Ssensitivity` | `outputmode, outputport, inputmode, inputport, component, freqindex` | Relative component derivative of `S` |
 
 Use `returnSnoise`, `returnCnoise`, `returnVout`, `returnnodeflux`,
-`returnvoltage`, or `returnSsensitivity` to request optional outputs;
+`returnvoltage`, `returnnodefluxadjoint`, `returnvoltageadjoint`, or
+`returnSsensitivity` to request optional outputs;
 `nbar` is returned by default, like `QE` and `CM`. Unrequested array outputs
 are empty. With `keyedarrays=false`, modes and ports are flattened with
 mode varying fastest; see [`LinearizedHB`](@ref JosephsonCircuits.LinearizedHB) for the plain-array layout.
@@ -114,6 +116,12 @@ nonlinearity is evaluated on a separate, usually larger grid.
 | `fourwavemixing`, `threewavemixing` | Select the corresponding parity of pump harmonics and signal offsets |
 | `maxpumpintermodorder`, `maxmodulationintermodorder` | Keep the modes whose indices have an absolute sum within the order, and every harmonic of a single tone up to its per-tone limit |
 | `frequencywindow` | Bounds on the absolute frequency of retained pump modes |
+
+These are `hbsolve`'s names. `hbnlsolve` and `hbcache` call the retained
+set `Nharmonics`, select the parities with `odd` and `even`, and take
+`maxintermodorder`; `hblinsolve` takes `threewavemixing`,
+`fourwavemixing`, `maxintermodorder` and `maxharmonics` for the signal
+modes.
 
 The default evaluation padding avoids aliasing of the leading cubic
 products into retained modes. It is not an exact representation of a sine
@@ -142,15 +150,18 @@ operating point can produce much larger changes in gain.
 
 | Method | Use |
 |---|---|
-| `NewtonKrylov()` | Default; exact real Jacobian-vector products with preconditioned GMRES |
-| `Newton()` | Assemble and factorize the exact real Jacobian |
+| `NewtonKrylov()` | Exact real Jacobian-vector products with preconditioned GMRES |
+| `Newton()` | Assemble and factorize the exact real Jacobian; given alone, with the merit's search as a second attempt, as the default |
 | `Staged()` | Increase drive and retained harmonics in stages when a cold solve is difficult |
-| `QuasiNewton()` | Approximate holomorphic Jacobian with Anderson acceleration |
+| `Fallback(primary, fallback)` | Solve with `fallback` once when `primary` stalls after a damped step; the default is `Fallback(NewtonKrylov(), NewtonKrylov(linesearch = Backtracking(model = :merit)))` |
+| `Continuation()` | Follow the solution from zero drive to full drive (`Natural()`, `Arclength()` past folds, or a `Ramp()` of damped solves) when a solve at full drive stalls |
 
-A solve that fails to converge returns its last iterate and records the
-failure in `solverinfo`. It may warn about an exhausted work budget, a
-line search, stagnation, or a residual that is not finite. Do not
-interpret that iterate as a converged operating point.
+A solve that fails to converge returns its last iterate, records the
+reason in `solverinfo`, and warns with it unless
+`warnnotconverged = false`. `hbsolve` still sweeps the linearized
+response about that iterate; check `sol.nonlinear.solverinfo.converged`
+before reading `sol.linearized`. Do not interpret that iterate as a
+converged operating point.
 
 `Staged()` reuses converged states along a source-continuation path. Its
 history can indicate where the path became difficult, but failure is not
@@ -163,12 +174,13 @@ choose one rather than running every method:
 ```julia
 sol = hbsolve(ws, wp, sources, (8,), (16,), circuit; method = Staged())
 sol = hbsolve(ws, wp, sources, (8,), (16,), circuit;
-    method = NewtonKrylov(preconditioner = MeasuredBand()))
+    method = NewtonKrylov(preconditioner = JosephsonCircuits.Clusters()))
 ```
 
-`atol` controls the scaled nonlinear residual. It is not a bound on gain
-error. Method options belong to the method object, for example
-`NewtonKrylov(refresh=Probe())` or
+`rtol` holds each equation's residual to that fraction of the currents
+of its own elements, and `atol` adds a current in amperes. Neither is a
+bound on gain error. Method options belong to the method object, for example
+`NewtonKrylov(refresh=StaleBudget())` or
 `NewtonKrylov(linesearch=Backtracking(interpolate=false))`.
 See [performance](performance.md) for preconditioners and reuse, and
 [interoperability](interop.md) for external solvers.
@@ -181,7 +193,7 @@ with source continuation. The warning in the first call is expected.
 
 ```@example hbguide
 failed = hbnlsolve(wp, (8,), sources, circuit;
-    method = Newton(), iterations = 1, atol = 1e-10)
+    method = Newton(), iterations = 1, rtol = 1e-10)
 @assert !failed.solverinfo.converged
 stage = only(failed.solverinfo.stages)
 @assert stage.reason == :iterations
@@ -195,7 +207,7 @@ of easier drive/grid problems instead:
 
 ```@example hbguide
 recovered = hbnlsolve(wp, (8,), sources, circuit;
-    method = Staged(), atol = 1e-10)
+    method = Staged(), rtol = 1e-10)
 @assert recovered.solverinfo.converged
 (recovered.solverinfo.finalresidual, length(recovered.solverinfo.stages))
 ```
@@ -215,6 +227,8 @@ contains its inner solver records; inspect those when diagnosing a stage.
 | `reason == :work`, repeated GMRES stagnation, or large `residualratio` relative to `forcing` in `stage.krylov` | Inspect preconditioner refresh/escalation and operator-product counts; on a small circuit compare with `Newton()` |
 | `reason == :linesearch`, repeated backtracks or tiny `alpha` | Check units and the initial state; reduce the parameter/drive step or try `Staged()`; a larger GMRES budget alone need not help |
 | `reason == :progress` | Inspect the residual history and continuation stages; the solver has already attempted recovery before declaring a stall |
+| `reason == :stagnation`; `exact` or `escalationrequested` in the last record of `stage.krylov` | The linear solves stagnated against a preconditioner which could not grow, and the steps they left came down too slowly to reach `atol` within the budget; the warning says which case held. `escalationrequested`: the growth was refused by the memory budget; on a device, more device memory or fewer retained modes lets a stronger coupling fit. Neither: escalation is off. `exact`: the preconditioner is exact already. In every case try `Staged()` from a cold start |
+| `reason == :external` | The `ExternalSolver` reported failure or its root misses `atol`; check the external solver's own status |
 | `reason == :nonfinite` | The residual norm was not finite at the start or a restart, and the iteration stopped there; look for an infinite or undefined component value, frequency-dependent closure, source current or initial state `x0` |
 | `converged == true`, but gain changes on harmonic refinement | Refine pump, modulation, and evaluation grids separately; nonlinear iteration tolerance does not control truncation error |
 | A sweep jumps despite convergence | Compare state/response continuity and forward/backward sweeps; inspect cache retry records and check [stability](stability.md) |
@@ -238,7 +252,9 @@ nothing # hide
 ```
 
 Each signal frequency requires a linear system over its signal and idler
-modes. The solver reuses the sparse pattern across the sweep.
+modes. The solver reuses the sparse pattern across the sweep, and chooses
+its factorization by the tone count; see
+[performance](performance.md#Harmonic-balance-solvers).
 A mode whose signal-plus-pump frequency is numerically zero is rejected:
 photon-wave normalization has no DC limit. Study a limiting response with
 small nonzero frequencies instead.

@@ -26,9 +26,9 @@ fluxes on the Josephson junctions, `B` the linear map from a time domain
 signal back to the node vector, and `K` the frequency dependent linear
 terms. Each entry point evaluates in the complex representation or in the
 equivalent real one, whichever the element type of the output (and
-direction) vectors is, so the same object serves both the
-[`QuasiNewton`](@ref) and [`Newton`](@ref) methods of [`hbnlsolve`](@ref) as
-well as matrix-free solvers.
+direction) vectors is, so the same object serves the [`Newton`](@ref) and
+[`NewtonKrylov`](@ref) methods of [`hbnlsolve`](@ref), which solve the real
+system, and the complex representation `debugJacobian` returns.
 
 The time domain branch fluxes and the pointwise sine and cosine at the
 current point are cached, so repeated products at the same point (eg. the
@@ -132,6 +132,10 @@ struct HBSystem{TR,TinvL,TG,TC,TWm,TK,Tb,TLjb,TLjbm,TLm,TIP,TFP,TNP,TVC,TVR,TAC,
     # `cosfdcurrent` says whether they are those of the current point
     cosfd::TAC
     cosfdcurrent::Base.RefValue{Bool}
+    # the count of the rebinds of the values, shared by the system a rebind
+    # returns, so that what keeps a copy of the values (the device factors'
+    # linear part and junction coefficients) knows they moved under it
+    generation::Base.RefValue{Int}
 end
 
 """
@@ -139,16 +143,13 @@ end
         Ljbm, Lscale, Nbranches, freqindexmap, conjsourceindices, conjtargetindices,
         phimatrix, phimatrixtd, irfftplan, rfftplan, modelayout,
         realjacobianplan, complexjacobianplan, backend = CPU();
-        realbackward = true, relations = nothing)
+        relations = nothing)
 
 Construct an [`HBSystem`](@ref) from the ingredients assembled by
 [`hbnlsolve`](@ref), allocating the workspaces. `phimatrix` and
 `phimatrixtd` are adopted as the frequency domain and one of the time domain
 workspaces. `realjacobianplan` and `complexjacobianplan` may be `nothing`,
 in which case the corresponding [`jacobian!`](@ref) method is unavailable.
-`realbackward = false` skips building the real representation of the
-linear term in the nonlinear term plan, which only a solve in the real
-representation applies; see [`plannonlinearterm`](@ref).
 `backend` is the KernelAbstractions backend on which the index mapped
 kernels run and on which the plan and the workspaces of the residual and the
 matrix-free products are allocated; `CPU()` is the default and the reference.
@@ -165,7 +166,7 @@ function HBSystem(Rbnm, invLnm, Gnm, Cnm, wmodesm, wmodes2m, bnm,
     Ljb, Ljbm, Lscale, Nbranches, freqindexmap, conjsourceindices, conjtargetindices,
     phimatrix, phimatrixtd, irfftplan, rfftplan, modelayout,
     realjacobianplan, complexjacobianplan, backend = CPU();
-    realbackward::Bool = true, relations = nothing)
+    relations = nothing)
 
     n = size(Rbnm, 2)
     # the working precision of everything the residual and the matrix-free
@@ -182,12 +183,10 @@ function HBSystem(Rbnm, invLnm, Gnm, Cnm, wmodesm, wmodes2m, bnm,
     # each rebind instead of at every evaluation.
     Knm = linearterm(invLnm, Gnm, Cnm, wmodesm, wmodes2m, TF)
     # the index maps of the two linear maps which surround the pointwise time
-    # domain nonlinearity, built once here. with realbackward = false the real
-    # form of the linear term is left out, for a caller which only applies the
-    # complex representation entry points.
+    # domain nonlinearity, built once here
     nonlineartermplan = plannonlinearterm(Rbnm, Ljb, Lscale, Nbranches,
         freqindexmap, conjsourceindices, conjtargetindices, phimatrix, Knm,
-        modelayout, backend; realbackward = realbackward)
+        modelayout, backend)
     # both representations of the source vector live on the backend, as the
     # system's own copies: `rebind!` and a drive scaling write into them.
     # The junction vectors are copied for the same reason.
@@ -211,7 +210,7 @@ function HBSystem(Rbnm, invLnm, Gnm, Cnm, wmodesm, wmodes2m, bnm,
             ndims(phimatrixtd))) : similar(phimatrixtd),
         Ref(false), torelations(relations, phimatrixtd),
         phimatrix, similar(phimatrixtd), similar(phimatrixtd), phimatrixtd,
-        similar(phimatrix), Ref(false))
+        similar(phimatrix), Ref(false), Ref(0))
 end
 
 # the structure of two sparse matrices, compared exactly: a value which
@@ -290,6 +289,7 @@ function rebind!(sys::HBSystem, invLnm, Gnm, Cnm, bnm, Ljb, Ljbm, Lscale;
     # nothing evaluated at the old values is kept; the branch fluxes at the
     # held point depend on the point alone and stay with it
     invalidate!(sys)
+    sys.generation[] += 1
     return HBSystem(sys.Rbnm, sys.invLnm, sys.Gnm, sys.Cnm, sys.wmodesm,
         sys.wmodes2m, sys.Knm, sys.bnm, sys.Ljb, sys.Ljbm, Lscale,
         sys.freqindexmap, sys.conjsourceindices, sys.conjtargetindices,
@@ -298,7 +298,7 @@ function rebind!(sys::HBSystem, invLnm, Gnm, Cnm, bnm, Ljb, Ljbm, Lscale;
         sys.xr, sys.phitd, sys.sintd, sys.costd, sys.sincurrent,
         sys.coscurrent, sys.negsecondtd, sys.negsecondcurrent,
         sys.thirdtd, sys.thirdcurrent, rel, sys.phimatrix, sys.dirtd,
-        sys.dirtd2, sys.worktd, sys.cosfd, sys.cosfdcurrent)
+        sys.dirtd2, sys.worktd, sys.cosfd, sys.cosfdcurrent, sys.generation)
 end
 
 # the relations `new` (host, or `nothing` for every junction sinusoidal)
@@ -343,7 +343,7 @@ function workspacetwin(sys::HBSystem)
         Ref(false), Ref(false), similar(sys.negsecondtd), Ref(false),
         similar(sys.thirdtd), Ref(false), sys.relations,
         similar(sys.phimatrix), similar(sys.dirtd), similar(sys.dirtd2),
-        similar(sys.worktd), similar(sys.cosfd), Ref(false))
+        similar(sys.worktd), similar(sys.cosfd), Ref(false), sys.generation)
 end
 
 """
@@ -403,44 +403,63 @@ column, which vanish whatever the values, are left out.
 """
 function linearterm(invLnm, Gnm, Cnm, wmodesm::Diagonal, wmodes2m::Diagonal,
     ::Type{T} = Float64) where {T<:AbstractFloat}
-    K = spaddkeepzeros(spaddkeepzeros(invLnm,
-        scalecolumns(Gnm, im .* wmodesm.diag)),
-        scalecolumns(Cnm, .-wmodes2m.diag))
-    return SparseMatrixCSC{Complex{T},Int}(K)
+    dg = im .* wmodesm.diag
+    dc = .-wmodes2m.diag
+    # the element types of `invLnm + Gnm*Diagonal(dg) + Cnm*Diagonal(dc)`
+    # summed in that order, stored zeros kept, in one merge of the three
+    # columns
+    Tg = promote_type(eltype(Gnm), eltype(dg))
+    Tc = promote_type(eltype(Cnm), eltype(dc))
+    T1 = promote_type(eltype(invLnm), Tg)
+    T2 = promote_type(T1, Tc)
+    return mergecolumns(Complex{T}, invLnm, Gnm, Cnm) do j, l, g, c
+        g = iszero(dg[j]) ? nothing : g
+        c = iszero(dc[j]) ? nothing : c
+        gs = isnothing(g) ? nothing : g*dg[j]
+        cs = isnothing(c) ? nothing : c*dc[j]
+        v1 = isnothing(l) ? (isnothing(gs) ? nothing : zero(T1) + gs) :
+            zero(T1) + (isnothing(gs) ? l : l + gs)
+        return isnothing(v1) ? (isnothing(cs) ? nothing : zero(T2) + cs) :
+            zero(T2) + (isnothing(cs) ? v1 : v1 + cs)
+    end
 end
 
-"""
-    scalecolumns(A::SparseMatrixCSC, d::AbstractVector)
-
-`A*Diagonal(d)` with every stored entry of a column whose `d` is nonzero
-kept, a zero valued one included, and the columns whose `d` is zero left
-empty.
-
-# Examples
-```jldoctest
-julia> A = JosephsonCircuits.SparseArrays.sparse([1, 2, 1], [1, 1, 2], [0.0, 2.0, 3.0], 2, 2);
-
-julia> JosephsonCircuits.scalecolumns(A, [2.0, 0.0])
-2×2 SparseArrays.SparseMatrixCSC{Float64, Int64} with 2 stored entries:
- 0.0   ⋅
- 4.0   ⋅
-```
-"""
-function scalecolumns(A::SparseMatrixCSC, d::AbstractVector)
+# The union of the patterns of the sparse matrices `A`, `B` and `C` of one
+# size as a matrix of element type `Tv`, its entry in column `j` the value
+# of `f(j, a, b, c)` at the entries `a`, `b` and `c` the three hold there,
+# `nothing` for one which holds none, not stored where `f` returns
+# `nothing`; built in one pass over the three, each column's rows in order
+function mergecolumns(f, ::Type{Tv}, A::SparseMatrixCSC, B::SparseMatrixCSC,
+    C::SparseMatrixCSC) where Tv
+    size(A) == size(B) == size(C) || throw(DimensionMismatch(
+        lazy"argument shapes must match"))
     colptr = Vector{Int}(undef, size(A, 2) + 1)
     colptr[1] = 1
-    for j in axes(A, 2)
-        colptr[j+1] = colptr[j] + (iszero(d[j]) ? 0 : length(nzrange(A, j)))
-    end
-    rowval = Vector{Int}(undef, colptr[end] - 1)
-    nzval = Vector{promote_type(eltype(A), eltype(d))}(undef, colptr[end] - 1)
-    for j in axes(A, 2)
-        iszero(d[j]) && continue
-        for (i, t) in enumerate(nzrange(A, j))
-            rowval[colptr[j] + i - 1] = rowvals(A)[t]
-            nzval[colptr[j] + i - 1] = nonzeros(A)[t]*d[j]
+    bound = nnz(A) + nnz(B) + nnz(C)
+    rowval = Vector{Int}(undef, bound)
+    nzval = Vector{Tv}(undef, bound)
+    ra, rb, rc = rowvals(A), rowvals(B), rowvals(C)
+    k = 1
+    @inbounds for j in axes(A, 2)
+        p, pend = SparseArrays.getcolptr(A)[j], SparseArrays.getcolptr(A)[j+1]
+        q, qend = SparseArrays.getcolptr(B)[j], SparseArrays.getcolptr(B)[j+1]
+        r, rend = SparseArrays.getcolptr(C)[j], SparseArrays.getcolptr(C)[j+1]
+        while p < pend || q < qend || r < rend
+            i = min(p < pend ? ra[p] : typemax(Int), q < qend ? rb[q] : typemax(Int),
+                r < rend ? rc[r] : typemax(Int))
+            a = p < pend && ra[p] == i ? nonzeros(A)[(p += 1) - 1] : nothing
+            b = q < qend && rb[q] == i ? nonzeros(B)[(q += 1) - 1] : nothing
+            c = r < rend && rc[r] == i ? nonzeros(C)[(r += 1) - 1] : nothing
+            v = f(j, a, b, c)
+            isnothing(v) && continue
+            rowval[k] = i
+            nzval[k] = v
+            k += 1
         end
+        colptr[j+1] = k
     end
+    resize!(rowval, k - 1)
+    resize!(nzval, k - 1)
     return SparseMatrixCSC(size(A)..., colptr, rowval, nzval)
 end
 
@@ -507,58 +526,51 @@ applyfftunscaled!(fd::AbstractArray{Complex{T}}, ::AbstractArray{T},
     ::Nothing) where T = fd
 
 """
-    plan_applyffttranspose(td::Array{T})
+    plan_ffttranspose(td::Array{T})
 
-Create the complex transform plan for [`applyffttranspose!`](@ref), the
-transpose of [`applyfft!`](@ref) on the same grid. A work array the size of
-the time domain grid is allocated for planning and discarded; the caller
-passes its own `padded` at apply time. The plan assumes the alignment every
-array Julia allocates has, so it serves the per-thread work arrays each
-caller allocates; FFTW refuses an array without it rather than computing
-on it.
+Create the complex transform plan of the transpose of [`applyfft!`](@ref) on
+the grid of `td`. Given covectors on the stored frequency domain
+coefficients and on their conjugates, placed together on the full spectrum
+of the grid as one array `W` ([`fullgridplace`](@ref)), the covector
+`alpha` on the time domain samples for which
+`sum(alpha .* td) == sum(P .* fd) + sum(Q .* conj.(fd))`, `fd` the
+coefficients `applyfft!` stores of any real `td`, is the forward complex
+transform of `W` over every dimension but the last, the junction index,
+divided by `prod(Nt)`, the normalization of `applyfft!`. This is a forward
+transform again, not a new kernel: the discrete Fourier matrix is
+symmetric.
+
+A work array the size of the time domain grid is allocated for planning and
+discarded; the caller transforms its own arrays. The plan assumes the
+alignment every array Julia allocates has, so it serves the per-thread work
+arrays each caller allocates; FFTW refuses an array without it rather than
+computing on it.
 """
-function plan_applyffttranspose(td::Array{T}) where T
-    padded = zeros(Complex{T}, size(td))
-    fftplan = FFTW.plan_fft(padded, 1:ndims(td)-1; flags = FFTW.ESTIMATE,
+function plan_ffttranspose(td::Array{T}) where T
+    work = zeros(Complex{T}, size(td))
+    fftplan = FFTW.plan_fft(work, 1:ndims(td)-1; flags = FFTW.ESTIMATE,
         timelimit = Inf)
     return fftplan
 end
 
 """
-    applyffttranspose!(alpha::Array{Complex{T}}, P::Array{Complex{T}},
-        padded::Array{Complex{T}}, fftplan)
+    fullgridplace(ind, fdims, tdims)
 
-Apply the transpose of [`applyfft!`](@ref): given a covector `P` on the
-stored frequency domain coefficients, compute the covector `alpha` on the
-time domain samples such that `sum(alpha .* td) == sum(P .* applyfft(td))`
-for every real time domain array `td`, exactly, including the truncated
-first dimension of the real transform.
-
-This is a forward transform again, not a new kernel: the discrete Fourier
-matrix is symmetric, so the transpose of the transform which produces the
-stored coefficients is the full complex transform of those coefficients
-zero padded along the first dimension (the only dimension the real
-transform truncates; [`applyfft!`](@ref) stores only its non negative
-harmonics), with the same `1/prod(Nt)` normalization. `padded` is a work
-array the size of the time domain grid and `alpha` may not alias it. The
-last dimension, the Josephson junction index, is not transformed, exactly
-as in [`applyfft!`](@ref).
-
-Used by the reverse order sensitivity contraction to transpose the map from
-the time domain samples to the Fourier coefficients of `cos(phi(t))`,
-through the same transform plans and normalization which define the forward
-map, for any number of tones.
+The place on the full spectrum of a grid of time samples of dimensions
+`tdims` of its stored Fourier coefficient `ind`, the stored coefficients
+having the dimensions `fdims`, and for a negative `ind` that of its
+conjugate, the coefficient of the negated frequency. [`applyfft!`](@ref)
+stores the non negative harmonics of the first dimension, the only one the
+real transform truncates, and every harmonic of the others, each at its own
+place on the full spectrum; the negated frequency is at the reflection of
+that place in every dimension.
 """
-function applyffttranspose!(alpha::Array{Complex{T}}, P::Array{Complex{T}},
-    padded::Array{Complex{T}}, fftplan) where T
-    fill!(padded, 0)
-    padded[CartesianIndices(P)] .= P
-    mul!(alpha, fftplan, padded)
-    invnormalization = 1/prod(size(padded)[1:end-1])
-    @inbounds for i in eachindex(alpha)
-        alpha[i] = alpha[i]*invnormalization
+function fullgridplace(ind::Integer, fdims::Dims, tdims::Dims)
+    k = Tuple(CartesianIndices(fdims)[abs(ind)])
+    if ind < 0
+        k = map((kd, n) -> mod(1 - kd, n) + 1, k, tdims)
     end
-    return alpha
+    return LinearIndices(tdims)[k...]
 end
 
 # s .= sin.(x) and c .= cos.(x) in one pass, a loop on the host and a
@@ -675,15 +687,22 @@ preconditioner setting the point it is rebuilt at, pays an O(n) comparison
 rather than a transform. The point a system is built with is `NaN`, which no
 point equals.
 """
-function setpoint!(sys::HBSystem, x::AbstractVector{<:Complex})
-    heldpoint(sys.x, x) && return sys
+setpoint!(sys::HBSystem, x::AbstractVector{<:Complex}) =
+    heldpoint(sys.x, x) ? sys : newpoint!(sys, x)
+setpoint!(sys::HBSystem, xr::AbstractVector{<:Real}) =
+    heldpoint(sys.xr, xr) ? sys : newpoint!(sys, xr)
+
+# The point `x` set as `setpoint!` sets it, without the comparison with the
+# held one, for a caller which has just made the point (a start, or a trial
+# of a line search), which the comparison, a read back on a device, would
+# find new. A point equal to the held one is transformed again, to the same
+# branch fluxes.
+function newpoint!(sys::HBSystem, x::AbstractVector{<:Complex})
     copyto!(sys.x, x)
     applycomplextoreal!(sys.xr, sys.nonlineartermplan, sys.x)
     return _setpoint!(sys, sys.x)
 end
-
-function setpoint!(sys::HBSystem, xr::AbstractVector{<:Real})
-    heldpoint(sys.xr, xr) && return sys
+function newpoint!(sys::HBSystem, xr::AbstractVector{<:Real})
     copyto!(sys.xr, xr)
     applyrealtocomplex!(sys.x, sys.nonlineartermplan, sys.xr)
     return _setpoint!(sys, sys.xr)
@@ -856,11 +875,11 @@ tohost(x::AbstractArray) = Array(x)
 Assemble the Jacobian of the harmonic balance nonlinear system at the point
 set with [`setpoint!`](@ref), in place, using the precomputed plans.
 Dispatches on the element type of the matrix: a complex matrix receives the complex
-holomorphic Jacobian (an approximation to the exact Jacobian, used by the
-[`QuasiNewton`](@ref) method, via [`assemblecomplexjacobian!`](@ref)) and a
+holomorphic Jacobian (an approximation to the exact Jacobian, which
+`debugJacobian` returns, via [`assemblecomplexjacobian!`](@ref)) and a
 real matrix the exact Jacobian of the equivalent real system (used by the
 [`Newton`](@ref) method, via [`assemblerealjacobian!`](@ref)). A
-[`DeviceValuedSparseMatrix`](@ref) receives the same into its device values,
+[`DeviceValuedSparseMatrix`](@ref) receives the real one into its device values,
 and nothing crosses to the host: the coefficients are already on the backend
 and the assembly runs there. The corresponding plan must have been provided
 when the [`HBSystem`](@ref) was constructed; the method taking a plan
@@ -904,14 +923,6 @@ function jacobian!(A::DeviceValuedSparseMatrix, sys::HBSystem)
     isnothing(sys.realjacobianplan) && throw(ArgumentError(
         "no real Jacobian plan was provided to this HBSystem."))
     assemblerealjacobian!(A.nzval, sys.realjacobianplan, cosphimatrix(sys))
-    return A
-end
-
-function jacobian!(A::DeviceValuedSparseMatrix{<:Complex}, sys::HBSystem)
-    isnothing(sys.complexjacobianplan) && throw(ArgumentError(
-        "no complex Jacobian plan was provided to this HBSystem."))
-    assemblecomplexjacobian!(A.nzval, sys.complexjacobianplan,
-        cosphimatrix(sys))
     return A
 end
 

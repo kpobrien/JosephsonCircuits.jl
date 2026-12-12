@@ -599,7 +599,7 @@ end
 
 """
     calcsensitivitystamps(sensitivityindices, psc, nm, lsys, phimatrix,
-        coupledbranches, Nmodes)
+        Nmodes)
 
 Build the [`SensitivityStamp`](@ref) of each component in
 `sensitivityindices`. The classification and the entries of a capacitor,
@@ -615,10 +615,10 @@ coefficients of `cos(phi(t))` of that junction through the same plan
 coupling and its truncation agree exactly.
 """
 function calcsensitivitystamps(sensitivityindices, psc::CompiledCircuit,
-    nm::CircuitMatrices, lsys, phimatrix, coupledbranches, Nmodes)
+    nm::CircuitMatrices, lsys, phimatrix, Nmodes)
 
     stamps = Vector{SensitivityStamp}(undef, length(sensitivityindices))
-    lookups = componentlookups(coupledbranches, nm.Ljb)
+    lookups = componentlookups(psc, nm.Ljb)
     # a sensitivity taken with respect to a port's reference impedance also
     # moves the wave normalization, so those components are recognized by
     # their role
@@ -711,7 +711,8 @@ end
 
 """
     calcsensitivityscaling!(gamma, beta, inputwave, sourcecurrents,
-        portindices, portimpedances, componenttypes, wmodes, Nmodes)
+        portindices, portimpedances, componenttypes, wmodes, Nmodes,
+        table = nothing)
 
 Calculate the scalars which convert the derivative of the node fluxes into
 the derivative of the scattering parameters. Writing the output wave of
@@ -740,16 +741,19 @@ component node order, so their ratio enters the contraction. Without it the
 sensitivities of any output at a port written with its nodes in the opposite
 order of the branch orientation would have the wrong sign, even though the
 scattering parameters themselves, which use `s` consistently in both the
-input and the output waves, would be correct.
+input and the output waves, would be correct. A port value which depends
+on the frequency is read from `table` as [`calcoutputwaves!`](@ref) reads
+it.
 """
 function calcsensitivityscaling!(gamma, beta, inputwave, sourcecurrents,
-    portindices, portimpedances, componenttypes, wmodes, Nmodes)
+    portindices, portimpedances, componenttypes, wmodes, Nmodes,
+    table = nothing)
 
     for i in eachindex(portindices)
         for j in 1:Nmodes
             row = (i-1)*Nmodes + j
             portimpedance = calcimpedance(portimpedances[i],
-                componenttypes[portindices[i]], wmodes[j])
+                componenttypes[portindices[i]], wmodes[j], table, j)
             kval = portwavescale(portimpedance, wmodes[j])
             # the orientation of the port branch relative to the node order
             # of the port component
@@ -787,6 +791,11 @@ function StampContraction(stamps::AbstractVector{SensitivityStamp},
         zeros(Complex{Float64}, nr, NPM), zeros(Complex{Float64}, nr, NPM),
         zeros(Complex{Float64}, NPM, NPM))
 end
+# the bytes of the arrays of `StampContraction(stamps, NPM)`
+stampcontractionbytes(stamps::AbstractVector{SensitivityStamp}, NPM::Integer) =
+    (sum(s -> nnz(s.pattern.matrix), stamps; init = 0) +
+        2*maximum(s -> length(s.pattern.rows), stamps; init = 0)*NPM +
+        NPM^2)*sizeof(Complex{Float64})
 
 # The contraction of the stamp `k`, factored, into `work.contraction`: its
 # values at the mode frequencies `wmodes` filled into its pattern, the
@@ -871,7 +880,6 @@ impedances.
 function calcSsensitivity!(Ssensitivity, stamps, dAop, dA, dAphin, phin,
     phinadjoint, S, gamma, beta, work::StampContraction, wmodes, Nmodes)
 
-    NPM = size(phin, 2)
     contraction = work.contraction
     fill!(Ssensitivity, 0)
     for (k, stamp) in enumerate(stamps)
@@ -893,27 +901,60 @@ function calcSsensitivity!(Ssensitivity, stamps, dAop, dA, dAphin, phin,
             mul!(contraction, transpose(phinadjoint), dAphin, true, true)
         end
 
+        addSsensitivity!(Ssensitivity, slot, stamp, contraction, S, gamma,
+            beta, Nmodes)
+    end
+    return nothing
+end
+
+"""
+    contractedSsensitivity!(Ssensitivity, stamps, contractions, S, gamma,
+        beta, Nmodes)
+
+The scattering parameter sensitivities of [`calcSsensitivity!`](@ref) from
+the contractions `transpose(phinadjoint)*dA_k*phin` of its `stamps`,
+`contractions[:, :, k]` that of stamp `k` with its operating point
+contribution, formed where the solutions are (see
+[`contractsensitivities!`](@ref)). Overwrites `Ssensitivity`.
+"""
+function contractedSsensitivity!(Ssensitivity, stamps, contractions, S,
+    gamma, beta, Nmodes)
+    fill!(Ssensitivity, 0)
+    for (k, stamp) in enumerate(stamps)
+        slot = stamp.parameter == 0 ? k : stamp.parameter
+        addSsensitivity!(Ssensitivity, slot, stamp,
+            view(contractions, :, :, k), S, gamma, beta, Nmodes)
+    end
+    return nothing
+end
+
+# Add to the output slot `slot` the sensitivities of `stamp` whose
+# contraction against the adjoint and the forward solutions is
+# `contraction`, scaled by the output and the input waves, and the wave
+# normalization term when the stamp's component is a port impedance.
+function addSsensitivity!(Ssensitivity, slot, stamp::SensitivityStamp,
+    contraction, S, gamma, beta, Nmodes)
+    NPM = size(contraction, 1)
+    for b in 1:NPM
+        for a in 1:NPM
+            Ssensitivity[a,b,slot] += -gamma[a]*beta[b]*contraction[a,b]
+        end
+    end
+
+    # the wave normalization term when the component is a port impedance
+    if stamp.portindex > 0
+        p = stamp.portindex
         for b in 1:NPM
             for a in 1:NPM
-                Ssensitivity[a,b,slot] += -gamma[a]*beta[b]*contraction[a,b]
-            end
-        end
-
-        # the wave normalization term when the component is a port impedance
-        if stamp.portindex > 0
-            p = stamp.portindex
-            for b in 1:NPM
-                for a in 1:NPM
-                    sI = S[a,b] + (a == b ? 1 : 0)
-                    correction = zero(Complex{Float64})
-                    if (a-1) ÷ Nmodes + 1 == p
-                        correction += sI/2
-                    end
-                    if (b-1) ÷ Nmodes + 1 == p
-                        correction += sI/2
-                    end
-                    Ssensitivity[a,b,slot] -= correction*stamp.portscale
+                sI = S[a,b] + (a == b ? 1 : 0)
+                correction = zero(Complex{Float64})
+                if (a-1) ÷ Nmodes + 1 == p
+                    correction += sI/2
                 end
+                if (b-1) ÷ Nmodes + 1 == p
+                    correction += sI/2
+                end
+                Ssensitivity[a,b,slot] -= correction*stamp.portscale
             end
         end
     end

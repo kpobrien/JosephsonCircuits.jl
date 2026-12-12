@@ -16,7 +16,7 @@
         sensitivitynames::AbstractVector = String[],
         sensitivityresidual = nothing, sensitivitymode = :auto,
         returnSsensitivity = false,
-        factorization = nothing, backend = CPU())
+        factorization = nothing, backend = CPU(), reuse = nothing)
 
 Sweep the weak signal frequencies `w` through the circuit linearized about
 the operating point `nonlinear` found by [`hbnlsolve`](@ref), or through
@@ -25,11 +25,18 @@ idler modes, ports and pumps is supported. The scattering parameters,
 noise scattering parameters, quantum efficiency, commutation relations,
 node fluxes and voltages, and sensitivities are computed on request.
 
+$(_DOC_STABLELINEARIZATION)
+
 The linearized system is solved in the same modified nodal analysis
 formulation as the nonlinear one (see [`hbnlsolve`](@ref)), without gauge
 fixing rows because a mode at (numerically) zero total frequency is
 rejected with an `ArgumentError`; estimate a direct current limit from a
-sequence of decreasing nonzero frequencies instead.
+sequence of decreasing nonzero frequencies instead. Two modes which
+commensurate pump tones put at one frequency are rejected the same way,
+as [`hbnlsolve`](@ref) rejects them: write such tones as one. A signal
+and its idler at one frequency, at the degenerate point of an amplifier,
+are two modes of opposite sign and are kept; the noise outputs treat
+them as independent inputs, the limit of the nondegenerate amplifier.
 
 # Arguments
 - `w`: the signal angular frequency or frequencies in radians per second,
@@ -54,7 +61,12 @@ sequence of decreasing nonzero frequencies instead.
     a pump held fixed while the values move, which is what the
     sensitivities at a fixed operating point differentiate; for the
     circuit's own operating point, solve it at the same values, as
-    [`hbsolve`](@ref) does.
+    [`hbsolve`](@ref) does. One solved for a circuit of other equations,
+    with other components, kinds of component, nodes, current-phase
+    relations, couplings, ports or scattering blocks, or whose relations
+    or blocks were changed in place since, is refused, and so is one of
+    the same circuit with its components listed in another order (see
+    [`checkoperatingpoint`](@ref)); the temperatures are this circuit's.
 - `threewavemixing = false`: retain the odd pump harmonics around the
     signal, through which three wave mixing couples the modes.
 - `fourwavemixing = true`: retain the even pump harmonics around the
@@ -78,33 +90,87 @@ $(_DOC_SENSNAMES)
 $(_DOC_SENSMODE)
 $(_DOC_SSENS)
 - `factorization = nothing`: the factorization of the linearized system
-    matrix at each frequency: [`KLUfactorization`](@ref),
-    [`LUfactorization`](@ref), [`CUDSSFactorization`](@ref) on a device,
-    or [`BlockFactorization`](@ref) for dense node blocks (`Nmodes`
-    unknowns per node, [`SparseBlockFactorization`](@ref)). `nothing`
-    takes the backend's sparse factorization for one tone, KLU on the host
-    and cuDSS on a device, and the block factorization for two or more
-    tones when its factors, a set per host batch, fit in half the free
-    memory ([`linearizedfactorization`](@ref)). The block factorization
-    pivots only within its dense blocks and stops at a singular one, which
-    a nonsingular matrix can have: chosen by `nothing`, the sweep then
-    runs again on the backend's sparse factorization, and given explicitly
-    it throws the `SingularException`. On a device the choice also picks the
-    solver of the batch: a sparse factorization is solved by cuDSS, a
-    `BlockFactorization` by the batched block factorization.
-    [`QRfactorization`](@ref) is refused: the noise, the sensitivities and
-    the adjoint node outputs solve the transposed system on the factors of
-    each frequency, which the sparse QR does not provide.
-    The precision of the solutions is the factorization's:
-    `BlockFactorization(precision = Float32)` refines single precision
-    factors against the double residual to double accuracy, and
-    `BlockFactorization(precision = Float32, refine = false)` solves each
-    frequency entirely in single precision, for the cases where single
-    precision scattering parameters are enough, with an accuracy which
-    falls with the conditioning of the system (see
-    [`BlockFactorization`](@ref)); the outputs are returned in double
-    either way.
+    matrix at each frequency: [`StructuredFactorization`](@ref), node
+    blocks of `Nmodes` unknowns per node which stay diagonal in the modes
+    where only linear components fill them, on either backend,
+    [`KLUFactorization`](@ref) or [`LUFactorization`](@ref) on the host,
+    and [`CUDSSFactorization`](@ref) on a device with CUDSS.jl loaded,
+    batched. `nothing` takes `StructuredFactorization()` on both, at every
+    tone count ([`linearizedfactorization`](@ref)). Its plan, the matching
+    of node blocks and their order, is made once a sweep from the matrix at
+    the first frequency of `w`, matched by its equilibrated values on both
+    backends ([`matchsweep!`](@ref)), the blocks whose pivots fail there, on a
+    device those whose pivots the first batch of frequencies replaces,
+    delayed to the end of the order ([`searchedplan`](@ref
+    JosephsonCircuits.StructuredLU.searchedplan), [`delaysweep!`](@ref)),
+    so reordering or splitting `w` changes the
+    results at the level of rounding, within the solves' accuracy. The host's batches each
+    hold factors of their own, and as many run at once as fit in the free
+    memory less a margin ([`concurrentbatches`](@ref)): fewer than `nbatches` when
+    they do not all fit, never fewer than one, and an `ArgumentError` naming
+    the bytes when one exceeds the host's memory. The structured factorization pivots only within its node
+    blocks, so a nonsingular matrix can have a singular one, and a small
+    pivot which needs a row interchange across nodes can leave its factors
+    inaccurate. Every solve of a sweep, on the host through any
+    factorization and on a device, is therefore measured on its residual
+    against the assembled matrix and accepted where its componentwise
+    backward error is within ten epsilons, the error of a backward stable
+    solve; above that it is refined while each step at least halves the
+    error, and where the refinement stalls, the rows which read only
+    entries of rounding size are judged by row, and no row more closely
+    than the rounding of its coefficients. A solve still above the
+    acceptance takes one recovery, and a frequency whose solve is above
+    it after that is refused: its outputs are `NaN`, `solverinfo` counts
+    it as `unresolved` and one warning names the frequencies; no other
+    factorization is taken. `solverinfo` counts the host's solves
+    checked as `checked`. The check costs a residual a solve, one pass
+    over the matrix's stored entries for every right-hand side.
+    `StructuredFactorization(check = false)` takes no residual, faster:
+    only the solves of factors whose matching moved a row block or does
+    not suit the frequency's values, or whose solution is not finite, are
+    checked, so a solve can be inaccurate far beyond the system's
+    condition. The recovery of the host's structured factors, at a
+    frequency with a singular block or a solve above the acceptance, is
+    a factorization of the frequency with a matching and a plan of its
+    own values, its failed blocks delayed, as a device sweep does, and
+    with KLU where those factors meet a singular block or their solve
+    misses the acceptance; `solverinfo` counts the frequency as
+    `recovered`. Each worker searches for such a plan at its first
+    recovery and keeps it for its later ones, which factorize it again
+    where its matching suits their values and search again where it does
+    not; where the search finds the sweep's own plan, its later recoveries
+    are KLU's. Which factorization a recovered frequency takes thus depends
+    on how `nbatches` splits the frequencies among the workers; each split's
+    solve passes the same acceptance, and the difference of
+    their results grows with the condition of the frequency's system.
+    [`KLUFactorization`](@ref)'s recovery is a factorization with pivots
+    of the frequency's own values; the other host factorizations have
+    none. On a device the systems of a batch of frequencies are
+    factorized together in the nested dissection of the node graph, with
+    the matching made once a sweep from the matrix at the first frequency,
+    and a frequency whose solve misses the acceptance is factorized again
+    on its own with a matching of its own values, `checked` and
+    `recovered` in `solverinfo`, as cuDSS's sweep does, and by cuDSS's
+    factorization with matching when CUDSS.jl is loaded and the
+    structured factors with matching miss it still
+    ([`resolvematched!`](@ref)). [`QRFactorization`](@ref) is refused: the noise, the    taken. [`QRFactorization`](@ref) is refused: the noise, the
+    sensitivities and the adjoint node outputs solve the transposed system
+    on the factors of each frequency, which the sparse QR does not provide.
+    Where the transposed system is solved and the outputs read the
+    forward solutions only at the ports (the noise outputs without the
+    node fluxes, the voltages or the sensitivities), the port responses
+    are read from the transposed solutions and the system itself is not
+    solved, on the host as on a device.
+    The sweep factorizes in double precision: a `CUDSSFactorization` or a
+    `StructuredFactorization` with another `precision` is refused.
 $(_DOC_LINBACKEND)
+- `reuse = nothing`: a [`LinearizedReuse`](@ref), which keeps what a device
+    sweep builds (its batches, their staging, and its factors' plan or
+    cuDSS's analysis) for the
+    next device sweep of a system with the same pattern, modes, frequency
+    count and outputs, which rewrites the values rather than building them
+    again, as a gain map's points do; a sweep on the host does not read
+    it.
 - `symfreqvar = nothing`: deprecated, the parameter a frequency dependent
     value was written as an expression in. Write the value as a
     [`FrequencyDependent`](@ref) closure of the frequency instead.
@@ -351,7 +417,8 @@ function hblinsolve(w::Vector{Float64}, psc::CompiledCircuit,
     returnSsensitivity::Bool = false, returnZ = nothing,
     returnZadjoint = nothing, returnZsensitivity = nothing,
     returnZsensitivityadjoint = nothing,
-    factorization = nothing, backend = CPU(), debuglsys = false)
+    factorization = nothing, backend = CPU(),
+    reuse = nothing, debuglsys = false)
 
     # the inputs and options which do not need the pump, refused before
     # anything is built
@@ -376,23 +443,21 @@ function hblinsolve(w::Vector{Float64}, psc::CompiledCircuit,
         voltageadjoint = returnvoltageadjoint)
     wantsnoise = returnSnoise || returnQE || returnCM || returnCnoise ||
         returnnbar || returnVout
-    # whether the package chooses the factorization (`linearizedfactorization`)
-    automatic = isnothing(factorization)
     s = linearizedsetup(w, psc, vvn, signalfreq, nonlinear,
         factorization, backend, temperature; nbatches = nbatches,
-        wantsnoise = wantsnoise,
-        blocksensitivities = !isempty(sensitivityblockpairs))
+        wantsnoise = wantsnoise)
     (; Nsignalmodes, signalnm, phimatrix, wpumpmodes, Nnodes,
         nodeindices, componenttypes, Nbranches,
         coupledbranches, Nauxmna, Nnodalmna, ports, portnumbers, vvn,
-        modes, bnm, channels, ssys, lsys, factorization, refine,
+        modes, bnm, channels, ssys, lsys, factorization,
         pumpfactorization, ondevice) = s
     sensitivity, sensitivitynames, sensitivityindices =
         linearizedsensitivity(; psc, nonlinear, sensitivityresidual,
             sensitivitynames = String[String(n) for n in sensitivitynames],
             sensitivitypairs, sensitivityblockpairs, Nsignalmodes,
-            signalnm, phimatrix, coupledbranches, ssys, lsys,
-            pumpfactorization, sensitivitymode, returnSsensitivity)
+            signalnm, phimatrix, ssys, lsys,
+            pumpfactorization, sensitivitymode, returnSsensitivity,
+            Nfrequencies = length(w), backend)
     if debuglsys
         return (lsys=lsys, bnm=bnm, wpumpmodes=wpumpmodes,
             factorization=factorization,
@@ -422,28 +487,16 @@ function hblinsolve(w::Vector{Float64}, psc::CompiledCircuit,
     # otherwise.
     Ncomponents = isempty(sensitivitypairs) && isempty(sensitivityblockpairs) ?
         length(sensitivitynames) : nsensitivityparameters
-    sweepargs = (; w, backend, nbatches, Ncomponents,
-        Nsignalmodes, wpumpmodes, Nnodes, nodeindices, componenttypes,
-        ports, bnm, channels, lsys, sensitivity, ondevice, requests)
-    outputarrays = try
-        Base.invokelatest(linearizedsweep!; sweepargs..., factorization, refine)
-    catch err
-        # A node block can be singular in a nonsingular matrix, and the block
-        # factorization, which pivots within node blocks only, stops there.
-        # When the package chose it, the sweep runs again on the backend's
-        # sparse factorization, which pivots across the matrix; one given
-        # explicitly throws.
-        automatic && factorization isa BlockFactorization &&
-            err isa SingularException || rethrow()
-        Base.invokelatest(linearizedsweep!; sweepargs...,
-            factorization = defaultfactorization(ondevice ? backend : CPU()),
-            refine = true)
-    end
+    outputarrays, refinement = Base.invokelatest(linearizedsweep!; w,
+        backend, nbatches, Ncomponents, Nsignalmodes, wpumpmodes, Nnodes,
+        nodeindices, componenttypes, ports, bnm, channels, lsys, sensitivity,
+        ondevice, requests, reuse, factorization)
 
     return linearizedoutputs(; psc, outputarrays, w, keyedarrays,
         sensitivitylabels, Nsignalmodes, Nnodes, nodeindices,
         componenttypes, Nbranches, ports, portnumbers, modes,
-        sensitivitynames, sensitivityindices, channels, ssys, requests)
+        sensitivitynames, sensitivityindices, channels, ssys, requests,
+        refinement)
 end
 
 # the signal modes: the signal and the idlers offset from it by pump
@@ -456,14 +509,10 @@ signalfrequencies(Nmodulationharmonics; threewavemixing, fourwavemixing,
 
 # the factorization of the pump Jacobian of the operating point
 # sensitivities: the linearized solve's when it is a host sparse
-# factorization, and KLU otherwise. A block factorization does not apply,
-# since the Jacobian has the real layout's blocks rather than the signal
-# modes'; cuDSS factorizes on a device and has no transposed solve, while
-# the Jacobian and every right hand side it is solved against are on the
-# host.
+# factorization, and KLU otherwise: cuDSS factorizes on a device, while the
+# Jacobian and every right hand side it is solved against are on the host.
 pumpjacobianfactorization(factorization) =
-    factorization isa Union{BlockFactorization,CUDSSFactorization} ?
-        KLUfactorization() : factorization
+    factorization isa CUDSSFactorization ? KLUFactorization() : factorization
 
 # the node voltages from the node fluxes: the voltage is the time
 # derivative of the flux, which in the frequency domain is multiplication by
@@ -513,12 +562,6 @@ function linearizedmodulation(psc::CompiledCircuit, signalnm::CircuitMatrices,
 
     else
 
-        # the operating point has to be this circuit's: its junction
-        # branches are the columns of the pump modulation read below
-        (length(nonlinear.Ljb) == length(signalnm.Ljb) &&
-            nonlinear.Ljb.nzind == signalnm.Ljb.nzind) || throw(ArgumentError(
-            "the nonlinear solution is of another circuit: its branches or its junctions differ from this circuit's."))
-
         pumpfreq = nonlinear.frequencies
         # the signal modes are modulation harmonics of each pump tone
         length(pumpfreq.Nw) == length(signalfreq.Nw) || throw(ArgumentError(
@@ -544,17 +587,24 @@ function linearizedmodulation(psc::CompiledCircuit, signalnm::CircuitMatrices,
         phimatrixtd, irfftplan, rfftplan = plan_applynl(phimatrix, CPU())
 
         # arrange the pump branch fluxes for the inverse real transform,
-        # conjugate modes included
-        branchflux = nonlinear.Rbnm*nonlinear.nodeflux[:]
+        # conjugate modes included: those of the junctions' rows, read from
+        # the product of the whole incidence, which costs less than
+        # slicing its rows
+        junctionflux = (nonlinear.Rbnm*nonlinear.nodeflux[:])[nonlinear.Ljbm.nzind]
         phivectortomatrix!(
-            branchflux[nonlinear.Ljbm.nzind], phimatrix,
+            junctionflux, phimatrix,
             vectomatmap, conjsourceindices, conjtargetindices,
             length(nonlinear.Ljb.nzval)
         )
 
         # The Fourier coefficients of the derivative of the current-phase
         # relation at the pump, `cos(phi(t))` for the Josephson relation,
-        # which is what modulates the linearized system.
+        # which is what modulates the linearized system. They and the values
+        # of the system matrix they assemble are formed on the host whatever
+        # the backend, once a sweep: the host holds the matrix whose pattern
+        # the factorizations analyze, and the work grows with the junctions
+        # and modes, not with the frequencies. A device transform would save
+        # a negligible fraction of a device sweep and need the assembly there.
         relations = calcjunctionrelations(psc.componenttypes, psc.nodeindices,
             psc.junctioncprs, psc.topology.edge2indexdict, nonlinear.Ljb)
         if isnothing(relations)
@@ -584,25 +634,24 @@ end
 
 """
     linearizedsetup(w, psc, vvn, signalfreq, nonlinear,
-        factorization, backend, temperature; nbatches, wantsnoise,
-        blocksensitivities)
+        factorization, backend, temperature; nbatches, wantsnoise)
 
-The first stage of [`hblinsolve`](@ref): the circuit matrices at the
-signal mode count, the pump's cosine transform from the nonlinear solution
-(or unity without one), the mode frequencies and the checks on them, the
+The first stage of [`hblinsolve`](@ref): the circuit matrices at the signal
+mode count, the pump's cosine transform from the nonlinear solution (or
+unity without one), the mode frequencies and the checks on them, the
 modified nodal analysis padding, the port sources, the noise channels with
-their temperatures, the [`HBLinearizedSystem`](@ref) with its system
-matrix assembled, and the factorization the sweep uses, chosen for the
-host when `blocksensitivities` says that sensitivities with respect to
-scattering block parameters are asked for, whose stamps keep the sweep
-there. Returned as a named tuple whose fields the later stages read by
-name.
+their temperatures, the [`HBLinearizedSystem`](@ref) with its system matrix
+assembled, and the factorization the sweep uses. Returned as a named
+tuple whose fields the later stages read by name.
 """
 function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
     vvn::Vector{Any}, signalfreq::Frequencies,
     nonlinear, factorization, backend, temperature;
-    nbatches::Integer, wantsnoise::Bool, blocksensitivities::Bool)
-    checkisolatedsubnetworks(psc)
+    nbatches::Integer, wantsnoise::Bool)
+    checkisolatedsubnetworks(psc, subnetworks(psc, vvn))
+    # the operating point has to be one of this circuit's equations, which
+    # are linearized about it
+    isnothing(nonlinear) || checkoperatingpoint(nonlinear, psc)
     Nsignalmodes = length(signalfreq.modes)
     # the numeric matrices at the signal mode count, which differs from the
     # pump's
@@ -624,6 +673,13 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
         modescales = Float64[sum(j -> abs(mode[j]*wpumptuple[j]),
             eachindex(wpumptuple)) for mode in signalfreq.modes]
         nterms = 1 + length(wpumptuple)
+        # two modes of commensurate pump tones at one frequency are one
+        # mode of the periodic state, and are refused as the pump solve
+        # refuses them; a mode and one at the opposite frequency are a
+        # signal and its idler at a degenerate point, which are two; without
+        # a pump every mode is the signal's and none couples to another
+        isnothing(nonlinear) ||
+            checkcoincidentmodes(signalfreq.modes, wpumptuple; conjugates = false)
         # the noise waves and the device stamps of the sweep are written for
         # nonzero mode frequencies, which this refusal guarantees them
         for wi in w
@@ -661,23 +717,22 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
     # inductance entries would otherwise diverge as the coupling coefficient
     # approaches one. No gauge fixing rows are needed, because a mode at
     # zero total frequency is not permitted.
-    checkstaticstiffnessvalues(psc.componenttypes, signalnm.vvn)
-    # the auxiliary unknowns: the branch currents of the mutually coupled
+    # the auxiliary unknowns: the currents of the mutually coupled
     # inductors and the port currents of the scattering blocks; resistors
     # are node conductances, as in hbnlsolve
-    coupledbranches = mnacoupledbranches(signalnm.Mb)
+    coupledbranches = signalnm.coupledbranches
     Nauxscattering = countscatteringports(psc)*Nsignalmodes
     Nauxmna = length(coupledbranches)*Nsignalmodes + Nauxscattering
     Nnodalmna = (psc.Nnodes-1)*Nsignalmodes
     # the frequency independent augmentation, filled below
     Amna0 = spzeros(Complex{Float64}, Nnodalmna + Nauxmna, Nnodalmna + Nauxmna)
     if !isempty(coupledbranches)
-        # the coupled inductor branches, which `numericmatrices` excludes
-        # from the inverse inductance matrix: their constitutive equations
-        # and Kirchhoff current law couplings, with unscaled branch currents
+        # the coupled inductors, which `numericmatrices` leaves out of
+        # the inverse inductance matrix: their constitutive equations
+        # and Kirchhoff current law couplings, with unscaled currents
         # as the auxiliary variables (Lscale = 1) to match the unscaled
         # matrices of this solver
-        AmnaL = calcAmnaind(coupledbranches, signalnm.Lb, signalnm.Mb,
+        AmnaL = calcAmnaind(coupledbranches, signalnm.Lc,
             topology.Rbn, Nsignalmodes, Nnodalmna, Nnodalmna + Nauxmna, 1)
         Amna0 = spaddkeepzeros(Amna0, AmnaL)
     end
@@ -693,12 +748,9 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
     portindices = signalnm.portindices
     portnumbers = signalnm.portnumbers
     portimpedances = signalnm.portimpedances
-    # the physical temperature of each port's termination, in the order of
-    # the port axes
-    porttemperatures = terminationtemperatures(psc, portnumbers)
-    # the ports as the sweep, its workers and the outputs read them
-    ports = (indices = portindices, impedances = portimpedances,
-        temperatures = porttemperatures)
+    # the input each port's termination sends in, in the order of the port
+    # axes
+    portbaths = terminationbaths(psc, portnumbers)
     vvn = signalnm.vvn
     modes = signalfreq.modes
 
@@ -737,24 +789,16 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
         signalnm.frequencydependent, Amna0, wpumpmodes; scattering = ssys)
     Asparse = lsys.Asparse
 
-    # The sweep runs on the backend when it is a device and no block
-    # sensitivity is asked for, whose stamps are rebuilt per frequency on
-    # the host; otherwise on host threads. The factorization when none was
-    # given is chosen for where the sweep runs and, on the host, for its
-    # batches, which factorize their frequencies each into factors of their
-    # own (see `linearizedfactorization`).
-    ondevice = !(backend isa CPU) && !blocksensitivities
-    if isnothing(factorization)
-        factorization = linearizedfactorization(Asparse, Nsignalmodes,
-            length(first(signalfreq.modes)), ondevice ? backend : CPU();
-            nbatches = min(nbatches, length(w)))
-    elseif factorization isa CUDSSFactorization && !ondevice
-        # on a device backend, since `checksweepoptions` refused the host's
-        throw(ArgumentError("the sweep of this circuit runs on the host, because a block sensitivity is asked for, and CUDSSFactorization factorizes on a device; leave `factorization` to its default or pass a host factorization such as KLUfactorization()."))
-    end
-    # whether single precision block factors refine to double: the
-    # factorization's choice, and moot for any other factorization
-    refine = !(factorization isa BlockFactorization) || factorization.refine
+    # The sweep runs on the backend when it is a device, and on host
+    # threads otherwise. The factorization when none was given is the same
+    # wherever the sweep runs (see `linearizedfactorization`).
+    ondevice = !(backend isa CPU)
+    isnothing(factorization) && (factorization = linearizedfactorization())
+
+    # the node blocks of the coupled inductors' currents, after the nodes'
+    factorization = factorizationlayout(factorization, Nsignalmodes;
+        backend = ondevice ? backend : CPU(),
+        currents = (Nnodes - 1) .+ eachindex(coupledbranches))
 
     # the noise channels of the dissipative scattering blocks, which
     # follow the lumped noise channels in the rows of the noise scattering
@@ -777,7 +821,8 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
         noiseportimpedanceindices, noiseplan, ssys, temperature)
     # the sign of each channel in the commutation relations, which only
     # the channels of the conjugate kind of a block which states its noise
-    # reverse
+    # reverse; a lumped channel's is decided at each mode, where the sweep
+    # reads it (see `noiserowkinds!`)
     channelsigns = noisechannelsigns(noiseportimpedanceindices, noiseplan,
         ssys)
 
@@ -791,11 +836,20 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
     # a frequency dependent value is the row of its function in the
     # system's table of their values, which a sweep fills once a mode
     fd = lsys.frequencydependent
+    # the impedances of the ports as their waves read them, a frequency
+    # dependent one, which its termination's stamp entered in the table, the
+    # row of its function
+    waveimpedances = portimpedances
     if !isnothing(fd)
         rows = IdDict{Any,Int}(f => k for (k, f) in enumerate(fd.providers))
         noiseportimpedances = Any[z isa FrequencyDependent ?
             TableRow(rows[z.f]) : z for z in noiseportimpedances]
+        waveimpedances = Any[z isa FrequencyDependent && haskey(rows, z.f) ?
+            TableRow(rows[z.f]) : z for z in portimpedances]
     end
+    # the ports as the sweep, its workers and the outputs read them
+    ports = (indices = portindices, impedances = portimpedances,
+        waveimpedances = waveimpedances, baths = portbaths)
     # the channels as the sweep, its workers and the outputs read them
     channels = (indices = noiseportimpedanceindices,
         impedances = noiseportimpedances, plan = noiseplan,
@@ -807,7 +861,7 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
     assemblesystemmatrix!(Asparse, lsys, wmodes)
 
     pumpfactorization = pumpjacobianfactorization(factorization)
-    return (; Nsignalmodes, signalnm, phimatrix, wpumpmodes, Nnodes, nodeindices, componenttypes, Nbranches, coupledbranches, Nauxmna, Nnodalmna, ports, portnumbers, vvn, modes, bnm, channels, ssys, lsys, factorization, refine, pumpfactorization, ondevice)
+    return (; Nsignalmodes, signalnm, phimatrix, wpumpmodes, Nnodes, nodeindices, componenttypes, Nbranches, coupledbranches, Nauxmna, Nnodalmna, ports, portnumbers, vvn, modes, bnm, channels, ssys, lsys, factorization, pumpfactorization, ondevice)
 end
 
 """
@@ -815,12 +869,13 @@ end
         Nauxmna::Integer)
 
 The right hand sides of the linearized sweep: a unit current source at
-each port and mode, in the node basis, with `Nauxmna` zero rows for the
-auxiliary unknowns below the nodal ones. The source of the port on branch
-`b` at mode `j` is the row `(b-1)*Nmodes + j` of the branch incidence
-`Rbnm`, so each column is read off `Rbnm` in one pass over its stored
-entries, the columns in the order of `portbranches`, the modes of each
-port in turn.
+each port and mode, in the node basis, with `Nauxmna` empty rows for the
+auxiliary unknowns below the nodal ones, as a sparse matrix, since each
+column has an entry at the one or two nodes of its port. The source of the
+port on branch `b` at mode `j` is the row `(b-1)*Nmodes + j` of the branch
+incidence `Rbnm`, so each column is read off `Rbnm` in one pass over its
+stored entries, the columns in the order of `portbranches`, the modes of
+each port in turn.
 """
 function portsources(Rbnm::SparseMatrixCSC, portbranches, Nmodes::Integer,
     Nauxmna::Integer)
@@ -829,21 +884,22 @@ function portsources(Rbnm::SparseMatrixCSC, portbranches, Nmodes::Integer,
     for (i, b) in enumerate(portbranches), j in 1:Nmodes
         column[(b - 1)*Nmodes + j] = (i - 1)*Nmodes + j
     end
-    bnm = zeros(Complex{Float64}, size(Rbnm, 2) + Nauxmna,
-        length(portbranches)*Nmodes)
+    I, J, V = Int[], Int[], Complex{Float64}[]
     rows, vals = rowvals(Rbnm), nonzeros(Rbnm)
     @inbounds for n in axes(Rbnm, 2), k in nzrange(Rbnm, n)
         c = column[rows[k]]
-        iszero(c) || (bnm[n, c] += vals[k])
+        iszero(c) || (push!(I, n); push!(J, c); push!(V, vals[k]))
     end
-    return bnm
+    return sparse(I, J, V, size(Rbnm, 2) + Nauxmna,
+        length(portbranches)*Nmodes)
 end
 
-# the physical temperature of the termination of each port of `portnumbers`
-# (see `MatchedTermination`), zero for a port which owns none
-function terminationtemperatures(psc::CompiledCircuit, portnumbers)
-    byport = Dict(p.number => p.temperature for p in psc.ports)
-    return Float64[byport[n] for n in portnumbers]
+# the input the termination of each port of `portnumbers` sends in (see
+# `portbath`): the temperature of its matched load, or `nothing` for a port
+# written `termination = nothing`, whose field enters nowhere
+function terminationbaths(psc::CompiledCircuit, portnumbers)
+    byport = Dict(p.number => p.bath for p in psc.ports)
+    return Union{Nothing,Float64}[byport[n] for n in portnumbers]
 end
 
 """
@@ -854,12 +910,163 @@ contraction, one complex value per stored entry of the linearized system
 matrix per component, which the sweep holds throughout. With
 `sensitivitymode = :auto` the reverse order, whose memory does not grow
 with the number of components (see [`REVERSESENSITIVITYCHUNKBYTES`](@ref)),
-is taken when the stamps would exceed it.
+is taken when the stamps would exceed it, whatever the operations of the
+two orders ([`reverseorder`](@ref)).
 """
 const FORWARDSENSITIVITYSTAMPBYTES = 256*2^20
 
 """
-    linearizedsensitivity(; ..., reversecrossover = 8)
+    ContractionSizes
+
+The sizes the operations of the two orders of the operating point
+contraction are counted by ([`contractionoperations`](@ref)): the residual
+derivative columns `components`, the signal `frequencies`, the port modes
+`NPM`, which are the outputs and the inputs, the `rows` and the stored
+`entries` of the linearized system matrix, the `couplings` of its
+Josephson map (the pairs of signal modes a junction's coupling index
+keeps, over every junction), the entries of the two triangular `factors`
+of the pump Jacobian as its fill reducing ordering predicts them, the
+time samples of the pump grid of every junction (`spectrum`) and of one
+(`grid`), the pump `modes`, and the stored entries of the residual
+derivatives, `residual`.
+"""
+struct ContractionSizes
+    components::Int
+    frequencies::Int
+    NPM::Int
+    rows::Int
+    entries::Int
+    couplings::Int
+    factors::Int
+    spectrum::Int
+    grid::Int
+    modes::Int
+    residual::Int
+end
+
+"""
+    TRANSFORMOPERATIONS
+
+The real multiplications and additions per time sample and per halving of
+a fast Fourier transform of complex values, `5 n log2(n)` for `n` samples:
+the cost the operations of the operating point contraction
+([`contractionoperations`](@ref)) count for a transform of the pump grid.
+"""
+const TRANSFORMOPERATIONS = 5
+
+"""
+    contractionoperations(s::ContractionSizes)
+
+The real multiplications and additions of the two orders of the operating
+point contraction over a sweep of the sizes `s`, `(forward, reverse)`.
+
+The forward order solves the pump Jacobian once per component, `2
+factors`, takes the directional derivative of the pump coefficients, two
+transforms of every junction's grid, `TRANSFORMOPERATIONS spectrum
+log2(grid)` ([`TRANSFORMOPERATIONS`](@ref)), and assembles its stamp on
+the stored entries, `8 entries`; at each frequency it multiplies each
+component's stamp into the inputs, `8 entries NPM`, and contracts the
+product with the outputs, `8 rows NPM^2`. The reverse order, at each
+frequency, scatters the covectors of each output against every input over
+the couplings, `8 NPM^2 couplings`, and for each output and input pair
+transforms its covector, `TRANSFORMOPERATIONS spectrum log2(grid)`,
+applies the transpose of the branch flux map, `8 modes spectrum`, solves
+the transposed pump factors for two real columns, `4 factors`, and
+contracts the solutions with the residual derivatives, `4 residual`.
+"""
+function contractionoperations(s::ContractionSizes)
+    f = Float64
+    transform = TRANSFORMOPERATIONS*f(s.spectrum)*log2(max(f(s.grid), 2.0))
+    forward = f(s.components)*(2*f(s.factors) + transform +
+        8*f(s.entries) + f(s.frequencies)*(8*f(s.entries)*s.NPM +
+        8*f(s.rows)*f(s.NPM)^2))
+    reverse = f(s.frequencies)*f(s.NPM)^2*(8*f(s.couplings) + transform +
+        8*f(s.modes)*s.spectrum + 4*f(s.factors) + 4*f(s.residual))
+    return forward, reverse
+end
+
+"""
+    REVERSEOPERATIONCOST
+
+The time of an operation the reverse order of the operating point
+contraction counts ([`contractionoperations`](@ref)) in those of an
+operation of the forward order. The forward order's operations are mostly
+sparse products and dense contractions of many columns at once, the
+reverse order's sparse triangular solves, scatters and transforms of one
+pair at a time, which run about half as fast.
+"""
+const REVERSEOPERATIONCOST = 2
+
+"""
+    reverseorder(s::ContractionSizes)
+
+Whether `sensitivitymode = :auto` takes the reverse order for a sweep of
+the sizes `s`: where the forward order's stamps would exceed
+[`FORWARDSENSITIVITYSTAMPBYTES`](@ref), and otherwise where the reverse
+order's operations ([`contractionoperations`](@ref)), each costing
+[`REVERSEOPERATIONCOST`](@ref) of the forward order's, take less time. A
+sweep on a device takes the same choice where its contraction of the
+shift fits the sensitivity workspace ([`deviceshiftorder`](@ref)): its forward order builds every
+component's stamp on the host once a sweep and contracts it at each
+frequency on the device, and in place of the reverse order it contracts
+the directional derivatives of the pump's coefficients against the branch
+fluxes of its solutions (see [`OperatingPointShift`](@ref)), a product per
+component and frequency over the junctions' coefficients.
+"""
+function reverseorder(s::ContractionSizes)
+    16*s.components*s.entries > FORWARDSENSITIVITYSTAMPBYTES && return true
+    forward, reverse = contractionoperations(s)
+    return REVERSEOPERATIONCOST*reverse < forward
+end
+
+"""
+    deviceshiftorder(mode, op, lsys, dFr, NPM, Nfrequencies;
+        workspace = DEVICESENSITIVITYWORKSPACE)
+
+Whether a device sweep contracts the shift of its operating point in place
+of the reverse order ([`OperatingPointShift`](@ref)) rather than by the
+forward order's stamps: with `mode = :reverse`, and with `:auto` where the
+host would take the reverse order ([`reverseorder`](@ref)) and the shift's
+contraction fits the sensitivity `workspace`
+([`DEVICESENSITIVITYWORKSPACE`](@ref)), which the forward order's
+contraction, taken in groups of the workspace, always does. The sizes are
+those of [`contractionsizes`](@ref).
+"""
+function deviceshiftorder(mode::Symbol, op, lsys, dFr, NPM::Integer,
+        Nfrequencies::Integer; workspace::Integer = DEVICESENSITIVITYWORKSPACE)
+    mode === :reverse && return true
+    mode === :auto || return false
+    NLj = size(op.sys.phimatrix)[end]
+    rows = 2*lsys.complexjacobianplan.junctions.nfreq*NLj
+    shiftbytes(rows, size(dFr, 2), NLj, NPM, length(lsys.wpumpmodes)) <=
+        workspace || return false
+    return reverseorder(contractionsizes(op, lsys, dFr, NPM, Nfrequencies,
+        fillordering(KLUFactorization(), sensitivityjacobian(op))))
+end
+
+"""
+    contractionsizes(op, lsys, dFr, NPM, Nfrequencies, ordering)
+
+The [`ContractionSizes`](@ref) of a sweep of `Nfrequencies` signal
+frequencies and `NPM` port modes of the linearized system `lsys` about the
+[`HBOperatingPoint`](@ref) `op`, with the residual derivatives `dFr`, the pump
+Jacobian's factors as the fill reducing `ordering` predicts them (its
+nonzeros where there is none).
+"""
+function contractionsizes(op, lsys, dFr, NPM::Integer,
+        Nfrequencies::Integer, ordering)
+    sys = op.sys
+    NLj = size(sys.phimatrix)[end]
+    fill = isnothing(ordering) ? nnz(sensitivityjacobian(op)) : ordering.fill
+    return ContractionSizes(size(dFr, 2), Nfrequencies, NPM,
+        size(lsys.Asparse, 1), nnz(lsys.Asparse),
+        NLj*count(!iszero, lsys.complexjacobianplan.junctions.ami),
+        2*fill, length(sys.phitd), length(sys.phitd) ÷ NLj, op.Nmodes,
+        dFr isa SparseMatrixCSC ? nnz(dFr) : count(!iszero, dFr))
+end
+
+"""
+    linearizedsensitivity(; ...)
 
 The second stage of [`hblinsolve`](@ref): the components and the
 scattering block parameters the sensitivities are taken with respect to,
@@ -871,18 +1078,19 @@ named tuple the workers of the sweep read (see
 was asked for, and the names and the indices of the sensitivity axis
 which the outputs record. The keywords are the fields of
 [`linearizedsetup`](@ref) this stage reads, the operating point and the
-sensitivity arrays, and `reversecrossover`, the number of components per
-scattering parameter, `(Nports*Nmodes)^2` of them, past which
-`sensitivitymode = :auto` takes the reverse order: the cost of a
-transposed solve of the pump Jacobian in products against the linearized
-system, estimated, which is not critical since near the crossover either
-order costs about the same.
+sensitivity arrays, and `Nfrequencies`, the number of signal frequencies of
+the sweep, which with `sensitivitymode = :auto` the order's choice reads
+([`reverseorder`](@ref)).
+The named tuple holds `pumpordering` too, the fill reducing ordering of the
+pump Jacobian chosen for the reverse order's factorizations, or `nothing`.
 """
 function linearizedsensitivity(;
         psc, nonlinear, sensitivityresidual, sensitivitynames,
         sensitivitypairs, sensitivityblockpairs, Nsignalmodes, signalnm,
-        phimatrix, coupledbranches, ssys, lsys, pumpfactorization,
-        sensitivitymode, returnSsensitivity, reversecrossover::Real = 8)
+        phimatrix, ssys, lsys, pumpfactorization,
+        sensitivitymode, returnSsensitivity, Nfrequencies::Integer = 1,
+        backend = CPU())
+    ondevice = !(backend isa CPU)
     # Design parameter sensitivities: the caller names physical parameters
     # rather than components, through pairs (componentname, parameterindex,
     # alpha) with alpha = (dv/dp)/v the direction of the component value
@@ -947,7 +1155,7 @@ function linearizedsensitivity(;
         lumped = calcsensitivitystamps(
             sensitivityindices[1:(isempty(sensitivityblockpairs) ?
                 end : Nlumpedpairs)],
-            psc, signalnm, lsys, phimatrix, coupledbranches, Nsignalmodes)
+            psc, signalnm, lsys, phimatrix, Nsignalmodes)
         st = isempty(sensitivitypairs) ? lumped :
             [reparameterize(lumped[k], sensitivitypairs[k][3],
                 sensitivitypairs[k][2]) for k in eachindex(lumped)]
@@ -994,8 +1202,8 @@ function linearizedsensitivity(;
     # the forward contraction order needs them. The forward order costs one
     # product against the sparsity structure of the system matrix per
     # component and frequency; the reverse order costs transposed solves per
-    # output port mode pair and a sparse inner product per component, so it
-    # wins once there are more components than output port mode pairs.
+    # output port mode pair and a sparse inner product per component.
+    # `:auto` takes the order of fewer operations (`reverseorder`).
     useoperatingpoint = returnSsensitivity && !isnothing(sensitivityresidual)
     if useoperatingpoint && (isnothing(nonlinear) ||
             isnothing(nonlinear.operatingpoint))
@@ -1027,27 +1235,53 @@ function linearizedsensitivity(;
     if useoperatingpoint && isempty(nonlinear.operatingpoint.sys.Ljb.nzind)
         useoperatingpoint = false
     end
+    # A device sweep solves the shifts of the operating point once, a
+    # right-hand side a component, which grows with the circuit, so cuDSS
+    # solves them on the device (`devicenodefluxsensitivity`), and takes
+    # the order as the host does: the forward order's stamps, contracted on
+    # the device as the components' own are, or the directional
+    # derivatives of the pump's coefficients along the shifts, a transform
+    # pair a stamp of the pump's size taken on the host once a sweep, which
+    # the device contracts against the branch fluxes of its solutions at
+    # every frequency (see `OperatingPointShift`).
+    if useoperatingpoint && ondevice
+        op = nonlinear.operatingpoint
+        dx = devicenodefluxsensitivity(op, sensitivityresidual, backend)
+        shifted = deviceshiftorder(sensitivitymode, op, lsys,
+            sensitivityresidual, length(signalnm.portindices)*Nsignalmodes,
+            Nfrequencies)
+        return (stamps = sensitivitystamps,
+                dAop = shifted ? Vector{Complex{Float64}}[] :
+                    calcoperatingpointstamps(op, lsys, dx),
+                reverse = nothing, blockentries = sensitivityblockentries,
+                pumpordering = nothing,
+                shift = shifted ? operatingpointshift(op, lsys, dx) : nothing),
+            sensitivitynames, sensitivityindices
+    end
+    # The fill reducing ordering of the pump Jacobian the operating point
+    # contraction factorizes, chosen once where the order may be the
+    # reverse one, whose workers each factorize it: the automatic order
+    # counts the factors' entries from it (KLU's, whatever factorization
+    # orders itself), and the factorizations start from it.
+    pumpordering = nothing
     usereverse = if !useoperatingpoint
         false
     elseif sensitivitymode == :forward
         false
     elseif sensitivitymode == :reverse
+        pumpordering = fillordering(pumpfactorization,
+            sensitivityjacobian(nonlinear.operatingpoint))
         true
     else # :auto
-        # The forward order costs one product per component; the reverse
-        # order costs one transposed solve per output port mode pair whatever
-        # the component count. A solve costs several times a product, so the
-        # crossover is at `reversecrossover` times the pair count. The
-        # forward order also holds a value per stored entry of the system
-        # matrix per component for the whole sweep, so past the byte budget
-        # of those stamps the reverse order is taken whatever the counts. A
-        # scattering block parameter counts as a component: its residual
-        # column is contracted as theirs are.
-        Ncomponents = size(sensitivityresidual, 2)
-        stampbytes = 16*Ncomponents*nnz(lsys.Asparse)
-        Ncomponents >
-            reversecrossover*(length(signalnm.portindices)*Nsignalmodes)^2 ||
-            stampbytes > FORWARDSENSITIVITYSTAMPBYTES
+        # the order of fewer operations, unless the forward order's stamps
+        # would exceed their budget. A scattering block parameter counts as
+        # a component: its residual column is contracted as theirs are.
+        estimate = fillordering(KLUFactorization(),
+            sensitivityjacobian(nonlinear.operatingpoint))
+        pumpfactorization isa KLUFactorization && (pumpordering = estimate)
+        reverseorder(contractionsizes(nonlinear.operatingpoint, lsys,
+            sensitivityresidual, length(signalnm.portindices)*Nsignalmodes,
+            Nfrequencies, estimate))
     end
 
     sensitivitydAop = if useoperatingpoint && !usereverse
@@ -1056,7 +1290,8 @@ function linearizedsensitivity(;
         # works from the residual derivatives directly and skips these per
         # component solves
         dx = calcnodefluxsensitivity(nonlinear.operatingpoint,
-            sensitivityresidual; factorization = pumpfactorization)
+            sensitivityresidual; factorization = pumpfactorization,
+            ordering = pumpordering)
         calcoperatingpointstamps(nonlinear.operatingpoint, lsys, dx)
     else
         Vector{Complex{Float64}}[]
@@ -1073,7 +1308,9 @@ function linearizedsensitivity(;
 
     return (stamps = sensitivitystamps, dAop = sensitivitydAop,
             reverse = sensitivityreverse,
-            blockentries = sensitivityblockentries),
+            blockentries = sensitivityblockentries,
+            pumpordering = usereverse ? pumpordering : nothing,
+            shift = nothing),
         sensitivitynames, sensitivityindices
 end
 
@@ -1083,27 +1320,29 @@ end
 The third stage of [`hblinsolve`](@ref): the sweep over the signal
 frequencies, on the backend in batches when the system allows it and on
 host threads otherwise, each frequency solved by [`hblinsolve_inner!`](@ref)
-into the [`LinearizedArrays`](@ref) returned. The keywords are the fields
-of the two stages before which this one reads, among them `sensitivity`,
-the named tuple of [`linearizedsensitivity`](@ref), the length
-`Ncomponents` of the sensitivity axis, and the [`LinearizedRequests`](@ref)
-`requests`.
+into the [`LinearizedArrays`](@ref) returned, with the
+[`RefinementInfo`](@ref) of the sweep's checked and recovered solves. The
+keywords are the fields of the two stages before which this one reads,
+among them `sensitivity`, the named tuple of
+[`linearizedsensitivity`](@ref), the length `Ncomponents` of the
+sensitivity axis and the [`LinearizedRequests`](@ref) `requests`. On the
+host the batches run as many at once as hold their factors and solutions
+within the memory budget ([`concurrentbatches`](@ref)).
 """
 function linearizedsweep!(;
         w, backend, nbatches, Ncomponents, Nsignalmodes, wpumpmodes,
         Nnodes, nodeindices, componenttypes, ports, bnm, channels, lsys,
-        factorization, refine, sensitivity, ondevice, requests)
+        factorization, sensitivity, ondevice, requests,
+        reuse = nothing)
     Nports = length(ports.indices)
     outputarrays = LinearizedArrays(requests; Nports, Nmodes = Nsignalmodes,
         Nnoisechannels = channels.N, Ncomponents, Nnodes,
         Nfrequencies = length(w))
 
     # with the reverse sensitivities every worker factorizes the same pump
-    # Jacobian, so its fill reducing ordering is chosen once here for every
-    # worker's first factorization
-    pumpordering = isnothing(sensitivity.reverse) ? nothing :
-        fillordering(pumpjacobianfactorization(factorization),
-            sensitivityjacobian(sensitivity.reverse.op))
+    # Jacobian, from the fill reducing ordering chosen once for every
+    # worker's first factorization (`linearizedsensitivity`)
+    pumpordering = sensitivity.pumpordering
 
     # Solve the linear system at each frequency. The frequencies are
     # independent, so they are split into `nbatches` batches solved by
@@ -1121,139 +1360,220 @@ function linearizedsweep!(;
     # `stagefrequencydependent!`), which the host outputs read as well (see
     # `stagedtable!`).
     if ondevice
+        # The scattering parameter sensitivities are contracted on the
+        # device against both directions' solutions, the shift of the
+        # operating point included, which then come back only where the
+        # other outputs read them.
+        contractsondevice = !isempty(outputarrays.Ssensitivity)
         # what the solutions are read for decides whether the whole solution
         # comes back from the device or only some rows: the scattering
         # parameters read the port rows of the forward solution and the
-        # noise port rows of the adjoint one, while the node flux, voltage
-        # and sensitivity outputs read all of both
+        # noise port rows of the adjoint one, while the node flux and voltage
+        # outputs read all of both
         fullforward = !isempty(outputarrays.nodeflux) ||
-            !isempty(outputarrays.voltage) ||
-            !isempty(outputarrays.Ssensitivity)
+            !isempty(outputarrays.voltage)
         fulladjoint = !isempty(outputarrays.nodefluxadjoint) ||
-            !isempty(outputarrays.voltageadjoint) ||
-            !isempty(outputarrays.Ssensitivity)
+            !isempty(outputarrays.voltageadjoint)
         # The noise scattering parameters are computed where the adjoint
         # solution is, so when they are its only reader the adjoint solution
         # is never copied back. The noise channels of the scattering blocks
-        # are formed on the device when the blocks' scattering parameters
-        # can be evaluated there (the same condition as for their stamps);
-        # otherwise the whole adjoint solution comes back and every channel
-        # is formed on the host.
-        # a block which states its noise has channels of both kinds, which
-        # the kernels do not form, so its circuit's channels stay on the host
-        blocknoiseondevice = isnothing(channels.plan) ||
-            (candeviceevaluate(lsys.scattering) && isnothing(channels.signs))
+        # are formed and contracted on the device too: from the tables of
+        # the blocks' data there when a kernel can evaluate every block and
+        # none states its noise, and otherwise from the data the host
+        # evaluates at each frequency's modes (see `DeviceStagedBlockNoise`).
         wantsnoise = readsnoise(outputarrays)
-        if wantsnoise && !blocknoiseondevice
-            if !isnothing(channels.signs)
-                @warn "A scattering block of this circuit states its noise with a NoiseCovariance, whose channels are formed on the host, so the whole adjoint solution is copied back at every frequency, which is the largest transfer in the sweep." maxlog=1
-            elseif !isempty(lsys.scattering.pumped)
-                @warn "A pumped scattering block of this circuit couples its modes through values formed on the host, so the noise channels of the circuit's dissipative blocks are formed on the host as well and the whole adjoint solution is copied back at every frequency, which is the largest transfer in the sweep." maxlog=1
-            else
-                @warn "A scattering block of this circuit has scattering parameters which cannot be evaluated on the backend, so its noise channels are formed on the host and the whole adjoint solution is copied back at every frequency, which is the largest transfer in the sweep. Give the block's data as a constant matrix or as tabulated data to keep the noise on the backend." maxlog=1
-            end
-        end
-        devicenoiseplan = if wantsnoise && blocknoiseondevice &&
-                (!isempty(channels.indices) || !isnothing(channels.plan))
-            plandevicenoise(nodeindices, componenttypes, channels.indices,
-                channels.impedances, Nsignalmodes, backend)
-        else
-            nothing
-        end
-        deviceblocknoiseplan = isnothing(devicenoiseplan) ? nothing :
-            plandeviceblocknoise(lsys.scattering, channels.plan, Nsignalmodes,
-                backend)
-        adjointspec = if needsadjointsolve(outputarrays, channels.indices,
-                channels.plan)
-            (full = fulladjoint ||
-                    (!isnothing(channels.plan) && isnothing(devicenoiseplan)),
-                rows = isnothing(devicenoiseplan) ?
-                    portsolutionrows(nodeindices, channels.indices,
-                        Nsignalmodes) : Int[])
-        else
-            nothing
-        end
-        solutions = devicesolutions(lsys, bnm, w, backend,
-            (full = fullforward, rows = portsolutionrows(nodeindices,
-                ports.indices, Nsignalmodes)),
-            adjointspec; factorization = factorization, refine = refine)
-        # The device solves a batch of frequencies, then the host computes
-        # their outputs. Each worker's workspace holds a solution buffer the
-        # size of the whole circuit's state, so the number of workers is
-        # chosen by how much host work a frequency carries: without the
-        # sensitivities the outputs are cheap and one worker wins, while the
-        # sensitivities cost a product per component and frequency and are
-        # worth spreading across workers.
-        nworkers = isempty(outputarrays.Ssensitivity) ? 1 :
-            max(1, min(nbatches, Base.Threads.nthreads()))
-        wss = [LinearizedWorkspace(outputarrays, sensitivity, lsys,
-            Nports, Nsignalmodes, channels.N,
-            length(wpumpmodes), factorization; assembles = false,
-            pumpordering = pumpordering)
-            for _ in 1:nworkers]
-        # the noise scattering parameters are reduced on the device against
-        # scratch of their own, so each worker computing them needs its own
-        noisecbs = isnothing(devicenoiseplan) ? nothing :
-            [devicenoise(devicenoiseplan,
-                (isnothing(deviceblocknoiseplan) || t == 1) ?
-                    deviceblocknoiseplan : withfactors(deviceblocknoiseplan),
-                solutions.providers, i -> adjointdevice(solutions, i),
-                size(bnm, 2), wpumpmodes, w, !isempty(outputarrays.Snoise),
-                channels.temperatures)
-             for t in 1:nworkers]
-        nb = solutions.nb
-        inner!(t, batch) = hblinsolve_inner!(wss[t], outputarrays,
-            sensitivity, lsys, bnm, ports, channels, nodeindices,
-            componenttypes, w, wpumpmodes, Nsignalmodes, batch, factorization;
-            presolved = (i, phin) -> forwardsolution!(phin, solutions, i),
-            presolvedadjoint = isnothing(solutions.adj) ? nothing :
-                (i, phin) -> adjointsolution!(phin, solutions, i),
-            presolvednoise = isnothing(noisecbs) ? nothing : noisecbs[t],
-            presolvedtable = (i, table) -> stagedtable!(table, solutions, i))
-        # the sweep's arrays go back to the pool however it ends, so that a
-        # sweep run again after a failure sizes its batch against them
+        # the sweep's arrays go back to the pool however it ends, from the
+        # first one it allocates, so that a sweep run again after a failure
+        # sizes its batch against them, unless a reuse keeps a sweep which
+        # finished for the next. What it holds is named out here; the names
+        # inside are the try block's own, each bound once, as the closures
+        # which capture them need.
+        heldnoiseplan = heldblocknoiseplan = heldsweep = nothing
+        noisearrays = Any[]
+        refinement = RefinementInfo()
+        finished = false
         try
+            devicenoiseplan = if wantsnoise &&
+                    (!isempty(channels.indices) || !isnothing(channels.plan))
+                plandevicenoise(nodeindices, componenttypes, channels.indices,
+                    channels.impedances, Nsignalmodes, backend)
+            else
+                nothing
+            end
+            heldnoiseplan = devicenoiseplan
+            deviceblocknoiseplan = if isnothing(devicenoiseplan) ||
+                    isnothing(channels.plan)
+                nothing
+            elseif candeviceevaluate(lsys.scattering) &&
+                    isnothing(channels.signs)
+                plandeviceblocknoise(lsys.scattering, channels.plan,
+                    Nsignalmodes, backend)
+            else
+                plandevicestagedblocknoise(lsys.scattering, channels.plan,
+                    channels.signs, Nsignalmodes, backend)
+            end
+            heldblocknoiseplan = deviceblocknoiseplan
+            portrows = portsolutionrows(nodeindices, ports.indices,
+                Nsignalmodes)
+            # When the adjoint direction is solved and the forward solutions are
+            # read only at the ports, the port rows of the adjoint solutions
+            # carry the port responses as well (see `AdjointPortResponses`), so
+            # the forward direction is not solved: one factorization a
+            # frequency serves the scattering parameters and the noise.
+            adjointspec = if needsadjointsolve(outputarrays, channels.indices,
+                    channels.plan)
+                (full = fulladjoint,
+                    rows = sort!(union(portrows, isnothing(devicenoiseplan) ?
+                        portsolutionrows(nodeindices, channels.indices,
+                            Nsignalmodes) : Int[])))
+            else
+                nothing
+            end
+            fromadjoint = !fullforward && !isnothing(adjointspec) &&
+                !contractsondevice
+            solutions = devicesolutions(lsys, bnm, w, backend,
+                fromadjoint ? nothing : (full = fullforward, rows = portrows),
+                adjointspec; factorization = factorization, reuse = reuse,
+                sensitivity = contractsondevice ?
+                    sensitivityentries(sensitivity.stamps, sensitivity.dAop,
+                        lsys.Asparse, lsys.Nmodes;
+                        blockentries = sensitivity.blockentries,
+                        shift = sensitivity.shift) : nothing)
+            heldsweep = solutions
+            # The device solves a batch of frequencies, then the host computes
+            # their outputs, which read port rows and the device's
+            # contractions and are cheap: one worker.
+            nworkers = 1
+            # where neither direction is staged whole, the workers' solution
+            # buffers hold the staged rows alone, read through node indices
+            # renumbered to them (`compactsolutions`)
+            layout = compactsolutions(solutions, nodeindices, ports.indices,
+                Nsignalmodes, size(lsys.Asparse, 1))
+            wss = linearizedworkspaces(nworkers, outputarrays, sensitivity,
+                lsys, Nports, Nsignalmodes, channels.N, length(wpumpmodes),
+                factorization; assembles = false,
+                contracts = !contractsondevice, pumpordering = pumpordering,
+                solutionrows = layout.nrows)
+            # The callbacks below read the sweep through an untyped reference,
+            # once a frequency, so that they, and the frequency loop which takes
+            # them, have one type whichever directions the sweep solves and
+            # compile once. Each is always given: the transposed solutions are
+            # read only when the outputs need them (`needsadjointsolve`, which
+            # also decides whether the sweep solves them), and the port
+            # responses come from them when the forward direction is not
+            # solved, else `presolvedports` returns `nothing`.
+            sweep = Ref{Any}(solutions)
+            # the noise scattering parameters are formed and reduced on the
+            # device a batch at a time, after the batch is solved, against
+            # scratch which is given back with the plans when the sweep ends
+            devicenoisebatch = isnothing(devicenoiseplan) ? nothing :
+                devicenoise(devicenoiseplan, deviceblocknoiseplan,
+                    solutions.providers, solutions.nb, size(bnm, 2),
+                    wpumpmodes, w, !isempty(outputarrays.Snoise),
+                    !isempty(outputarrays.Cnoise) ||
+                        !isempty(outputarrays.Vout),
+                    channels.temperatures; workspace = noisearrays)
+            noisecbs = isnothing(devicenoisebatch) ? nothing :
+                fill(devicenoisebatch.noise, nworkers)
+            # the table of the frequency dependent values of a frequency of
+            # the batch, which the noise ports whose values depend on the
+            # frequency read
+            noisetable = isnothing(lsys.frequencydependent) ? nothing :
+                Matrix{ComplexF64}(undef,
+                    length(lsys.frequencydependent.providers), Nsignalmodes)
+            # each worker's buffers of the port responses read from the
+            # adjoint solutions, none when the forward direction is solved
+            portresponses = fromadjoint ? adjointportbuffers(nworkers, bnm,
+                ports.indices, nodeindices, Nsignalmodes, solutions.astage) :
+                nothing
+            nb = solutions.nb
+            inner! = DeviceSweepOutputs(wss, outputarrays, sensitivity, lsys,
+                bnm, ports, channels, nodeindices, componenttypes, w,
+                wpumpmodes, Nsignalmodes, factorization, sweep, portresponses,
+                noisecbs, contractsondevice, layout)
             for lo in 1:nb:length(w)
                 hi = min(lo + nb - 1, length(w))
                 # only this touches the device, serially; the outputs of the
                 # batch it staged are host work on disjoint frequencies
                 solvebatch!(solutions, lo)
+                preparenoisebatch!(backend, devicenoisebatch, lo, hi,
+                    solutions, noisetable)
                 runchunks(inner!, collect(Base.Iterators.partition(lo:hi,
                     1 + (hi - lo) ÷ nworkers)))
             end
+            # the systems solved again with matching, and a warning naming
+            # those which still miss the backward error tolerance
+            refinement = solutions.record[]
+            warnunresolved(solutions.unresolved)
+            finished = true
         finally
-            releasesweep!(solutions)
+            isnothing(heldsweep) || keepsweep!(reuse, heldsweep, finished)
+            releasearrays!(heldnoiseplan)
+            releasearrays!(heldblocknoiseplan)
+            foreach(releasearrays!, noisearrays)
         end
     else
-        batches = collect(Base.Iterators.partition(1:length(w),
-            1 + (length(w) - 1) ÷ nbatches))
         # every worker factorizes the same pattern, so its fill reducing
         # ordering is chosen once here for every worker's first
         # factorization, nested dissection on its nodes, the modes of each
         # a block of rows
         ordering = fillordering(factorization, lsys.Asparse;
             blocksize = lsys.Nmodes)
+        symbolic = factorizationplan(factorization,lsys.Asparse)
+        # the batches run at once, each with factors, solutions and
+        # sensitivity work of its own: no more than the memory budget holds
+        wantssensitivity = !isempty(outputarrays.Ssensitivity)
+        sensitivitybytes = sensitivityworkerbytes(sensitivity.stamps,
+            sensitivity.reverse, wantssensitivity,
+            wantssensitivity && !isempty(sensitivity.dAop), lsys.Asparse,
+            Nports*Nsignalmodes, pumpordering)
+        # and one recovery of their factors
+        nbatches = concurrentbatches(sweepbatchbytes(factorization, symbolic,
+            lsys.Asparse, Nsignalmodes, size(bnm, 2), channels.N*Nsignalmodes,
+            sensitivitybytes, sweeprecoverybytes(factorization, symbolic,
+                lsys.Asparse, size(bnm, 2))), min(nbatches, length(w)))
+        batches = collect(Base.Iterators.partition(1:length(w),
+            1 + (length(w) - 1) ÷ nbatches))
+        # When the adjoint direction is solved and the forward solutions are
+        # read only at the ports, the port rows of the adjoint solutions
+        # carry the port responses as well (see `AdjointPortResponses`), so
+        # the forward direction is not solved, as on a device
+        adjointonly = needsadjointsolve(outputarrays, channels.indices,
+                channels.plan) && isempty(outputarrays.nodeflux) &&
+            isempty(outputarrays.voltage) && isempty(outputarrays.Ssensitivity)
+        # each batch returns the record of its factorization's checked and
+        # recovered solves
+        # the host's solves take the right-hand sides dense
+        bdense = Matrix(bnm)
         runbatches() = runchunks(batches) do _, batch
-            hblinsolve_inner!(
-                LinearizedWorkspace(outputarrays, sensitivity, lsys,
-                    Nports, Nsignalmodes, channels.N,
-                    length(wpumpmodes), factorization;
-                    ordering = ordering, pumpordering = pumpordering),
-                outputarrays, sensitivity, lsys, bnm, ports, channels,
-                nodeindices, componenttypes, w, wpumpmodes, Nsignalmodes,
-                batch, factorization; refine = refine)
+            ws = LinearizedWorkspace(outputarrays, sensitivity, lsys,
+                Nports, Nsignalmodes, channels.N,
+                length(wpumpmodes), factorization;
+                ordering = ordering, pumpordering = pumpordering, symbolic = symbolic)
+            hblinsolve_inner!(ws, outputarrays, sensitivity, lsys, bdense, ports,
+                channels, nodeindices, componenttypes, w, wpumpmodes,
+                Nsignalmodes, batch, factorization;
+                adjointports = adjointonly ? adjointportbuffer(bnm,
+                    ports.indices, nodeindices, Nsignalmodes, (full = true,)) :
+                    nothing)
+            (workerrefinement(ws), ws.check.unresolved)
         end
-        # a block factorization's dense products would each spawn BLAS
+        # a structured factorization's dense products would each spawn BLAS
         # threads; with several batches the batches are the parallelism, so
         # each task gets one BLAS thread while the sweep runs
-        if factorization isa BlockFactorization && length(batches) > 1
+        records = if factorization isa StructuredFactorization && length(batches) > 1
             withoneblasthread(runbatches)
         else
             runbatches()
         end
+        refinement = reduce(mergerefinement, map(first, records);
+            init = RefinementInfo())::RefinementInfo
+        # a warning naming the frequencies whose solves were refused
+        warnunresolved(sort!(reduce(vcat, map(last, records);
+            init = Tuple{Float64,Float64}[])))
     end
 
-    return outputarrays
+    return outputarrays, refinement
 end
 
 """
@@ -1268,7 +1588,8 @@ function linearizedoutputs(; psc,
         outputarrays, w, keyedarrays, sensitivitylabels, Nsignalmodes,
         Nnodes, nodeindices,
         componenttypes, Nbranches, ports, portnumbers, modes,
-        sensitivitynames, sensitivityindices, channels, ssys, requests)
+        sensitivitynames, sensitivityindices, channels, ssys, requests,
+        refinement)
     # the names the result records are the compiled circuit's own
     nodenames = psc.nodenames
     componentnames = psc.componentnames
@@ -1325,10 +1646,12 @@ function linearizedoutputs(; psc,
         QEidealout, CMout, nbarout, nodefluxout, nodefluxadjointout,
         voltageout, voltageadjointout, nodenames, nodeindices, componentnames,
         componenttypes, componentnamedict, mutualinductorbranchnames,
-        portnumbers, ports.indices, ports.impedances, ports.temperatures,
-        channels.indices, channels.temperatures,
+        portnumbers, ports.indices, ports.impedances,
+        Float64[something(b, 0.0) for b in ports.baths],
+        Bool[!isnothing(b) for b in ports.baths], channels.indices, channels.temperatures,
         sensitivitynames, sensitivityindices,
-        Nsignalmodes, Nnodes, Nbranches, length(ports.indices), signalindex)
+        Nsignalmodes, Nnodes, Nbranches, length(ports.indices), signalindex,
+        refinement)
 end
 
 """
@@ -1468,30 +1791,43 @@ struct LinearizedWorkspace{TA,TC,TR,TS}
     rowcomp::Vector{Float64}
     # this worker's private scattering block sensitivity state, or nothing
     blocksens::Any
+    # the record of this worker's checked solves
+    check::SweepCheck
 end
 
 """
     LinearizedWorkspace(arrays::LinearizedArrays, sensitivity, lsys, Nports,
         Nmodes, Nnoisechannels, Nwpumpmodes, factorization;
-        assembles::Bool = true, ordering = nothing, pumpordering = nothing)
+        assembles::Bool = true, contracts::Bool = true, ordering = nothing,
+        pumpordering = nothing, symbolic = nothing,
+        solutionrows = size(lsys.Asparse, 1))
 
 Make the scratch of one worker. `assembles` is false when the solutions are
 supplied from elsewhere and nothing writes into a copy of the system matrix,
-which on a large problem is the biggest allocation here. `ordering` and
+which on a large problem is the biggest allocation here, and `contracts`
+false when the sensitivity contractions are supplied from elsewhere too,
+so that the worker holds neither a copy of the forward solution nor the
+scratch of a contraction. `ordering` and
 `pumpordering`, when given, are the fill reducing orderings of the system
 matrix and of the pump Jacobian (see [`fillordering`](@ref)), which the
-worker's first factorizations then take rather than choose.
+worker's first factorizations then take rather than choose. `symbolic`, when
+supplied, is a shared structured factorization plan; each worker creates its
+own numeric factors and solve workspace from it. `solutionrows` is the
+number of rows of the worker's solution buffer: the system's size, or the
+staged rows alone when the solutions come from a device sweep that stages
+only those (`compactsolutions`).
 """
 function LinearizedWorkspace(arrays::LinearizedArrays, sensitivity, lsys,
     Nports::Integer, Nmodes::Integer, Nnoisechannels::Integer,
     Nwpumpmodes::Integer, factorization; assembles::Bool = true,
-    ordering = nothing, pumpordering = nothing)
+    contracts::Bool = true, ordering = nothing, pumpordering = nothing, symbolic = nothing,
+    solutionrows::Integer = size(lsys.Asparse, 1))
 
     n = size(lsys.Asparse, 1)
     np = Nports*Nmodes
     cplx(a, b) = zeros(Complex{Float64}, a, b)
     slice(a, b) = zeros(Complex{Float64}, a, b, 1)
-    wantssensitivity = !isempty(arrays.Ssensitivity)
+    wantssensitivity = !isempty(arrays.Ssensitivity) && contracts
     # the forward solution, which the adjoint solve overwrites, the derivative
     # of the system matrix with respect to one component, and the contraction.
     # The operating point contribution is dense on the sparsity structure of
@@ -1514,16 +1850,18 @@ function LinearizedWorkspace(arrays::LinearizedArrays, sensitivity, lsys,
     end
     # a copy of the system matrix, because it is modified per frequency,
     # potentially by several workers at once
-    A = assembles ? copy(lsys.Asparse) : lsys.Asparse
+    A = assembles ? factorizationmatrix(symbolic,lsys.Asparse) : lsys.Asparse
     cache = FactorizationCache()
+    isnothing(symbolic) || (cache.factorization = factorizationworkspace(symbolic,A))
     isnothing(ordering) || seedordering!(cache, A, ordering)
     return LinearizedWorkspace(
-        cplx(n, np), zeros(Complex{Float64}, np), cplx(np, np),
+        cplx(solutionrows, np), zeros(Complex{Float64}, np), cplx(np, np),
         cplx(Nnoisechannels*Nmodes, np),
         phinforward,
         wantsop ? copy(lsys.Asparse) : lsys.Asparse,
         wantsop ? cplx(size(phinforward)...) : cplx(0, 0),
-        StampContraction(sensitivity.stamps, np), sensitivitycache,
+        StampContraction(wantssensitivity ? sensitivity.stamps :
+            SensitivityStamp[], np), sensitivitycache,
         isnothing(sensitivity.reverse) ? nothing :
             ReverseSensitivityBuffers(sensitivity.reverse, np),
         zeros(Complex{Float64}, np), zeros(Complex{Float64}, np),
@@ -1540,15 +1878,221 @@ function LinearizedWorkspace(arrays::LinearizedArrays, sensitivity, lsys,
         zeros(Float64, np), zeros(Float64, np),
         isempty(sensitivity.blockentries) ? nothing :
             WorkerBlockSensitivity(sensitivity.stamps,
-                sensitivity.blockentries))
+                sensitivity.blockentries), SweepCheck())
+end
+
+"""
+    sensitivityworkerbytes(stamps, reverse, wantssensitivity, wantsop, A,
+        np, pumpordering)
+
+The bytes one worker of a host sweep holds for the scattering parameter
+sensitivities beside its factors and solutions
+([`LinearizedWorkspace`](@ref)), what [`sweepbatchbytes`](@ref) adds for
+them: with `wantssensitivity`, the copy of the forward solution of the
+`np` port mode sources on the rows of `A` and the contraction of the
+`stamps` ([`StampContraction`](@ref)), and with `wantsop` too the
+operating point term's copy of `A` and its product; with the reverse
+order's [`ReverseSensitivity`](@ref) `reverse`, its buffers
+([`reversebufferbytes`](@ref)) and the worker's KLU factorization of the
+pump Jacobian under the ordering the workers share, `pumpordering`
+([`klufactorbytes`](@ref)).
+"""
+function sensitivityworkerbytes(stamps, reverse, wantssensitivity::Bool,
+    wantsop::Bool, A::SparseMatrixCSC, np::Integer, pumpordering)
+    n = size(A, 1)
+    bytes = 0
+    if wantssensitivity
+        bytes += n*np*sizeof(Complex{Float64}) + stampcontractionbytes(stamps, np)
+        wantsop && (bytes += nnz(A)*(sizeof(eltype(A)) + sizeof(Int)) +
+            (n + 1)*sizeof(Int) + n*np*sizeof(Complex{Float64}))
+    end
+    if !isnothing(reverse)
+        J = sensitivityjacobian(reverse.op)
+        bytes += reversebufferbytes(reverse, np) + klufactorbytes(J, pumpordering)
+    end
+    return bytes
+end
+
+"""
+    klufactorbytes(A::SparseMatrixCSC, ordering)
+
+The bytes a KLU factorization of `A` holds with the entries of its
+factors under `ordering` ([`sparsefactorbytes`](@ref)) beside the arrays
+every KLU factorization of `A` holds ([`kluarraybytes`](@ref)).
+"""
+klufactorbytes(A::SparseMatrixCSC, ordering) =
+    kluarraybytes(A, sparsefactorbytes(A, eltype(A), ordering))
+
+"""
+    kluarraybytes(A::SparseMatrixCSC, factorbytes)
+
+The bytes a KLU factorization of `A` holds whose factors' entries, each
+with its index, take `factorbytes`: KLU.jl's copy of the matrix, and for
+each row the arrays KLU keeps beside the factors, `KLUROWINDICES` indices
+and one entry, as KLU's own count of its memory (`memusage`) gives them.
+"""
+function kluarraybytes(A::SparseMatrixCSC, factorbytes::Integer)
+    T = eltype(A)
+    return nnz(A)*(sizeof(T) + sizeof(Int)) + (size(A, 2) + 1)*sizeof(Int) +
+        factorbytes + size(A, 1)*(KLUROWINDICES*sizeof(Int) + sizeof(T))
+end
+
+# the indices of the arrays a KLU factorization keeps for each row beside
+# its factors' entries and one entry of its own, symbolic and numeric (the
+# permutations, the pointers and lengths of the columns, the scale factors
+# and the work)
+const KLUROWINDICES = 15
+
+"""
+    sweepsolve!(x, check::SweepCheck, cache, factorization, A, b, transposed, w)
+
+The solve of the sweep's system `A`, or of its transpose, at the signal
+frequency `w` through the factors `cache` holds, accepted as every solve
+of a sweep is: at a backward error within `LINEARACCEPTEPS` epsilons,
+after its refinement and one recovery. A
+[`StructuredFactorization`](@ref)'s factors check their own solves and
+recover by a plan of the frequency's values, then by KLU; the solve of
+any other factorization is measured and refined here
+(`StructuredLU.refinedsolve!`), and KLU's recovery is a factorization of
+the frequency's values with pivots of their own, where the sweep's
+refactorization kept an earlier frequency's (`sweeprecovery!`). A solve
+which is refused sets `x` to `NaN` and records the frequency in `check`.
+"""
+function sweepsolve!(x, check::SweepCheck, cache, factorization, A, b,
+    transposed::Bool, w::Real)
+    err = try
+        checkedsweepsolve!(x, check, cache, cache.factorization, factorization,
+            A, b, transposed)
+    catch e
+        e isa BlockSolveError || rethrow()
+        e.backwarderror
+    end
+    if !(err <= sweepacceptance())
+        fill!(x, NaN)
+        u = check.unresolved
+        if !isempty(u) && first(last(u)) == w
+            u[end] = (w, max(last(last(u)), err))
+        else
+            push!(u, (Float64(w), Float64(err)))
+        end
+    end
+    return x
+end
+function checkedsweepsolve!(x, check, cache, F, factorization, A, b, transposed)
+    work = check.work
+    if isnothing(work)
+        work = check.work = StructuredLU.CheckWorkspace(eltype(x), size(x), nothing)
+    end
+    check.refinement = mergerefinement(check.refinement, RefinementInfo(checked = 1))
+    err = StructuredLU.refinedsolve!(x, F, A, b, work, transposed)
+    err <= sweepacceptance() && return err
+    sweeprecovery!(cache, factorization, A) || return err
+    check.refinement = mergerefinement(check.refinement, RefinementInfo(recovered = 1))
+    return StructuredLU.refinedsolve!(x, cache.factorization, A, b, work, transposed)
+end
+
+"""
+    sweeprecovery!(cache, factorization, A)
+
+The one recovery of a sweep's solve through `factorization` which missed
+its acceptance: whether `cache` now holds other factors of `A`. KLU's
+are factorized again with partial pivoting on these values, where the
+refactorization may have kept the pivots of an earlier frequency
+([`klurefactor!`](@ref)); a factorization which pivots on the values at
+every frequency has none.
+"""
+sweeprecovery!(cache, factorization, A) = false
+function sweeprecovery!(cache, factorization::KLUFactorization, A)
+    KLU.klu_factor!(cache.factorization; factorization.kwargs...)
+    return true
+end
+
+# the record of a worker's solves: its factors' own and those checked here
+workerrefinement(ws::LinearizedWorkspace) =
+    mergerefinement(mergerefinement(refinementrecord(ws.cache.factorization),
+        ws.check.refinement), RefinementInfo(unresolved = length(ws.check.unresolved)))
+
+# `n` workspaces of the linearized sweep, one a worker
+function linearizedworkspaces(n, args...; kwargs...)
+    wss = [LinearizedWorkspace(args...; kwargs...)]
+    for _ in 2:n
+        push!(wss, LinearizedWorkspace(args...; kwargs...))
+    end
+    return wss
+end
+
+# `n` workers' buffers of the port responses read from the adjoint
+# solutions (`AdjointPortResponses`)
+function adjointportbuffers(n, bnm, portindices, nodeindices, Nsignalmodes, astage)
+    buffers = [adjointportbuffer(bnm, portindices, nodeindices, Nsignalmodes, astage)]
+    for _ in 2:n
+        push!(buffers, adjointportbuffer(bnm, portindices, nodeindices, Nsignalmodes, astage))
+    end
+    return buffers
+end
+function adjointportbuffer(bnm, portindices, nodeindices, Nsignalmodes, astage)
+    ap = AdjointPortResponses(bnm, portindices, nodeindices, Nsignalmodes, astage)
+    return (ap = ap, flux = zeros(ComplexF64, size(bnm, 2), size(bnm, 2)),
+        z = zeros(ComplexF64, length(ap.rows), size(bnm, 2)))
+end
+
+# The outputs of the frequencies `batch` of a device sweep's staged batch
+# on worker `t` (`runchunks`), which read the sweep through the untyped
+# reference `sweep`: its forward and adjoint solutions, the port responses
+# from the adjoint ones into the worker's `portresponses` where the
+# forward direction is not solved, the noise of the worker's callback in
+# `noisecbs`, the staged tables, and the sensitivities contracted on the
+# device where `contractsondevice`; `layout` is the layout of the workers'
+# solutions (`compactsolutions`)
+struct DeviceSweepOutputs{WS, A, SE, L, B, P, C, NI, CT, W, WP, F, PR, NC} <: Function
+    wss::WS
+    outputarrays::A
+    sensitivity::SE
+    lsys::L
+    bnm::B
+    ports::P
+    channels::C
+    nodeindices::NI
+    componenttypes::CT
+    w::W
+    wpumpmodes::WP
+    Nsignalmodes::Int
+    factorization::F
+    sweep::Base.RefValue{Any}
+    portresponses::PR
+    noisecbs::NC
+    contractsondevice::Bool
+    layout::@NamedTuple{keys::Matrix{Int}, forward::Vector{Int},
+        adjoint::Vector{Int}, nrows::Int}
+end
+function (s::DeviceSweepOutputs)(t, batch)
+    sweep = s.sweep
+    portresponses = s.portresponses
+    c = s.layout
+    return hblinsolve_inner!(s.wss[t], s.outputarrays, s.sensitivity, s.lsys,
+        s.bnm, s.ports, s.channels, s.nodeindices, s.componenttypes, s.w,
+        s.wpumpmodes, s.Nsignalmodes, batch, s.factorization;
+        solutionkeys = c.keys,
+        presolved = (i, phin) -> forwardsolution!(phin, sweep[], i, c.forward),
+        presolvedports = i -> isnothing(portresponses) ? nothing :
+            adjointportflux!(portresponses[t].flux, portresponses[t].z,
+                sweep[], i, portresponses[t].ap),
+        presolvedadjoint = (i, phin) -> adjointsolution!(phin, sweep[], i,
+            c.adjoint),
+        presolvednoise = isnothing(s.noisecbs) ? nothing : s.noisecbs[t],
+        presolvedtable = (i, table) -> stagedtable!(table, sweep[], i),
+        presolvedsensitivity = s.contractsondevice ?
+            (i -> sensitivitycontractions(sweep[], i)) : nothing)
 end
 
 """
     hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
         sensitivity, lsys, bnm, ports, channels, nodeindices,
         componenttypes, w, wpumpmodes, Nmodes, wi, factorization;
-        presolved = nothing, presolvedadjoint = nothing,
-        presolvednoise = nothing, presolvedtable = nothing, refine = true)
+        presolved = nothing, presolvedports = nothing,
+        presolvedadjoint = nothing, presolvednoise = nothing,
+        presolvedtable = nothing, presolvedsensitivity = nothing,
+        adjointports = nothing, solutionkeys = nodeindices)
 
 Solve the linearized problem at the frequencies `w[wi]`, using the
 workspace `ws`, assembling each system matrix from the
@@ -1579,9 +2123,30 @@ the noise scattering calculation with solutions computed elsewhere, which
 is how the device sweep hands back its batches (see
 [`devicesolutions`](@ref)); a caller which supplies the solution supplies
 the transposed one too whenever an output reads it, since the transposed
-solve here needs the factors of a solve here. `presolvedtable` fills the
+solve here needs the factors of a solve here. `presolvedports` returns at a
+frequency the port branch fluxes of the forward solutions and the node
+indices to read them through, which the device sweep reads from the adjoint
+solutions when the outputs read the forward ones only at the ports (see
+[`AdjointPortResponses`](@ref)), or `nothing`, when `presolved` supplies the
+forward solution; the transposed solution is then supplied as well. `presolvedtable` fills the
 values of the frequency dependent functions at a frequency's modes from
 where they were evaluated for its solve, in place of evaluating them again.
+`presolvedsensitivity` returns at a frequency the contraction of each
+sensitivity stamp with its operating point contribution against the forward
+and adjoint solutions, which the device sweep forms where they are (see
+[`contractsensitivities!`](@ref)), in place of the contraction here, which
+reads the whole of both; it is not given with the reverse order.
+`adjointports`, a buffer of `adjointportbuffer`'s with the whole
+solution staged, has a sweep solved here solve only the transposed system,
+the port responses read from its port rows (see
+[`AdjointPortResponses`](@ref)), where the outputs read the forward
+solutions only at the ports. `solutionkeys` are the node indices the
+solutions in `ws` are read through for the port and noise waves: those of
+the circuit, or, where the device sweep stages only some rows of either
+direction, their renumbering to those rows (see `compactsolutions`).
+
+A solve which misses its acceptance sets the outputs read from it to
+`NaN` and is recorded in the worker's [`SweepCheck`](@ref).
 
 Different frequency ranges may be computed in parallel: `lsys`,
 `sensitivity` and `arrays` (through disjoint views) are shared, and each
@@ -1590,8 +2155,10 @@ task has its own `ws`.
 function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
     sensitivity, lsys, bnm, ports, channels, nodeindices, componenttypes,
     w, wpumpmodes, Nmodes, wi, factorization; presolved = nothing,
-    presolvedadjoint = nothing, presolvednoise = nothing,
-    presolvedtable = nothing, refine::Bool = true)
+    presolvedports = nothing, presolvedadjoint = nothing,
+    presolvednoise = nothing,
+    presolvedtable = nothing, presolvedsensitivity = nothing,
+    adjointports = nothing, solutionkeys = nodeindices)
 
     Nports = length(ports.indices)
     Nnoiseports = length(channels.indices)
@@ -1656,6 +2223,10 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
     wantsVout = !isempty(arrays.Vout)
     wantscnoise = !isempty(arrays.Cnoise) || wantsVout
     wantsreduction = wantsoutputnoise || !isempty(arrays.CM)
+    # the sign kind of each noise row in the commutation relations, read
+    # at each frequency when a lumped channel can be active at some mode
+    rowkinds = mayactive(channels.indices, channels.impedances,
+        componenttypes) ? Vector{Float64}(undef, channels.N*Nmodes) : nothing
 
     for i in wi
 
@@ -1685,20 +2256,25 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
         # Asparsecopy = AoLjnm + invLnm + im*Gnm*w - Cnm*w^2 with the per
         # column mode frequency, conjugating the negative frequency mode
         # entries and resolving the frequency dependent ones
-        if isnothing(presolved)
+        portflux = isnothing(presolvedports) ? nothing : presolvedports(i)
+        if !isnothing(portflux)
+            # the port responses come from the staged transposed solutions
+        elseif isnothing(presolved)
             assemblesystemmatrix!(Asparsecopy, lsys, wmodes;
                 scatteringwork = scatteringwork, table = table)
 
-            # factorize the matrix, reusing the symbolic analysis; the
-            # block factorization takes the mode count as its block size
-            if factorization isa BlockFactorization
-                tryfactorize!(cache, factorization, Asparsecopy;
-                    blocksize = Nmodes, refine = refine ? BLOCKREFINESTEPS : 0)
-            else
-                tryfactorize!(cache, factorization, Asparsecopy)
-            end
+            # factorize the matrix, reusing the symbolic analysis
+            tryfactorize!(cache, factorization, Asparsecopy)
 
-            trysolve!(phin, cache.factorization, bnm)
+            if isnothing(adjointports)
+                sweepsolve!(phin, ws.check, cache, factorization, Asparsecopy, bnm, false, wsi)
+            else
+                # the transposed system alone, whose port rows give the
+                # port responses
+                sweepsolve!(phin, ws.check, cache, factorization, Asparsecopy, bnm, true, wsi)
+                portflux = adjointportflux!(adjointports.flux, adjointports.z,
+                    phin, adjointports.ap)
+            end
         else
             presolved(i, phin)
         end
@@ -1714,28 +2290,35 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
 
         if wantswaves
             calcinputwaves!(inputwave, portsources, ports.indices,
-                ports.impedances, componenttypes, wmodes)
+                ports.waveimpedances, componenttypes, wmodes, table)
         end
 
         # the scattering parameters
         if wantsS
-            calcoutputwaves!(outputwave, phin, portdrives, ports.indices,
-                ports.impedances, nodeindices, componenttypes, wmodes)
+            if isnothing(portflux)
+                calcoutputwaves!(outputwave, phin, portdrives, ports.indices,
+                    ports.waveimpedances, solutionkeys, componenttypes, wmodes,
+                    table)
+            else
+                flux, keys = portflux
+                calcoutputwaves!(outputwave, flux, portdrives, ports.indices,
+                    ports.waveimpedances, keys, componenttypes, wmodes, table)
+            end
             calcscatteringmatrix!(Sview, inputwave, outputwave)
 
             # the scalars which convert the adjoint contraction into the
             # scattering parameter derivatives
             if !isempty(arrays.Ssensitivity)
                 calcsensitivityscaling!(sensitivitygamma, sensitivitybeta,
-                    inputwave, portsources, ports.indices, ports.impedances,
-                    componenttypes, wmodes, Nmodes)
+                    inputwave, portsources, ports.indices,
+                    ports.waveimpedances, componenttypes, wmodes, Nmodes, table)
             end
         end
 
         if needsadjoint
 
             # keep the forward solution, which the adjoint solve overwrites
-            if !isempty(arrays.Ssensitivity)
+            if !isempty(arrays.Ssensitivity) && isnothing(presolvedsensitivity)
                 copy!(phinforward, phin)
             end
 
@@ -1749,10 +2332,10 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
             # `assemblesystemmatrix!`; the scattering rows break that
             # similarity, so with blocks it is the transposed system, whose
             # auxiliary port current rows the block noise channels read.
-            if isnothing(presolvedadjoint)
-                trysolvetranspose!(phin, cache.factorization, bnm)
-            else
+            if !isnothing(presolvedadjoint)
                 presolvedadjoint(i, phin)
+            elseif isnothing(adjointports)
+                sweepsolve!(phin, ws.check, cache, factorization, Asparsecopy, bnm, true, wsi)
             end
 
             # copy the adjoint node fluxes for output
@@ -1775,7 +2358,7 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
                     # the noise ports carry no source
                     calcoutputwaves!(noiseoutputwave, phin, nothing,
                         channels.indices, channels.impedances,
-                        nodeindices, componenttypes, wmodes, table)
+                        solutionkeys, componenttypes, wmodes, table)
                     # the channels of the dissipative scattering blocks
                     # follow the lumped ones
                     if !isnothing(channels.plan)
@@ -1793,7 +2376,11 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
 
             # the scattering parameter sensitivities; `phin` now holds the
             # transposed solution the contraction needs
-            if !isempty(arrays.Ssensitivity)
+            if !isempty(arrays.Ssensitivity) && !isnothing(presolvedsensitivity)
+                contractedSsensitivity!(view(arrays.Ssensitivity,:,:,:,i),
+                    sensitivity.stamps, presolvedsensitivity(i), Sview,
+                    sensitivitygamma, sensitivitybeta, Nmodes)
+            elseif !isempty(arrays.Ssensitivity)
                 # a scattering block stamp depends on the frequency through S
                 # itself, so each worker rebuilds its own copy here
                 stamps = if isnothing(blocksens)
@@ -1809,7 +2396,7 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
                     Nmodes)
                 if !isnothing(sensitivity.reverse)
                     calcSsensitivityreverse!(view(arrays.Ssensitivity,:,:,:,i),
-                        sensitivity.reverse, lsys, phinforward, phin,
+                        sensitivity.reverse, phinforward, phin,
                         sensitivitygamma, sensitivitybeta,
                         sensitivitycache, sensitivityrevbufs)
                 end
@@ -1827,8 +2414,12 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
                     ws.noiseweighted)
             end
             if wantsreduction && isnothing(presolvednoise)
+                kinds = isnothing(rowkinds) ? channels.signs :
+                    noiserowkinds!(rowkinds, channels.indices,
+                        channels.impedances, componenttypes, wmodes, table,
+                        channels.signs)
                 noisereduction!(noise, Snoiseview, wmodes, channelnoise,
-                    channels.signs)
+                    kinds)
             end
             wantsreduction && (reduction = noise)
         elseif wantscnoise
@@ -1841,14 +2432,15 @@ function hblinsolve_inner!(ws::LinearizedWorkspace, arrays::LinearizedArrays,
         # this function
         sweepoutputs!(arrays.QE, arrays.nbar, arrays.Vout, arrays.CM,
             arrays.QEideal, i, Sview, Cview, reduction, portnoise,
-            ports.temperatures, wmodes, Nmodes, rowsum, rowcomp, ws.Sweighted)
+            ports.baths, wmodes, Nmodes, rowsum,
+            rowcomp, ws.Sweighted)
     end
     return nothing
 end
 
 """
     sweepoutputs!(QE, nbar, Vout, CM, QEideal, i, S, Cnoise, reduction,
-        portnoise, porttemperatures, wmodes, Nmodes, vout, comp, Sweighted)
+        portnoise, portbaths, wmodes, Nmodes, vout, comp, Sweighted)
 
 Write the outputs of the sweep at its `i`-th frequency which the noise at
 the ports enters, from the scattering matrix `S`, the noise the circuit
@@ -1856,23 +2448,32 @@ adds `Cnoise` and its [`NoiseReduction`](@ref) `reduction` (zero for a
 circuit without noise channels): the quantum efficiency `QE`, the
 occupations `nbar`, the output covariance `Vout`, the commutation
 relations `CM` and the ideal amplifier's quantum efficiency `QEideal`,
-each skipped when its array is empty. `portnoise` receives the symmetrized
-noise of every input mode, at the temperature `porttemperatures` of its
-port's termination and the mode frequencies `wmodes`; `vout` the
-symmetrized noise at each output and `comp` its compensation; and
-`Sweighted` the scattering matrix weighted by the input noise.
+each skipped when its array is empty. The ports' inputs are read from one
+list, `portbaths`, the input each port's termination sends in (see
+`portbath`): `portnoise` receives the symmetrized noise of every input
+mode, at the temperature of its termination and the mode frequencies
+`wmodes`, and zero at a port whose termination sends none (`nothing`): no
+field enters there, and the noise of a resistor the circuit terminates
+the port with is the circuit's own, in `Cnoise` and `reduction`, so `CM`
+leaves that port's columns out too; `vout` the symmetrized noise at each
+output and `comp` its compensation; and `Sweighted` the scattering matrix
+weighted by the input noise.
 
 [`hblinsolve_inner!`](@ref) calls it with the same argument types whatever
 the circuit and whichever outputs are stored, so it is compiled once
 rather than with every specialization of the sweep.
 """
 function sweepoutputs!(QE, nbar, Vout, CM, QEideal, i, S, Cnoise, reduction,
-    portnoise, porttemperatures, wmodes, Nmodes, vout, comp, Sweighted)
+    portnoise, portbaths::Vector{Union{Nothing,Float64}}, wmodes, Nmodes, vout, comp,
+    Sweighted)
 
-    # the noise the ports bring in: every input mode in the state of its
-    # port's termination
+    # the noise the ports bring in: every input mode in the state its
+    # port's termination sends, and none where it sends none
     if !isempty(QE) || !isempty(nbar) || !isempty(Vout)
-        thermalnoise!(portnoise, porttemperatures, wmodes, Nmodes)
+        for p in eachindex(portbaths), m in 1:Nmodes
+            b = portbaths[p]
+            portnoise[(p-1)*Nmodes + m] = isnothing(b) ? 0.0 : thermalnoise(wmodes[m], b)
+        end
     end
     # the quantum efficiency and the occupation of each output, from the
     # output's symmetrized noise, which `calcqe!` leaves in `vout`
@@ -1892,9 +2493,11 @@ function sweepoutputs!(QE, nbar, Vout, CM, QEideal, i, S, Cnoise, reduction,
         mul!(V, Sweighted, S')
         V .+= Cnoise
     end
-    # the commutation relations
+    # the commutation relations, over the inputs through which a field
+    # enters
     if !isempty(CM)
-        calccm!(view(CM, :, i), S, wmodes, reduction; comp = comp)
+        calccm!(view(CM, :, i), S, wmodes, reduction; comp = comp,
+            inputs = portbaths)
     end
     # the quantum efficiency of an ideal amplifier with the same gain
     if !isempty(QEideal)

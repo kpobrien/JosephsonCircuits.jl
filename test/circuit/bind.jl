@@ -38,37 +38,40 @@ function coordinatenodal(cc, vvn, group, f, Nmodes)
     return sparse(I, J, V, Nmodes*n, Nmodes*n)
 end
 
-# The mutual inductance matrix written from its definition: K*sqrt(L1*L2)
-# between the branches of the two inductors, signed by whether each is
+# The inductance matrix of the coupled inductors written from its
+# definition, a row for each inductor a coupling names, by branch and then
+# in the netlist's order: its inductance on the diagonal and K*sqrt(L1*L2)
+# between the two inductors of a coupling, signed by whether each is
 # declared along its branch, which runs from its lower node to its higher.
-function coordinatemutual(cc, vvn)
-    nb = cc.topology.Nbranches
-    I, J, V = Int[], Int[], Float64[]
+function coordinatecoupled(cc, vvn)
+    edge(i) = (cc.nodeindices[1, i], cc.nodeindices[2, i])
+    members = sort!(unique!([m for (_, i, j) in cc.couplings for m in (i, j)]);
+        by = m -> (cc.topology.edge2indexdict[edge(m)], m))
+    row = Dict(m => r for (r, m) in enumerate(members))
+    I, J, V = collect(eachindex(members)), collect(eachindex(members)),
+        Float64[vvn[m] for m in members]
     along(e) = e[1] < e[2] ? 1 : -1
     for (k, i, j) in cc.couplings
-        ei = (cc.nodeindices[1, i], cc.nodeindices[2, i])
-        ej = (cc.nodeindices[1, j], cc.nodeindices[2, j])
-        bi = cc.topology.edge2indexdict[ei]
-        bj = cc.topology.edge2indexdict[ej]
-        M = along(ei)*along(ej)*(vvn[k]*sqrt(vvn[i]*vvn[j]))
-        append!(I, (bi, bj)); append!(J, (bj, bi)); append!(V, (M, M))
+        M = along(edge(i))*along(edge(j))*(vvn[k]*sqrt(vvn[i]*vvn[j]))
+        append!(I, (row[i], row[j])); append!(J, (row[j], row[i]))
+        append!(V, (M, M))
     end
-    return sparse(I, J, V, nb, nb)
+    return sparse(I, J, V, length(members), length(members))
 end
 
 # The circuit matrices written from their definitions: the capacitance, the
 # conductance of the resistors and of the ports' terminations, the inverse
-# inductance of the inductors on branches no coupling touches, the branch
+# inductance of the inductors no coupling names, the branch
 # inductance of each branch (the reciprocal of its inductors' summed
 # reciprocals), that of each junction and its repetition per mode, the
-# mutual inductances, and the mean of the inductances.
+# inductance matrix of the coupled inductors, and the mean of the
+# inductances.
 function coordinatematrices(cc, vvn, Nmodes)
     nodes(i) = (cc.nodeindices[1, i], cc.nodeindices[2, i])
     branch(i) = cc.topology.edge2indexdict[nodes(i)]
     nb = cc.topology.Nbranches
-    coupled = Set(minmax(nodes(i)...) for (_, i1, i2) in cc.couplings
-        for i in (i1, i2))
-    uncoupled = [i for i in cc.inductors if !(minmax(nodes(i)...) in coupled)]
+    coupled = Set(i for (_, i1, i2) in cc.couplings for i in (i1, i2))
+    uncoupled = [i for i in cc.inductors if !(i in coupled)]
     reciprocals = Dict{Int,Float64}()
     for i in cc.inductors
         reciprocals[branch(i)] = get(reciprocals, branch(i), 0.0) + 1/vvn[i]
@@ -83,7 +86,7 @@ function coordinatematrices(cc, vvn, Nmodes)
         Gnm = coordinatenodal(cc, vvn, cc.resistors, inv, Nmodes),
         invLnm = coordinatenodal(cc, vvn, uncoupled, inv, Nmodes),
         Lb = Lb, Ljb = Ljb, Ljbm = repeated(Ljb),
-        Mb = coordinatemutual(cc, vvn),
+        Lc = coordinatecoupled(cc, vvn),
         Lmean = isempty(inductances) ? 0.0 : sum(inductances)/length(inductances))
 end
 
@@ -213,7 +216,7 @@ end
             return same(nm.Cnm, ref.Cnm) && same(nm.Gnm, ref.Gnm) &&
                 nm.invLnm.colptr == ref.invLnm.colptr &&
                 nm.invLnm.rowval == ref.invLnm.rowval &&
-                nm.invLnm.nzval ≈ ref.invLnm.nzval && nm.Mb == ref.Mb &&
+                nm.invLnm.nzval ≈ ref.invLnm.nzval && nm.Lc == ref.Lc &&
                 nm.Lb.nzind == ref.Lb.nzind && nm.Lb ≈ ref.Lb &&
                 samev(nm.Ljb, ref.Ljb) && samev(nm.Ljbm, ref.Ljbm) &&
                 nm.Lmean ≈ ref.Lmean
@@ -231,7 +234,7 @@ end
             ref = JC.assemblematrices(plan, b2)
             new = JC.assemblematrices!(nm, plan, b2)
             return same(new.Cnm, ref.Cnm) && same(new.Gnm, ref.Gnm) &&
-                same(new.invLnm, ref.invLnm) && same(new.Mb, ref.Mb) &&
+                same(new.invLnm, ref.invLnm) && same(new.Lc, ref.Lc) &&
                 samev(new.Lb, ref.Lb) &&
                 samev(new.Ljb, ref.Ljb) && samev(new.Ljbm, ref.Ljbm) &&
                 new.Lmean == ref.Lmean &&
@@ -310,6 +313,28 @@ end
     @test vals == [1e-12, 3e-12, 4e-12]
 end
 
+@testset "a value the matrices cannot stamp is refused by its component" begin
+    JC = JosephsonCircuits
+    refusal(f) = try f(); nothing catch e; e end
+    # a port of the bound impedance Z, a series resistor, and a shunt
+    # capacitor and inductor
+    line(; Z = 50.0, R = 50.0, C = 1e-12, L = 1e-9) = Circuit(Any[
+        (:p1, 1, 0, Port(1; Z0 = :Z)), (:rseries, 1, 2, Resistor(R)),
+        (:cshunt, 2, 0, Capacitor(C)), (:lshunt, 2, 0, Inductor(L))])
+    defs = Dict(:Z => 50.0)
+    for (name, bad) in (("rseries", (R = 0.0,)), ("rseries", (R = NaN,)),
+            ("cshunt", (C = NaN,)), ("cshunt", (C = Inf,)),
+            ("lshunt", (L = 0.0,)), ("lshunt", (L = Inf,)))
+        e = refusal(() -> numericmatrices(line(; bad...), defs))
+        @test e isa ArgumentError && occursin(name, sprint(showerror, e))
+    end
+    # a reference impedance bound to a value no wave is normalized to
+    @test refusal(() -> numericmatrices(line(), Dict(:Z => 0.0))) isa
+        ArgumentError
+    # an infinite resistance leaves its branch open
+    @test iszero(numericmatrices(line(; R = Inf), defs).Gnm[1, 1] - 1/50)
+end
+
 @testset "the sign of the mutual stamps" begin
     JC = JosephsonCircuits
     # the second inductor declared either way round, so the graph turns one
@@ -330,7 +355,7 @@ end
         plan = JC.circuitmatrixplan(cc; Nmodes = Nmodes)
         ki, l1i, l2i = (cc.componentnamedict[n] for n in ("k", "l1", "l2"))
         nm = JC.assemblematrices(plan, b)
-        @test nm.Mb == coordinatemutual(cc, vvn)
+        @test nm.Lc == coordinatecoupled(cc, vvn)
         for (K, s1, s2) in ((0.3, 1.0, 1.0), (-0.3, 1.0, 1.0),
                 (0.0, 1.0, 1.0), (0.7, 2.5, 0.4), (0.3, 2.0, 1.0),
                 (0.3, 1.0, 0.5))
@@ -339,11 +364,44 @@ end
             v2[l1i] = s1*vvn[l1i]
             v2[l2i] = s2*vvn[l2i]
             b2 = JC.bindvalues(cc, v2)
-            ref = coordinatemutual(cc, v2)
-            @test JC.assemblematrices(plan, b2).Mb == ref
-            @test JC.assemblematrices!(nm, plan, b2).Mb == ref
+            ref = coordinatecoupled(cc, v2)
+            @test JC.assemblematrices(plan, b2).Lc == ref
+            @test JC.assemblematrices!(nm, plan, b2).Lc == ref
         end
     end
+end
+
+@testset "a coupling of inductances of opposite signs" begin
+    # the mutual inductance is K*sqrt(|L1*L2|), and the pair with a common
+    # node is the T network of its leakage and mutual inductances, written
+    # with explicit inductors
+    w = [2pi*5e9]
+    K, L1, L2 = 0.5, -1e-9, 4e-9
+    M = K*sqrt(abs(L1*L2))
+    ports = [(:p1, 1, 0, Port(1; Z0 = 50.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))]
+    # an unrelated lossy inductor, which makes the inductances complex,
+    # leaves the mutual inductance of the real pair as it is
+    for extra in ([], [(:lx, 4, 0, Inductor(1e-9*(1 - 1e-3im)))])
+        coupled = Circuit([ports; (:l1, 1, 0, Inductor(L1)); (:l2, 2, 0, Inductor(L2));
+            (:k, :l1, :l2, MutualInductor(K)); extra])
+        tee = Circuit([ports; (:la, 1, 3, Inductor(L1 - M)); (:lb, 2, 3, Inductor(L2 - M));
+            (:lm, 3, 0, Inductor(M)); extra])
+        @test hblinsolve(w, coupled).S ≈ hblinsolve(w, tee).S rtol = 1e-12
+    end
+    # E3: a loss of 1e-15 on the positive inductor makes the product
+    # complex; the mutual inductance stays on the branch of the lossless
+    # pair, K*sqrt(-L1*L2), rather than turning into the principal root,
+    # about i*1e-9 H; the T network with that root is the reference
+    L2c = L2*(1 - 1e-15im)
+    Mc = K*sqrt(-L1*L2c)
+    onlyS = (returnQE = false, returnCM = false, returnnbar = false)
+    coupled = Circuit([ports; (:l1, 1, 0, Inductor(L1)); (:l2, 2, 0, Inductor(L2c));
+        (:k, :l1, :l2, MutualInductor(K))])
+    tee = Circuit([ports; (:la, 1, 3, Inductor(L1 - Mc)); (:lb, 2, 3, Inductor(L2c - Mc));
+        (:lm, 3, 0, Inductor(Mc))])
+    @test hblinsolve(w, coupled; onlyS...).S ≈ hblinsolve(w, tee; onlyS...).S rtol = 1e-9
+    # an inductance with no real part has no branch to take the root on
+    @test_throws ArgumentError JosephsonCircuits.mutualinductance(K, L1, 1e-9im)
 end
 
 @testset "resolved coupling and per-operation assembly storage" begin
@@ -365,19 +423,20 @@ end
         other = JC.assemblematrices(plan,b)
         work = JC.CircuitMatrixWorkspace(plan,nm)
         otherwork = JC.CircuitMatrixWorkspace(plan,other)
-        @test work.mutualvalues !== otherwork.mutualvalues
-        @test nm.Mb.nzval !== other.Mb.nzval
-        @test all(iszero,nm.Mb.nzval) # opposite couplings cancel, retaining support
+        @test work.coupledvalues !== otherwork.coupledvalues
+        @test nm.Lc.nzval !== other.Lc.nzval
+        # opposite couplings cancel, retaining support
+        @test isdiag(nm.Lc) && sort(diag(nm.Lc)) == [1.0, 2.0] && nnz(nm.Lc) == 4
         for kval in (0.,0.1,1.)
             v = copy(b.values); v[cc.couplings[2][1]] = kval
             bound = JC.bindvalues(cc,v)
             got = JC.assemblematrices!(nm,plan,bound,work)
             want = JC.assemblematrices(plan,bound)
-            for field in (:Cnm,:Gnm,:invLnm,:Mb,:Lb,:Ljb)
+            for field in (:Cnm,:Gnm,:invLnm,:Lc,:Lb,:Ljb)
                 @test getproperty(got,field) == getproperty(want,field)
             end
-            @test got.Mb === nm.Mb
-            @test all(iszero,other.Mb.nzval)
+            @test got.Lc === nm.Lc
+            @test isdiag(other.Lc)
         end
     end
     # a complex coupling promotes the mutual inductance matrix and leaves
@@ -385,7 +444,7 @@ end
     v = Any[b.values...]; v[cc.couplings[1][1]] = 0.2+0.01im
     fresh = numericmatrices(cc, v)
     @test eltype(fresh.Lb) == Float64
-    @test eltype(fresh.Mb) == ComplexF64
+    @test eltype(fresh.Lc) == ComplexF64
     # a plan is built from its compiled circuit alone: the ports in the
     # order of their numbers, whatever order the netlist gave them
     ports = Circuit([(:p2,2,0,Port(2)),(:p1,1,0,Port(1;termination=nothing))])
@@ -397,7 +456,7 @@ end
 
 @testset "a self loop branch and the inverse inductance" begin
     JC = JosephsonCircuits
-    for modes in (1,3), value in (1.,2.,Inf)
+    for modes in (1,3), value in (1.,2.)
         c = Circuit([(:p,1,0,Port(1)),(:l,1,2,Inductor(1.0)),
             (:self,2,2,Inductor(value)),(:c,2,0,Capacitor(1.0))])
         cc = compile(c)

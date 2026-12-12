@@ -2,7 +2,8 @@
     JosephsonCircuits.matchpoles(reference, candidates;
         indices = eachindex(reference.poles),
         candidateindices = eachindex(candidates.poles),
-        minoverlap = 0.9, maxdistance = Inf, aliases = true)
+        minoverlap = 0.9, maxdistance = Inf, aliases = true,
+        overlaptol = 1e-12)
 
 Match selected `reference` poles to distinct `candidates` by maximizing the
 total physical profile overlap, using node voltages and junction fluxes.
@@ -18,7 +19,9 @@ coefficients are shifted by `alias` at the same time. `distance` is the
 absolute difference of these physical rates, in inverse seconds.
 
 `minoverlap` rejects weak matches and `maxdistance` optionally limits rate
-motion. `candidateindices` selects acceptable candidates without copying a
+motion. Overlaps within `overlaptol` of each other are tied, as a pole and
+its conjugate are, whose profiles overlap a reference alike, and of tied
+candidates the nearer one is matched. `candidateindices` selects acceptable candidates without copying a
 result; returned indices still refer to the original result. Unmatched poles
 are reported explicitly; a parameter continuation
 should reduce its step or expand its search. An overlap is not a proof of
@@ -42,7 +45,7 @@ true
 function matchpoles(reference::HBStabilityResult, candidates::HBStabilityResult;
         indices = eachindex(reference.poles),
         candidateindices = eachindex(candidates.poles), minoverlap::Real = 0.9,
-        maxdistance::Real = Inf, aliases::Bool = true)
+        maxdistance::Real = Inf, aliases::Bool = true, overlaptol::Real = 1e-12)
     reference.nodes == candidates.nodes && reference.junctionbranches == candidates.junctionbranches ||
         throw(ArgumentError("pole profiles must have identical node and junction axes."))
     0 <= minoverlap <= 1 && isfinite(minoverlap) && maxdistance >= 0 ||
@@ -79,9 +82,16 @@ function matchpoles(reference::HBStabilityResult, candidates::HBStabilityResult;
     end
     # Dummy columns allow every reference to remain unmatched. Solve a
     # rectangular assignment rather than taking independent nearest modes.
+    # the distance breaks ties: it adds at most `overlaptol` to a cost, so
+    # that overlaps further apart keep their order
     cost = zeros(nr, nc+nr)
+    # the largest distance of a pair that can match, so that a pole the
+    # overlap or `maxdistance` excludes does not set the scale
+    eligible(a, j) = overlap[a,j] >= minoverlap && distances[a,j] <= maxdistance
+    reach = maximum((distances[a,j] for a in 1:nr, j in 1:nc if eligible(a, j) && isfinite(distances[a,j])); init = 0.0)
     for a in 1:nr, j in 1:nc
-        cost[a,j] = overlap[a,j] >= minoverlap && distances[a,j] <= maxdistance ? -overlap[a,j] : 1.0
+        nearness = reach > 0 ? distances[a,j]/reach : 0.0
+        cost[a,j] = eligible(a, j) ? -overlap[a,j] + overlaptol*nearness : 1.0
     end
     assignment = poleassignment(cost)
     return [j <= nc && cost[a,j] < 0 ?
@@ -90,8 +100,14 @@ function matchpoles(reference::HBStabilityResult, candidates::HBStabilityResult;
         for (a,j) in enumerate(assignment)]
 end
 
-# Shortest augmenting path assignment, with a sentinel column at index 1.
-function poleassignment(cost)
+poleassignment(cost) = first(assignmentpotentials(cost))
+
+# Shortest augmenting path assignment, with a sentinel column at index 1:
+# the column assigned to each row, of least total cost, and the potentials
+# `u` of the rows and `v` of the columns, `u[i] + v[j] <= cost[i, j]` with
+# equality on the assignment; `nothing` where every assignment holds an
+# infinite cost.
+function assignmentpotentials(cost)
     n, m = size(cost)
     u, v = zeros(n), zeros(m+1)
     p, way = zeros(Int,m+1), zeros(Int,m+1)
@@ -112,6 +128,7 @@ function poleassignment(cost)
                     delta, j1 = minv[j], j
                 end
             end
+            j1 == 0 && return nothing
             for j in 1:m+1
                 if used[j]
                     u[p[j]] += delta
@@ -134,5 +151,5 @@ function poleassignment(cost)
     for j in 2:m+1
         p[j] > 0 && (assignment[p[j]] = j-1)
     end
-    return assignment
+    return assignment, u, v[2:end]
 end

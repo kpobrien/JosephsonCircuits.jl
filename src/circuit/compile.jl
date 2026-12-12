@@ -410,9 +410,11 @@ An analysis port and the environment it owns.
 `0` when the port owns none. It is recorded here when the port is
 compiled, so nothing downstream needs to look for a resistor on the port's
 branch, and a port may share its terminals with any number of ordinary
-device resistors. `temperature` is the physical temperature in kelvin of
-that termination (see [`MatchedTermination`](@ref)), zero for a port
-which owns none.
+device resistors. `bath` is the input the termination sends into the
+port (see `portbath`): the physical temperature in kelvin of the matched
+load whose field it is (see [`MatchedTermination`](@ref)), or `nothing`
+for a port whose termination sends none, which no noise output takes as
+an input.
 
 The reference impedance is not stored here: it is the value of the port's
 own entry in the flat component table, at `component`, so it is bound like
@@ -425,7 +427,7 @@ struct CompiledPort
     negativenode::Int
     environment::Int
     component::Int
-    temperature::Float64
+    bath::Union{Nothing,Float64}
 end
 
 """
@@ -934,7 +936,7 @@ function compile(elab::ElaboratedCircuit; sorting::Symbol = :name)
                     string(namedtermination(def.termination)))
             end
             push!(ports, CompiledPort(def.number, n1, n2, environment,
-                marker, porttemperature(def.termination)))
+                marker, portbath(def.termination)))
         end
     end
 
@@ -959,13 +961,13 @@ function compile(elab::ElaboratedCircuit; sorting::Symbol = :name)
             throw(ArgumentError(lazy"The port $(componentnames[ports[k].component]) names $(name) as its termination, which is not a resistor in this circuit."))
         end
         ports[k] = CompiledPort(ports[k].number, ports[k].positivenode,
-            ports[k].negativenode, i, ports[k].component, ports[k].temperature)
+            ports[k].negativenode, i, ports[k].component, ports[k].bath)
     end
 
     # `sortnodes` renumbered the nodes. The port nodes recorded above are in
     # the pre-sort numbering and are re-read from the sorted table.
     ports = [CompiledPort(p.number, nodeindices[1, p.component],
-        nodeindices[2, p.component], p.environment, p.component, p.temperature)
+        nodeindices[2, p.component], p.environment, p.component, p.bath)
         for p in ports]
 
     warnduplicatematchedload(ports, componentnames, componenttypes,
@@ -1160,28 +1162,28 @@ cannot disagree with an environment either, because a matched environment
 is generated with the port's own `Z0`, and a port whose termination names a
 resistor has that resistor's value as its `Z0`.
 
-A bound value must be a finite positive real number. The constructor lets a
-symbol or a deferred value through so that it can be bound; this is where
-what it bound to is checked, before any matrix or wave is built from it.
+A bound number must be finite, real and positive. The constructor lets a
+symbol or a deferred value through so that it can be bound, and
+[`bindvalues`](@ref) checks what it bound to, before any matrix or wave is
+built from it. A frequency dependent value is the port's impedance at each
+mode frequency, which may be complex, and is not checked. A circuit
+without ports has an empty `Vector{Float64}`, whatever the table's element
+type.
 """
-function portreferenceimpedances(ports::Vector{CompiledPort}, values)
-    z = [values[p.component] for p in ports]
-    for (k, p) in enumerate(ports)
-        checkportimpedance(z[k], p.number)
-    end
-    return z
-end
+portreferenceimpedances(ports::Vector{CompiledPort}, values) =
+    isempty(ports) ? Float64[] : [values[p.component] for p in ports]
 
 """
     noiseindices(c::CompiledCircuit, values; frequencies = ())
 
 The flat table indices of the internal dissipative components, which are
 the noise channels of the linearized analysis: every resistor which is not
-a port's own termination, and every capacitor or inductor whose resolved
-value in `values` is lossy, a number with a nonzero imaginary part or a
-frequency dependent value with one at any of the angular `frequencies`,
-the mode frequencies of a sweep, over which each distinct function is
-evaluated once however many components share it. Where such a value is
+a port's own termination nor infinite, an open, which carries no current,
+and every capacitor or inductor whose resolved value in `values` is
+lossy, a number with a nonzero imaginary part or a frequency dependent
+value with one at any of the angular `frequencies`, the mode frequencies
+of a sweep, over which each distinct function is evaluated once however
+many components share it. Where such a value is
 lossless its channel carries no noise. Without `frequencies` a frequency
 dependent value is no channel.
 
@@ -1191,8 +1193,8 @@ ordinary device resistor and is included.
 """
 function noiseindices(c::CompiledCircuit, values; frequencies = ())
     known = IdDict{Any,Bool}()
-    return [i for i in noisecandidates(c) if c.componenttypes[i] === :R ||
-        islossy(values[i], frequencies, known)]
+    return [i for i in noisecandidates(c) if c.componenttypes[i] === :R ?
+        !isopen(values[i]) : islossy(values[i], frequencies, known)]
 end
 
 # whether a capacitor's or an inductor's value dissipates: a number with an
@@ -1206,38 +1208,28 @@ islossy(value::FrequencyDependent, frequencies, known) =
         any(w -> islossy(substitutefreq(value, w), (), known), frequencies)
     end
 
-"""
-    isolatedsubnetworks(c::CompiledCircuit)
-
-The subnetworks which no element connects to ground: the connected
-components of the nodes joined by every capacitor, resistor, inductor,
-junction and scattering block port, whatever their values, leaving out
-the one which holds ground. Each is a sorted vector of node indices.
-"""
-function isolatedsubnetworks(c::CompiledCircuit)
-    edges = Tuple{Int,Int}[]
-    for k in eachindex(c.componenttypes)
-        c.componenttypes[k] in (:C, :R, :L, :Lj) || continue
-        push!(edges, (c.nodeindices[1, k], c.nodeindices[2, k]))
-    end
-    for cb in c.scatteringblocks, q in eachindex(cb.signalnodes)
-        push!(edges, (cb.signalnodes[q], cb.refnodes[q]))
-    end
-    return nodecomponents(c.Nnodes, edges)
-end
-
 # Harmonic balance writes one equation per node and mode, the current law,
 # and the currents of an isolated subnetwork sum to zero whatever its
 # potential, so its equations leave that potential free at every mode and
-# the system is singular. The solvers refuse such a circuit by name; the
-# transient fixes the potential by a gauge row (see
-# `transientfloatingcomponents`).
-function checkisolatedsubnetworks(c::CompiledCircuit)
-    islands = isolatedsubnetworks(c)
+# the system is singular. The solvers refuse such a circuit by name, the
+# `connected` groups of its [`Subnetworks`](@ref) `sn`; the transient fixes
+# the potential by a gauge row. An element its values leave open stamps nothing (see `joins`), so nodes which only such elements
+# join to ground are as isolated, and are refused by name as well.
+function checkisolatedsubnetworks(c::CompiledCircuit, sn)
+    islands = sn.connected.groups
     isempty(islands) && return nothing
-    names = join(["(" * join(c.nodenames[island], ", ") * ")"
+    named(islands) = join(["(" * join(c.nodenames[island], ", ") * ")"
         for island in islands], ", ")
-    throw(ArgumentError(lazy"the nodes $names form a subnetwork which no element connects to ground, whose potential harmonic balance cannot determine; connect it to ground (a resistor or a capacitor will do), or solve the circuit in time with `transientsolve`, which fixes that potential."))
+    # the groups which elements of any value would leave isolated
+    n1, n2 = c.nodeindices[1, :], c.nodeindices[2, :]
+    present = [t in (:C, :R, :L, :Lj) for t in c.componenttypes]
+    for cb in c.scatteringblocks
+        append!(n1, cb.signalnodes); append!(n2, cb.refnodes)
+        append!(present, trues(length(cb.signalnodes)))
+    end
+    bare = nodegroups(c.Nnodes, n1, n2, present).groups
+    isempty(bare) || throw(ArgumentError(lazy"the nodes $(named(bare)) form a subnetwork which no element connects to ground, whose potential harmonic balance cannot determine; connect it to ground (a resistor or a capacitor will do), or solve the circuit in time with `transientsolve`, which fixes that potential."))
+    throw(ArgumentError(lazy"the nodes $(named(islands)) are joined to ground only through open elements, a zero capacitance or an infinite resistance or inductance, which stamp nothing, so harmonic balance cannot determine their potential; connect them through another element, or solve the circuit in time with `transientsolve`, which fixes that potential."))
 end
 
 # the components which can be noise channels whatever their values: the

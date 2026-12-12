@@ -1,28 +1,11 @@
 using JosephsonCircuits, LinearAlgebra, SparseArrays, Random, Test
+isdefined(Main, :sparse_complex_to_real) || include(joinpath(@__DIR__, "..", "referenceroutines.jl"))
 
 @testset verbose=true "the mode layout and its real form" begin
     JC = JosephsonCircuits
 
     # the number of real slots of complex index i
     width(L, i) = Int(L.ptr[i+1] - L.ptr[i])
-
-    # the real form of a sparse matrix built from coordinates, one real block
-    # per stored entry, as an independent reference for `complex_to_real`
-    function complex_to_real_ref(A, rl, cl)
-        I, J, V = Int[], Int[], Float64[]
-        for j in 1:size(A,2), idx in nzrange(A, j)
-            i, a = rowvals(A)[idx], nonzeros(A)[idx]
-            r0, wr = rl.ptr[i], width(rl, i)
-            c0, wc = cl.ptr[j], width(cl, j)
-            push!(I, r0); push!(J, c0); push!(V, real(a))
-            wr == 2 && (push!(I, r0+1); push!(J, c0); push!(V, imag(a)))
-            if wc == 2
-                push!(I, r0); push!(J, c0+1); push!(V, -imag(a))
-                wr == 2 && (push!(I, r0+1); push!(J, c0+1); push!(V, real(a)))
-            end
-        end
-        return sparse(I, J, V, rl.rdim, cl.rdim)
-    end
 
     canon(xc, L) = [width(L, i) == 1 ? Complex(real(xc[i]), 0.0) : xc[i] for i in 1:L.dim]
 
@@ -45,33 +28,19 @@ using JosephsonCircuits, LinearAlgebra, SparseArrays, Random, Test
         @test_throws DimensionMismatch JC.ModeLayout([true,false], 7)
     end
 
-    @testset "complex_to_real of a sparse matrix" begin
+    @testset "the real form of a sparse matrix" begin
+        # the tests' reference (`sparse_complex_to_real`) is the real form
+        # of the product under the vector conversion
         for (rmask, cmask, mmul, nmul, p) in CASES
             m, n = length(rmask)*mmul, length(cmask)*nmul
             rl, cl = JC.ModeLayout(rmask, m), JC.ModeLayout(cmask, n)
             A = sprand(ComplexF64, m, n, p)
-            Ar = JC.complex_to_real(A, rl, cl)
-            R = complex_to_real_ref(A, rl, cl)
+            Ar = sparse_complex_to_real(A, rl, cl)
             @test size(Ar) == (rl.rdim, cl.rdim)
-            # the values and the stored structure, a real block of every
-            # stored entry kept whatever its value
-            @test Ar == R
-            @test SparseArrays.getcolptr(Ar) == SparseArrays.getcolptr(R)
-            @test rowvals(Ar) == rowvals(R)
-            # the real form of the product
             xc = canon(rand(ComplexF64, n), cl)
             @test Ar * JC.complex_to_real(xc, cl.isreal) ≈
                 JC.complex_to_real(A * xc, rl.isreal)
         end
-        @test JC.complex_to_real(sprand(ComplexF32, 6, 6, 0.4),
-            JC.ModeLayout([true,false], 6), JC.ModeLayout([true,false], 6)) isa
-            SparseMatrixCSC{Float32,Int}
-        # a layout of another dimension is refused
-        mask = [true,false,false,false,false]
-        A = sprand(ComplexF64, 20, 15, 0.2)
-        rl, cl = JC.ModeLayout(mask, 20), JC.ModeLayout(mask, 15)
-        @test_throws DimensionMismatch JC.complex_to_real(A, JC.ModeLayout(mask, 25), cl)
-        @test_throws DimensionMismatch JC.complex_to_real(A, rl, JC.ModeLayout(mask, 25))
     end
 
     disr(mask, i) = mask[(i - 1) % length(mask) + 1]
@@ -198,7 +167,7 @@ end
         @test_throws DimensionMismatch JC.scattercanonical!(zeros(ml.rdim), zeros(3), L)
     end
 
-    @testset "the methods which can carry the block, and the one which cannot" begin
+    @testset "both direct current methods carry the block" begin
         circuit = Circuit(
             [:p1 => Port(1; Z0 = 50.0), :cc => Capacitor(100e-15),
              :jj => JosephsonJunction(1000e-12), :gnd => Ground()],
@@ -206,18 +175,13 @@ end
              [(:p1, 2), (:jj, 2), (:gnd, 1)]])
         srcs = [(mode = (0,), port = 1, current = 1.0e-7)]
 
-        # the two which solve the real system take the explicit block
+        # both methods take the explicit block
         for m in (NewtonKrylov(), Newton())
             s = JC.hbnlsolve((2*pi*4.75e9,), (4,), srcs, circuit;
                 dc = true, odd = true, method = m, rtol = 1e-12)
             @test s.solverinfo.converged
             @test !isnothing(s.dcnodevoltage)
         end
-
-        # `:quasinewton` solves the complex holomorphic system, which has no
-        # place for the real direct current unknowns, and says so
-        @test_throws ArgumentError JC.hbnlsolve((2*pi*4.75e9,), (4,), srcs,
-            circuit; dc = true, odd = true, method = QuasiNewton())
     end
 
     @testset "the assembled Jacobian survives a growing internal pattern" begin

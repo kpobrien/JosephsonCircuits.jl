@@ -211,6 +211,66 @@ function numericvalues(c::CompiledCircuit, definitions)
     return vvn
 end
 
+# the refusal of a numeric inductance or junction inductance `v` of the
+# component `name` which is zero, infinite or NaN
+function throwinductancevalue(v, name)
+    what = "The component $(name) has the value $(v). "
+    iszero(v) && throw(ArgumentError(what*"A zero value for an inductor "*
+        "or Josephson junction is not supported: it would stamp an "*
+        "infinite inverse inductance. An ideal short is not a supported "*
+        "circuit element; connect the nodes directly or use a small "*
+        "finite inductance."))
+    isnan(abs(v)) && throw(ArgumentError(what*"An inductor or Josephson "*
+        "junction has a NaN value."))
+    throw(ArgumentError(what*"An infinite value for an inductor or "*
+        "Josephson junction is not supported: it would make the scaling "*
+        "inductance Lscale infinite. An open circuit is represented by "*
+        "omitting the branch."))
+end
+
+# the refusal of the value `v` of the component `name` in the group `kind`
+function throwcomponentvalue(kind::Symbol, v, name)
+    kind === :L && throwinductancevalue(v, name)
+    what = "The component $(name) has the value $(v). "
+    kind === :R && iszero(v) && throw(ArgumentError(what*"A zero "*
+        "resistance is not supported: it would stamp an infinite "*
+        "conductance. An ideal short is not a supported circuit element; "*
+        "connect the nodes directly or use a small finite resistance."))
+    throw(ArgumentError(what*"A component value must be finite; only a "*
+        "resistance may be infinite, which leaves its branch open."))
+end
+
+# whether a numeric value of the group `kind` can be stamped: every value
+# finite, apart from a resistance, which may be infinite to leave its
+# branch open, and a resistance, an inductance and a junction inductance,
+# which are stamped by their inverses, nonzero
+stampable(kind::Symbol, v) = kind === :R ? !isnan(v) && !iszero(v) :
+    kind === :L ? isfinite(v) && !iszero(v) : isfinite(v)
+
+# Check the numbers the matrices stamp, refusing a value which would stamp
+# an infinite or undefined entry naming its component, and a port's
+# reference impedance as `checkportimpedance` states it. A symbolic value
+# and a frequency dependent one are not numbers here and pass.
+function checkboundvalues(c::CompiledCircuit, values)
+    for p in c.ports
+        checkportimpedance(values[p.component], p.number)
+    end
+    names = c.componentnames
+    for (kind, group) in ((:C, c.capacitors), (:R, c.resistors),
+            (:L, c.inductors), (:L, c.junctions), (:K, c.mutualinductors),
+            (:I, c.currentsources)), i in group
+        v = values[i]
+        # a value table holds Float64 for most entries, which is tested
+        # without a dynamic call
+        if v isa Float64
+            stampable(kind, v) || throwcomponentvalue(kind, v, names[i])
+        elseif v isa Number && !checkissymbolic(v)
+            stampable(kind, v) || throwcomponentvalue(kind, v, names[i])
+        end
+    end
+    return nothing
+end
+
 """
     bindvalues(c::CompiledCircuit, values)
 
@@ -219,7 +279,13 @@ values resolved with [`componentvaluestonumber`](@ref): the values gathered
 into the per group arrays, each in the element type its group promotes to.
 A name the definitions did not give, a value which is neither a number nor
 symbolic, and a frequency dependent junction, mutual coupling or coupled
-inductor are refused naming their components.
+inductor are refused naming their components, and so is a number the
+matrices cannot stamp: a value must be finite, apart from a resistance,
+which may be infinite to leave its branch open, and a resistance, an
+inductance and a junction inductance must be nonzero. A port's reference
+impedance is checked here too, as [`portreferenceimpedances`](@ref)
+states. A symbolic value, and a frequency dependent one, which is
+evaluated at each mode frequency, are not checked.
 
 The topology, the groups and the assembly plans do not depend on the
 values, so a sweep binds its values at each point and refills the matrices
@@ -238,6 +304,7 @@ function bindvalues(c::CompiledCircuit, values)
     TR = grouptype(values, c.resistors, names)
     TJ = grouptype(values, c.junctions, names)
     TK = grouptype(values, c.mutualinductors, names)
+    checkboundvalues(c, values)
     return BoundCircuit(c,
         gather(TC, values, c.capacitors, zero(TC)),
         gather(TR, values, c.resistors, convert(TR, Inf)),
@@ -274,23 +341,27 @@ struct NodalStampPlan{Ti<:Integer}
 end
 
 """
-    nodalstampplan(c::CompiledCircuit, group, Nnodes; invert = false)
+    nodalstampplan(c::CompiledCircuit, group, Nnodes; invert = false,
+        members = eachindex(group))
 
 Build the [`NodalStampPlan`](@ref) of a two terminal group.
 
 `group` is a vector of flat component indices, so the same function plans the
 capacitance from the capacitors and the conductance from the resistors and
-the port environments alike.
+the port environments alike. `members` are the positions in `group` of the
+components which stamp, in the order their contributions are summed; the
+others are left out.
 """
 function nodalstampplan(c::CompiledCircuit, group::Vector{Int}, Nnodes::Int;
-        invert::Bool = false)
+        invert::Bool = false, members = eachindex(group))
 
     n = Nnodes - 1
     # one diagonal entry for a grounded component, two diagonal and two off
     # diagonal for a floating one, and none for a component whose terminals
     # are one node, which carries no current
     I = Int[]; J = Int[]; S = Int[]; G = Int8[]
-    for (k, i) in enumerate(group)
+    for k in members
+        i = group[k]
         n1, n2 = c.nodeindices[1, i], c.nodeindices[2, i]
         n1 == n2 && continue
         if n1 == 1
@@ -311,7 +382,7 @@ function nodalstampplan(c::CompiledCircuit, group::Vector{Int}, Nnodes::Int;
 end
 
 # the pattern of a set of coordinate contributions and where each lands in
-# it, which the nodal, the inverse inductance and the mutual stamps share
+# it, which the nodal and the coupled inductor stamps share
 function nodalstampplan(I, J, S, G, invert::Bool, n::Int)
     pattern = sparse(I, J, ones(Int, length(I)), n, n)
     dest = Vector{Int}(undef, length(I))
@@ -463,157 +534,178 @@ end
 
 # === inverse nodal inductance ===
 #
-# The solvers represent mutually coupled inductor branches by auxiliary
-# branch currents with their (uninverted) branch inductance matrix as
-# explicit constitutive equations, so those branches are dropped here and
-# no inductance matrix is inverted. What is left,
+# The solvers represent each mutually coupled inductor by an auxiliary
+# current with the (uninverted) inductance matrix of the coupled inductors
+# as explicit constitutive equations, so those inductors are left out here
+# and no inductance matrix is inverted. What is left,
 #
-#     transpose(Rbn) * diagm(1/L) * Rbn
+#     transpose(R) * diagm(1/L) * R
 #
-# over the retained inductive branches, is the same stamp shape as a nodal
-# capacitance: a branch deposits +1/L on the diagonal of each of its nodes
-# and -1/L on the two off diagonal entries. So it is planned with the same
-# machinery, reading the node pair and the signs out of the incidence
-# matrix and taking the reciprocals of the branch inductances as values,
-# formed in the order the triple product forms them (reciprocal first,
-# then the sign of the incidence product) so the arithmetic matches.
+# over the other inductors, `R` their rows of the incidence matrix, is the
+# stamp of a conductance: an inductor deposits +1/L on the diagonal of each
+# of its nodes and -1/L on the two off diagonal entries, whatever else
+# joins the same two nodes, a coupled inductor included. So it is planned
+# with the same machinery, on the inductances themselves.
 
 """
-    InverseInductancePlan
+    inverseinductanceplan(c::CompiledCircuit, inductance::BranchStampPlan,
+        coupled)
 
-The fixed pattern of the inverse nodal inductance matrix, and which branch
-inductances feed it.
-
-`positions` selects the retained branches out of the assembled branch
-inductance vector: the coupled ones are dropped, because the solvers carry
-them as auxiliary MNA currents instead.
+The [`NodalStampPlan`](@ref) of the inverse nodal inductance matrix, on the
+values of the circuit's inductors: every inductor apart from those at the
+positions `coupled` among them stamps the reciprocal of its own inductance
+on its two nodes. Their contributions are summed in the order of their
+branches in `inductance`, the inductors of one branch in the order the
+netlist lists them.
 """
-struct InverseInductancePlan{Ti<:Integer}
-    stamp::NodalStampPlan{Ti}
-    positions::Vector{Int}
+function inverseinductanceplan(c::CompiledCircuit,
+        inductance::BranchStampPlan, coupled)
+    iscoupled = falses(length(c.inductors))
+    iscoupled[coupled] .= true
+    members = sort!([k for k in eachindex(c.inductors) if !iscoupled[k]];
+        by = k -> inductance.dest[k])
+    return nodalstampplan(c, c.inductors, c.Nnodes; invert = true, members)
 end
 
-"""
-    inverseinductanceplan(topology, inductivebranches, coupled)
-
-Build the [`InverseInductancePlan`](@ref) from the incidence matrix of
-`topology`, the branches which carry an inductance, and the branches which
-are mutually coupled.
-"""
-function inverseinductanceplan(topology::CircuitTopology,
-        inductivebranches::Vector{Int}, coupled)
-    coupledset = Set(coupled)
-    positions = [k for (k, b) in enumerate(inductivebranches) if !(b in coupledset)]
-    branches = inductivebranches[positions]
-    Rbn = topology.Rbn
-    n = size(Rbn, 2)
-    I = Int[]; J = Int[]; S = Int[]; G = Int8[]
-    Rt = sparse(transpose(Rbn))    # columns are branches, so a row is one lookup
-    for (k, b) in enumerate(branches)
-        nodes = Rt.rowval[Rt.colptr[b]:(Rt.colptr[b+1]-1)]
-        signs = Rt.nzval[Rt.colptr[b]:(Rt.colptr[b+1]-1)]
-        for (bi, sb) in zip(nodes, signs), (ai, sa) in zip(nodes, signs)
-            push!(I, ai); push!(J, bi); push!(S, k); push!(G, sa*sb)
-        end
-    end
-    stamp = nodalstampplan(I, J, S, G, false, n)
-    return InverseInductancePlan(stamp, positions)
-end
+# === mutually coupled inductors ===
 
 """
-    assembleinvinductance(::Type{T}, plan, Lb, Nmodes)
+    CoupledInductorPlan
 
-The inverse nodal inductance matrix of the branch inductances `Lb`.
-"""
-function assembleinvinductance(::Type{T}, plan::InverseInductancePlan,
-        Lb::SparseVector, Nmodes::Integer) where {T}
-    isempty(plan.positions) &&
-        return spzeros(T, Nmodes*plan.stamp.n, Nmodes*plan.stamp.n)
-    invL = T[1/Lb.nzval[p] for p in plan.positions]
-    return assemblenodal(T, plan.stamp, invL, Nmodes)
-end
+The inductance matrix of the mutually coupled inductors, one row for each
+inductor a coupling names, whatever else shares its two nodes: its own
+inductance on the diagonal and the mutual inductances off it. Every
+coupling is resolved once against the graph to its two inductors and the
+sign the netlist's terminal order gives it, so a refill reads the three
+values of a coupling and nothing structural.
 
+- `stamp`: the pattern, whose sources are the couplings and then the
+    coupled inductors.
+- `components`: for each coupling, the position of its coefficient among
+    the bound circuit's mutual inductors and of its two inductances among
+    its inductors.
+- `inductors`: the position of each coupled inductor among the circuit's
+    inductors, ordered by branch and then as the netlist lists them.
+- `branches`: the branch each coupled inductor is on, in whose orientation
+    its current and the signs of its mutual inductances are stated.
 """
-    MutualStampPlan
-
-The mutual inductance stamps: every coupling resolved once against the
-graph to the two branches it couples and the sign the netlist's terminal
-order gives it, so a refill reads the three values of a coupling and
-nothing structural. `components` holds, for each coupling, the position of
-its coefficient among the bound circuit's mutual inductors and of its two
-inductances among its inductors, so the values are read from those typed
-groups. `sharedbranches` lists the coupled branches on which more than one
-inductor sits, which a refill refuses when the coupling is nonzero.
-"""
-struct MutualStampPlan{Ti<:Integer}
+struct CoupledInductorPlan{Ti<:Integer}
     stamp::NodalStampPlan{Ti}
     components::Vector{NTuple{3,Int}}
-    sharedbranches::Vector{Pair{Int,Vector{Int}}}
+    inductors::Vector{Int}
+    branches::Vector{Int}
 end
 
-"""
-    mutualstampplan(c::CompiledCircuit)
+# the number of values the stamp of `plan` reads: one of each coupling and
+# one of each coupled inductor
+ncoupledvalues(plan::CoupledInductorPlan) =
+    length(plan.components) + length(plan.inductors)
 
-Build the [`MutualStampPlan`](@ref) of a compiled circuit and its graph, and
-return it with the sorted branches the couplings touch. The sign of each
-coupling's stamps carries it from the terminal order the netlist declared
-to the orientation the graph gave its two branches. A coupling names two
-inductors, which the parse of the circuit holds it to.
 """
-function mutualstampplan(c::CompiledCircuit)
+    coupledinductorplan(c::CompiledCircuit)
+
+Build the [`CoupledInductorPlan`](@ref) of a compiled circuit and its
+graph. The sign of each coupling's stamps carries it from the terminal
+order the netlist declared to the orientation the graph gave the branches
+of its two inductors. A coupling names two inductors, which the parse of
+the circuit holds it to, and they are two different ones.
+"""
+function coupledinductorplan(c::CompiledCircuit)
     topology = c.topology
-    I = Int[]; J = Int[]; S = Int[]; G = Int8[]
-    from, to = isempty(c.couplings) ? (Int[], Int[]) :
-        branchendpoints(topology.Rbn, topology.Nbranches)
-    for (n, (_, i, j)) in enumerate(c.couplings)
-        e1 = (c.nodeindices[1,i], c.nodeindices[2,i])
-        e2 = (c.nodeindices[1,j], c.nodeindices[2,j])
-        b1, b2 = topology.edge2indexdict[e1], topology.edge2indexdict[e2]
-        negative = ((from[b1], to[b1]) == e1) != ((from[b2], to[b2]) == e2)
-        sign = Int8(negative ? -1 : 1)
-        append!(I, (b1, b2)); append!(J, (b2, b1))
-        append!(S, (n, n)); append!(G, (sign, sign))
+    edge(i) = (c.nodeindices[1,i], c.nodeindices[2,i])
+    # by flat component index: a component's position in its group, the
+    # branch of a coupled inductor and its row
+    position = zeros(Int, ncomponents(c))
+    for group in (c.inductors, c.mutualinductors), (n, i) in enumerate(group)
+        position[i] = n
     end
-    coupled = sort!(unique(I))
-    members = Dict(b => Int[] for b in coupled)
-    if !isempty(coupled)
-        for i in c.inductors
-            b = topology.edge2indexdict[(c.nodeindices[1,i], c.nodeindices[2,i])]
-            haskey(members, b) && push!(members[b], i)
+    branch = zeros(Int, ncomponents(c))
+    members = Int[]
+    for (k, i, j) in c.couplings
+        i == j && throw(ArgumentError(lazy"The mutual inductor $(c.componentnames[k]) couples the inductor $(c.componentnames[i]) to itself; a mutual inductor couples two different inductors."))
+        for m in (i, j)
+            iszero(branch[m]) || continue
+            branch[m] = topology.edge2indexdict[edge(m)]
+            push!(members, m)
         end
     end
-    shared = [b => members[b] for b in coupled if length(members[b]) > 1]
-    # each coupling's positions in the typed value groups
-    kpos = Dict(k => n for (n, k) in enumerate(c.mutualinductors))
-    lpos = Dict(i => n for (n, i) in enumerate(c.inductors))
-    components = NTuple{3,Int}[(kpos[k], lpos[i], lpos[j])
+    # the coupled inductors, by branch and then in the netlist's order
+    sort!(members; by = m -> (branch[m], position[m]))
+    row = zeros(Int, ncomponents(c))
+    row[members] = eachindex(members)
+    from, to = isempty(members) ? (Int[], Int[]) :
+        branchendpoints(topology.Rbn, topology.Nbranches)
+    forward(m) = (from[branch[m]], to[branch[m]]) == edge(m)
+    I = Int[]; J = Int[]; S = Int[]; G = Int8[]
+    for (n, (_, i, j)) in enumerate(c.couplings)
+        sign = Int8(forward(i) != forward(j) ? -1 : 1)
+        append!(I, (row[i], row[j])); append!(J, (row[j], row[i]))
+        append!(S, (n, n)); append!(G, (sign, sign))
+    end
+    for r in eachindex(members)
+        push!(I, r); push!(J, r); push!(S, length(c.couplings) + r)
+        push!(G, 1)
+    end
+    components = NTuple{3,Int}[(position[k], position[i], position[j])
         for (k, i, j) in c.couplings]
-    return MutualStampPlan(nodalstampplan(I, J, S, G, false, topology.Nbranches),
-        components, shared), coupled
+    return CoupledInductorPlan(
+        nodalstampplan(I, J, S, G, false, length(members)), components,
+        position[members], branch[members])
 end
 
-# the mutual inductance of each coupling, `K*sqrt(L1*L2)`, from the
-# coupling coefficients `K` and the inductances `L` of a bound circuit
-function mutualvalues!(out, plan::MutualStampPlan, K::AbstractVector,
+# the values the stamp of `plan` reads, from the coupling coefficients `K`
+# and the inductances `L` of a bound circuit: the mutual inductance of each
+# coupling (see `mutualinductance`), then the inductance of each coupled
+# inductor
+function coupledvalues!(out, plan::CoupledInductorPlan, K::AbstractVector,
         L::AbstractVector)
     for (n, (k, i, j)) in enumerate(plan.components)
-        out[n] = K[k]*sqrt(L[i]*L[j])
+        out[n] = mutualinductance(K[k], L[i], L[j])
+    end
+    offset = length(plan.components)
+    for (r, i) in enumerate(plan.inductors)
+        out[offset + r] = L[i]
     end
     return out
 end
 
-function assemblemutual(::Type{T}, plan::MutualStampPlan,
-        b::BoundCircuit) where {T}
-    mv = mutualvalues!(Vector{T}(undef, length(plan.components)), plan,
-        b.mutualinductors, b.inductors)
-    return assemblenodal(T, plan.stamp, mv, 1)
+# The mutual inductance of a coupling `K` of the inductances `L1` and `L2`,
+# `K*sqrt(|L1*L2|)` for real ones: the coupling matrix on the scale of the
+# inductances' magnitudes is `[sign(L1) K; K sign(L2)]`, which is
+# `K*sqrt(L1*L2)` wherever the product is not negative, and gives
+# inductances of opposite signs a real mutual inductance, a pair that is
+# indefinite at any `K`. A complex inductance, a lossy one, takes the root
+# on the branch of its lossless limit, each turned into the right half
+# plane by the sign of its real part, `K*sqrt(sign(Re L1)*sign(Re L2)*L1*L2)`,
+# so that the mutual inductance is continuous in a loss; an inductance
+# with no real part has no such branch and is refused. A symbolic product
+# keeps `sqrt(L1*L2)`.
+function mutualinductance(K, L1, L2)
+    p = L1*L2
+    checkissymbolic(p) && return K*sqrt(p)
+    (iszero(real(L1)) || iszero(real(L2))) && throw(ArgumentError(lazy"a mutual inductor couples the inductance $(iszero(real(L1)) ? L1 : L2), which has no real part: the mutual inductance K*sqrt(L1*L2) takes the root on the branch the signs of the real parts of the two inductances give, and an inductance without one gives none."))
+    return (real(L1) < 0) != (real(L2) < 0) ? K*sqrt(-p) : K*sqrt(p)
 end
 
-function checkmutualbranches(c::CompiledCircuit, plan::MutualStampPlan, Mb)
-    checkcoupleddiagonal(Mb)
-    for (branch, components) in plan.sharedbranches
-        any(k -> !iszero(nonzeros(Mb)[k]), nzrange(Mb, branch)) || continue
-        throwsharedinductors(c.componentnames[components])
+# A perfectly coupled loop, inductors whose inductance matrix has a null
+# vector `w` along which the current reaches no node, `R' w = 0`, as two
+# equal inductors coupled at `k = 1` across one node pair: the current
+# circulating in it enters no equation of any solver, and is refused.
+# Each null vector (see `couplednull`) is judged against `|R'| |w|` at
+# the tolerance of the null vectors. Values of other number types, the
+# duals of a derivative, are not judged.
+function checkcirculating(Lc::SparseMatrixCSC, plan::CoupledInductorPlan, c::CompiledCircuit;
+        rtol::Real = COUPLEDRANKRTOL)
+    eltype(Lc) <: Union{Float64, ComplexF64} || return nothing
+    W = couplednull(Lc isa SparseMatrixCSC{Float64} ? Lc : sparse(real.(Lc)); rtol)
+    size(W, 2) == 0 && return nothing
+    R = c.topology.Rbn[plan.branches, :]
+    image, scale = transpose(R)*W, transpose(abs.(R))*abs.(W)
+    for j in axes(W, 2)
+        maximum(abs, view(image, :, j); init = 0.0) <= rtol*maximum(view(scale, :, j); init = 0.0) || continue
+        names = join([c.componentnames[c.inductors[plan.inductors[r]]] for r in rowvals(W)[nzrange(W, j)]], ", ")
+        throw(ArgumentError(string("the inductors ", names, " are perfectly coupled in a loop whose circulating ",
+            "current meets no node, which no equation determines; draw them as one inductor.")))
     end
     return nothing
 end
@@ -626,8 +718,8 @@ end
 Everything about a circuit's matrices which depends on its topology but not
 on its values, for one mode count.
 
-Holds the nodal, branch and mutual stamp plans, the ports and the mode
-expanded incidence matrix. Rebinding at new component values reuses all of
+Holds the nodal, branch and coupled inductor stamp plans, the ports and the
+mode expanded incidence matrix. Rebinding at new component values reuses all of
 it; only the values are refilled. See [`circuitmatrixplan`](@ref) and
 [`assemblematrices`](@ref).
 
@@ -641,8 +733,8 @@ struct CircuitMatrixPlan{Ti<:Integer}
     conductance::NodalStampPlan{Ti}
     inductance::BranchStampPlan{Ti}
     junction::BranchStampPlan{Ti}
-    invinductance::InverseInductancePlan{Ti}
-    mutual::MutualStampPlan{Ti}
+    invinductance::NodalStampPlan{Ti}
+    coupled::CoupledInductorPlan{Ti}
     ports::Vector{CompiledPort}
     Rbnm::SparseMatrixCSC{Int,Int}
 end
@@ -664,14 +756,14 @@ together, because an environment is realized as an ordinary resistor.
         "nodeindices should have a first dimension size of 2."))
     inductance = branchstampplan(c, c.inductors, topology.edge2indexdict,
         topology.Nbranches)
-    mutual, coupled = mutualstampplan(c)
+    coupled = coupledinductorplan(c)
     return CircuitMatrixPlan(c, Nmodes,
         nodalstampplan(c, c.capacitors, c.Nnodes),
         nodalstampplan(c, c.resistors, c.Nnodes; invert = true),
         inductance,
         junctionstampplan(c, topology.edge2indexdict, topology.Nbranches),
-        inverseinductanceplan(topology, inductance.nzind, coupled),
-        mutual, orderedports(c), diagrepeat(topology.Rbn, Nmodes))
+        inverseinductanceplan(c, inductance, coupled.inductors),
+        coupled, orderedports(c), diagrepeat(topology.Rbn, Nmodes))
 end
 
 """
@@ -680,9 +772,9 @@ end
 
 The [`FrequencyDependentTerms`](@ref) of the frequency dependent
 components `fd` of a circuit, from the stamp plans: each contribution of
-a capacitor or resistor, and each of the inverse inductance of the branch
-of an inductor, which the coupled branches never are. `nothing` for
-`nothing`.
+a capacitor or resistor, and each of the inverse inductance of an
+inductor, which no coupling names (`bindvalues` refuses a frequency
+dependent coupled inductor). `nothing` for `nothing`.
 """
 frequencydependentterms(plan::CircuitMatrixPlan, ::Nothing) = nothing
 function frequencydependentterms(plan::CircuitMatrixPlan,
@@ -707,11 +799,7 @@ function frequencydependentterms(plan::CircuitMatrixPlan,
     end
     addterms!(plan.capacitance, TERM_CAPACITANCE, fd.capacitors)
     addterms!(plan.conductance, TERM_CONDUCTANCE, fd.resistors)
-    # an inductor's branch, and that branch's place among the retained ones
-    # the inverse inductance stamps
-    retained = Dict(p => r for (r, p) in enumerate(plan.invinductance.positions))
-    addterms!(plan.invinductance.stamp, TERM_INVINDUCTANCE,
-        [(retained[plan.inductance.dest[g]], j) for (g, j) in fd.inductors])
+    addterms!(plan.invinductance, TERM_INVINDUCTANCE, fd.inductors)
     return FrequencyDependentTerms(fd.providers, kind, row, col, sign,
         provider)
 end
@@ -723,43 +811,56 @@ The [`CircuitMatrices`](@ref) of a bound circuit, assembled against the fixed
 patterns of `plan`.
 
 The assembly of [`numericmatrices`](@ref) and of the solvers: every stamp,
-the mutual inductances included, on the plan's patterns and resolved
+the coupled inductors' included, on the plan's patterns and resolved
 couplings and ports, so that only the values and the solver scale are
-read at an assembly. The numeric types are the bound circuit's.
+read at an assembly. The numeric types are the bound circuit's. The
+storage is allocated on the plan's patterns and filled by
+[`assemblematrices!`](@ref), the refill of a sweep, so that both check
+the values alike.
 """
 function assemblematrices(plan::CircuitMatrixPlan, b::BoundCircuit)
-    c = plan.circuit
-    vvn = b.values
+    return assemblematrices!(matrixstorage(plan, b), plan, b)
+end
+
+# a matrix of element type `T` on the pattern of `plan` repeated for
+# `Nmodes`, its values unset; with one mode it shares the plan's pattern
+function nodalstorage(::Type{T}, plan::NodalStampPlan, Nmodes::Integer) where {T}
+    nzval = Vector{T}(undef, length(plan.rowval))
+    Nmodes == 1 && return SparseMatrixCSC(plan.n, plan.n, plan.colptr, plan.rowval, nzval)
+    P = diagrepeat(SparseMatrixCSC(plan.n, plan.n, plan.colptr, plan.rowval,
+        zeros(Bool, length(plan.rowval))), Nmodes)
+    return SparseMatrixCSC(P.m, P.n, P.colptr, P.rowval, Vector{T}(undef, nnz(P)))
+end
+
+# a branch vector of element type `T` on the branches of `plan` repeated
+# for `Nmodes`, its values unset
+function branchstorage(::Type{T}, plan::BranchStampPlan, Nmodes::Integer) where {T}
+    Nmodes == 1 && return SparseVector(plan.n, copy(plan.nzind),
+        Vector{T}(undef, length(plan.nzind)))
+    P = diagrepeat(SparseVector(plan.n, plan.nzind,
+        zeros(Bool, length(plan.nzind))), Nmodes)
+    return SparseVector(length(P), P.nzind, Vector{T}(undef, nnz(P)))
+end
+
+# The storage of the matrices of a bound circuit on the plan's patterns,
+# in the element types of its groups, with the ports' indices:
+# `assemblematrices!` writes the values and rebuilds the metadata that
+# depends on them. The mean inductance is the one value held here, so that
+# the storage has the type of the matrices it becomes.
+function matrixstorage(plan::CircuitMatrixPlan, b::BoundCircuit)
     Nmodes = plan.Nmodes
-
-    TC = eltype(b.capacitors)
-    TR = eltype(b.resistors)
     TL = eltype(b.inductors)
-    TJ = eltype(b.junctions)
-
-    Cnm = assemblenodal(TC, plan.capacitance, b.capacitors, Nmodes)
-    Gnm = assemblenodal(TR, plan.conductance, b.resistors, Nmodes)
-    Lb = assemblebranch(TL, plan.inductance, b.inductors,
-        combine_reciprocal_sum, 1)
-    Ljb = assemblebranch(TJ, plan.junction, b.junctions, nothing, 1)
-    Ljbm = Nmodes == 1 ? copy(Ljb) : diagrepeat(Ljb, Nmodes)
-
     TM = promote_type(eltype(b.inductors), eltype(b.mutualinductors))
-    Mb = assemblemutual(TM, plan.mutual, b)
-    checkmutualbranches(c, plan.mutual, Mb)
-    invLnm = assembleinvinductance(TL, plan.invinductance, Lb, Nmodes)
-
-    Lmean = inductancemean(b)
-    # a port states its reference impedance and what realizes it; nothing
-    # here looks at what shares its branch
-    portindices = [p.component for p in plan.ports]
-    portnumbers = [p.number for p in plan.ports]
-    portimpedances = portreferenceimpedances(plan.ports, vvn)
-
-    return CircuitMatrices(Cnm, Gnm, Lb, Ljb, Ljbm, Mb, invLnm,
-        plan.Rbnm, portindices, portnumbers, portimpedances,
-        [p.environment for p in plan.ports], Lmean, vvn,
-        frequencydependentterms(plan, b.frequencydependent))
+    return CircuitMatrices(
+        nodalstorage(eltype(b.capacitors), plan.capacitance, Nmodes),
+        nodalstorage(eltype(b.resistors), plan.conductance, Nmodes),
+        branchstorage(TL, plan.inductance, 1),
+        branchstorage(eltype(b.junctions), plan.junction, 1),
+        branchstorage(eltype(b.junctions), plan.junction, Nmodes),
+        nodalstorage(TM, plan.coupled.stamp, 1), plan.coupled.branches,
+        nodalstorage(TL, plan.invinductance, Nmodes), plan.Rbnm,
+        [p.component for p in plan.ports], [p.number for p in plan.ports],
+        Any[], [p.environment for p in plan.ports], inductancemean(b), b.values)
 end
 
 # === the same matrices at new values ===
@@ -806,21 +907,19 @@ struct CircuitMatrixWorkspace{TC,TR,TL,TM}
     capacitance::StampWorkspace{TC}
     conductance::StampWorkspace{TR}
     invinductance::StampWorkspace{TL}
-    mutual::StampWorkspace{TM}
+    coupled::StampWorkspace{TM}
     inductor_seen::Vector{Bool}
-    invL::Vector{TL}
-    mutualvalues::Vector{TM}
+    coupledvalues::Vector{TM}
 end
 
 function CircuitMatrixWorkspace(plan::CircuitMatrixPlan, nm::CircuitMatrices)
     return CircuitMatrixWorkspace(
         StampWorkspace(eltype(nm.Cnm), length(plan.capacitance.rowval)),
         StampWorkspace(eltype(nm.Gnm), length(plan.conductance.rowval)),
-        StampWorkspace(eltype(nm.invLnm), length(plan.invinductance.stamp.rowval)),
-        StampWorkspace(eltype(nm.Mb), length(plan.mutual.stamp.rowval)),
+        StampWorkspace(eltype(nm.invLnm), length(plan.invinductance.rowval)),
+        StampWorkspace(eltype(nm.Lc), length(plan.coupled.stamp.rowval)),
         Vector{Bool}(undef, length(plan.inductance.nzind)),
-        Vector{eltype(nm.invLnm)}(undef, length(plan.invinductance.positions)),
-        Vector{eltype(nm.Mb)}(undef, length(plan.mutual.components)))
+        Vector{eltype(nm.Lc)}(undef, ncoupledvalues(plan.coupled)))
 end
 
 function refillnodal!(A, plan::NodalStampPlan, values, work::StampWorkspace, Nmodes)
@@ -843,20 +942,21 @@ end
 
 The matrices of `nm` at the values of `b`, written into the storage `nm`
 already has. The patterns are the plan's and do not move, so only the
-stored values are rewritten: the nodal matrices and the mutual inductance
-matrix through their stamp plans into a scratch the size of one mode and
+stored values are rewritten: the nodal matrices and the coupled inductors'
+inductance matrix through their stamp plans into a scratch the size of one mode and
 then repeated, and the branch vectors directly. Each group of `b` must
 have the element type its matrix was built with, which the solver cache
 checks before it refills. Pass a `CircuitMatrixWorkspace(plan, nm)` to
 reuse scratch across calls; the default allocates scratch for this call.
 The returned [`CircuitMatrices`](@ref) shares its matrix storage with
-`nm`; value-dependent metadata is rebuilt.
+`nm`; value-dependent metadata is rebuilt. Inductors coupled into a loop
+whose circulating current meets no node are refused here, at every
+assembly.
 
 This is the sweep's assembly: [`hbsolve!`](@ref) calls it at every point.
 """
 function assemblematrices!(nm::CircuitMatrices, plan::CircuitMatrixPlan,
         b::BoundCircuit, work::CircuitMatrixWorkspace = CircuitMatrixWorkspace(plan, nm))
-    c = plan.circuit
     vvn = b.values
     Nmodes = plan.Nmodes
     refillnodal!(nm.Cnm, plan.capacitance, b.capacitors, work.capacitance, Nmodes)
@@ -865,18 +965,16 @@ function assemblematrices!(nm::CircuitMatrices, plan::CircuitMatrixPlan,
         b.inductors, combine_reciprocal_sum)
     refillbranch!(nm.Ljb, nm.Ljbm, plan.junction, b.junctions, nothing,
         nothing, Nmodes)
-    mutualvalues!(work.mutualvalues, plan.mutual, b.mutualinductors,
+    coupledvalues!(work.coupledvalues, plan.coupled, b.mutualinductors,
         b.inductors)
-    refillnodal!(nm.Mb, plan.mutual.stamp, work.mutualvalues, work.mutual, 1)
-    checkmutualbranches(c, plan.mutual, nm.Mb)
-    for (k, p) in enumerate(plan.invinductance.positions)
-        work.invL[k] = 1/nm.Lb.nzval[p]
-    end
-    refillnodal!(nm.invLnm, plan.invinductance.stamp, work.invL,
+    refillnodal!(nm.Lc, plan.coupled.stamp, work.coupledvalues, work.coupled, 1)
+    checkcirculating(nm.Lc, plan.coupled, plan.circuit)
+    refillnodal!(nm.invLnm, plan.invinductance, b.inductors,
         work.invinductance, Nmodes)
     Lmean = inductancemean(b)
     return CircuitMatrices(nm.Cnm, nm.Gnm, nm.Lb, nm.Ljb, nm.Ljbm,
-        nm.Mb, nm.invLnm, nm.Rbnm, nm.portindices, nm.portnumbers,
+        nm.Lc, nm.coupledbranches, nm.invLnm, nm.Rbnm, nm.portindices,
+        nm.portnumbers,
         portreferenceimpedances(plan.ports, vvn), nm.portenvironmentindices,
         Lmean, vvn, frequencydependentterms(plan, b.frequencydependent))
 end

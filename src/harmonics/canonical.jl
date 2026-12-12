@@ -127,17 +127,12 @@ end
 # The rest of the preconditioner interface forwards to the inner
 # preconditioner through `AbstractWrappedPreconditioner`, escalation
 # included: the defaults are inert, and a wrapper which did not forward
-# them would silently turn escalation off. The inner preconditioner reads
-# the internal block of the canonical vectors the harvest hooks carry, so
-# forwarding them unchanged is right: the deflation which reads them wraps
-# this one from outside, in canonical coordinates.
+# them would silently turn escalation off.
 #
 # `isexactpreconditioner` forwards as well, so this is exact when the inner
 # is: what the wrapper then leaves, the dropped `Jpd` block, costs at most
 # one more Arnoldi step per solve, when the residual has a direct current
-# part, which is fewer than the products and exact solves a deflation of
-# it would cost at every Newton step. A recycling wrapper outside this one
-# therefore clears its pair after an escalation rather than learning `Jpd`.
+# part.
 innerpreconditioner(pc::CanonicalPreconditioner) = pc.inner
 
 # The canonical Jacobian, as a plan.
@@ -183,8 +178,12 @@ matrix form, [`dcupdate`](@ref), which is read off the residual, so the
 Jacobian and the residual agree by construction.
 """
 function canonicaljacobianplan(Jint::SparseMatrixCSC, work::CanonicalWork)
+    return canonicaljacobianplan(Jint, work, dcupdate(work))
+end
+
+function canonicaljacobianplan(Jint::SparseMatrixCSC, work::CanonicalWork,
+        up::DCUpdate)
     L = work.layout
-    up = dcupdate(work)
     window = windowindices(L)
 
     # a row the block writes over, a transport row or a reference, keeps
@@ -216,6 +215,35 @@ function canonicaljacobianplan(Jint::SparseMatrixCSC, work::CanonicalWork)
     end
     fixedindex = Int[nzposition(J, fi[k], fj[k]) for k in eachindex(fi)]
     return CanonicalJacobianPlan(J, source, fixedindex, up.nzval)
+end
+
+# A direct solve's canonical assembly and vectors. The pattern snapshots
+# distinguish numeric changes from changes in the DC rows or references.
+struct CanonicalNewtonWorkspace
+    plan::CanonicalJacobianPlan
+    colptr::Vector{Int}
+    rowval::Vector{Int}
+    window::Vector{Int}
+    update::DCUpdate{Vector{Float64},Vector{Int}}
+    x::Vector{Float64}
+    F::Vector{Float64}
+end
+
+function canonicalnewtonworkspace(held, Jint::SparseMatrixCSC,
+        work::CanonicalWork)
+    up = dcupdate(work)
+    window = windowindices(work.layout)
+    n = canonicaldim(work.layout)
+    if !isnothing(held) && length(held.x) == n &&
+            held.colptr == Jint.colptr && held.rowval == Jint.rowval &&
+            held.window == window && held.update.keep == up.keep &&
+            held.update.rowptr == up.rowptr && held.update.colval == up.colval
+        copyto!(held.plan.fixedvalue, up.nzval)
+        return held, false
+    end
+    plan = canonicaljacobianplan(Jint, work, up)
+    return CanonicalNewtonWorkspace(plan, copy(Jint.colptr), copy(Jint.rowval),
+        window, up, zeros(n), zeros(n)), true
 end
 
 """

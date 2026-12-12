@@ -20,9 +20,11 @@ Both are expressed, in the complex representation and in the equivalent real
 one, as KernelAbstractions kernels in which **one work item owns one output
 slot and reads only precomputed index maps**, so neither contains a
 scatter, an atomic, or a write conflict, and both run unchanged on a device
-once the arrays are moved there. The maps are fixed at the sparsity structure
-and mode frequencies of the system, so they are built once by
-[`plannonlinearterm`](@ref). The topology of the maps does not depend on the
+once the arrays are moved there. The index maps are fixed by the sparsity
+structure of the system and built once by [`plannonlinearterm`](@ref); the
+coefficients they carry, the linear term and the Josephson branch scaling,
+are rewritten in place by [`refreshvalues!`](@ref) when the component values
+or the mode frequencies move. The topology of the maps does not depend on the
 representation, so the two share the incidence entries and the Josephson
 segment lists and differ only in how a source is addressed and in which form
 of the linear term matrix they gather.
@@ -62,8 +64,6 @@ sparse row form:
   times `Lscale/Lj` as the coefficient.
 - `kptr`, `kidx`, `kcoef`: the real form of the linear term matrix `K`, stored
   transposed so applying it is a gather over the entries of one output row.
-  Empty when the plan was built with `realbackward = false`, which
-  [`hasrealbackward`](@ref) reports.
 - `cptr`, `cidx`, `ccoef`: the same for the complex form of `K`.
 - `kptrzero`, `cptrzero`: the row pointers of an empty linear term of each
   form, for applying the Josephson part alone.
@@ -72,8 +72,8 @@ sparse row form:
 - `forward!`, `backward!`, `forwardcomplex!`, `backwardcomplex!`,
   `realtocomplex!`, `complextoreal!`: the compiled kernels of the two maps
   in each representation and of the conversions between them.
-- `backend`, `nslots`, `ncomplex`: the backend, the number of real slots and
-  the number of complex indices.
+- `backend`, `nslots`, `ncomplex`: the backend, the number of slots of the
+  frequency domain array and the number of complex indices.
 """
 struct NonlinearTermPlan{Ti<:Integer,T<:Real,VI,VT,VC,VF,KF,KB,KFC,KBC,KRC,KCR,B}
     # The forward map, one entry per slot of the frequency domain array.
@@ -356,12 +356,49 @@ end
     return nothing
 end
 
+# one work item per slot `q` of the frequency domain array: the entries of
+# the forward map's tables for the junction of its block and the mode of its
+# place in the block (`blockmode`, zero for none), from the junction's nodes
+# and signs (`jnode`, `jsign`, `jcount` of them) and the real layout's
+# pointers `ptr`
+@inline function forwardslotitem!(n1, n2, cn1, cn2, s1, s2, flags, blockmode, blockflag,
+        jcount, jnode, jsign, ptr, Nmatrix, Nmodes, q)
+    @inbounds begin
+        i = (q - 1) ÷ Nmatrix + 1
+        r = q - (i - 1)*Nmatrix
+        j = Int(blockmode[r])
+        f = blockflag[r]
+        a1 = a2 = b1 = b2 = zero(eltype(n1))
+        t1 = t2 = zero(eltype(s1))
+        for c in 1:(iszero(j) ? 0 : Int(jcount[i]))
+            k = (Int(jnode[2i - 2 + c]) - 1)*Nmodes + j
+            # a mode which is not self conjugate has two real slots
+            ptr[k + 1] - ptr[k] == 2 && (f |= FWIDE)
+            if c == 1
+                a1 = ptr[k]; b1 = oftype(b1, k); t1 = jsign[2i - 1]
+            else
+                a2 = ptr[k]; b2 = oftype(b2, k); t2 = jsign[2i]
+            end
+        end
+        n1[q] = a1; n2[q] = a2; cn1[q] = b1; cn2[q] = b2
+        s1[q] = t1; s2[q] = t2
+        flags[q] = iszero(j) ? zero(f) : f
+    end
+    return nothing
+end
+@kernel function forwardslotkernel!(n1, n2, cn1, cn2, s1, s2, flags, @Const(blockmode),
+        @Const(blockflag), @Const(jcount), @Const(jnode), @Const(jsign), @Const(ptr), Nmatrix,
+        Nmodes)
+    forwardslotitem!(n1, n2, cn1, cn2, s1, s2, flags, blockmode, blockflag, jcount, jnode,
+        jsign, ptr, Nmatrix, Nmodes, @index(Global))
+end
+
 """
     plannonlinearterm(Rbnm::SparseMatrixCSC, Ljb::SparseVector, Lscale,
         Nbranches::Integer, freqindexmap::Vector{Int},
         conjsourceindices::Vector{Int}, conjtargetindices::Vector{Int},
         phimatrix::AbstractArray, Knm::SparseMatrixCSC, layout::ModeLayout,
-        backend = CPU(); realbackward = true)
+        backend = CPU())
 
 Build the [`NonlinearTermPlan`](@ref) for the harmonic balance system
 described by the incidence matrix `Rbnm`, the Josephson inductances `Ljb`,
@@ -379,17 +416,12 @@ gather.
 
 Throws an `ArgumentError` if a branch touches more than two nodes, which the
 forward map's flat two entry form assumes.
-
-`realbackward = false` leaves out the real representation of the linear
-term, the largest allocation of the plan, which only the backward map of
-the real representation reads; a solve which stays in the complex
-representation (`method = QuasiNewton()`) never applies it.
 """
 function plannonlinearterm(Rbnm::SparseMatrixCSC, Ljb::SparseVector, Lscale,
     Nbranches::Integer, freqindexmap::Vector{Int},
     conjsourceindices::Vector{Int}, conjtargetindices::Vector{Int},
     phimatrix::AbstractArray, Knm::SparseMatrixCSC, layout::ModeLayout,
-    backend = CPU(); realbackward::Bool = true)
+    backend = CPU())
 
     NJJ = length(Ljb.nzval)
     Nmodes = length(freqindexmap)
@@ -413,55 +445,54 @@ function plannonlinearterm(Rbnm::SparseMatrixCSC, Ljb::SparseVector, Lscale,
     # its source and the forward map is one kernel rather than a scatter
     # followed by a conjugating pass
     invfreqindexmap = Dict{Int,Int}(freqindexmap[j] => j for j in 1:Nmodes)
-    slotmode = zeros(Int, nslots)
-    slotflag = zeros(Int32, nslots)
-    for i in 1:NJJ
-        off = (i-1)*Nmatrix
+    # every junction's block of `Nmatrix` slots holds its modes alike: the
+    # mode of each slot of a block and its flag, zero for a slot of none;
+    # without a junction there is no block
+    blockmode = zeros(Int32, NJJ > 0 ? Nmatrix : 0)
+    blockflag = zeros(Int32, NJJ > 0 ? Nmatrix : 0)
+    if NJJ > 0
         for j in 1:Nmodes
-            slotmode[freqindexmap[j]+off] = j
+            blockmode[freqindexmap[j]] = j
         end
         for j in eachindex(conjtargetindices)
             haskey(invfreqindexmap, conjsourceindices[j]) || throw(
                 ArgumentError(lazy"the conjugate source index $(conjsourceindices[j]) is not in the frequency index map."))
-            slotmode[conjtargetindices[j]+off] = invfreqindexmap[conjsourceindices[j]]
-            slotflag[conjtargetindices[j]+off] = FCONJ
+            blockmode[conjtargetindices[j]] = invfreqindexmap[conjsourceindices[j]]
+            blockflag[conjtargetindices[j]] = FCONJ
         end
     end
-
-    n1 = zeros(Ti, nslots)
-    n2 = zeros(Ti, nslots)
-    cn1 = zeros(Ti, nslots)
-    cn2 = zeros(Ti, nslots)
-    s1 = zeros(T, nslots)
-    s2 = zeros(T, nslots)
-    flags = zeros(Int32, nslots)
     # the incidence matrix is mode diagonal, so a branch has the same node
     # and sign list for every mode and the list is shared with the assembled
-    # Jacobian plans
+    # Jacobian plans: each junction's nodes and signs, two places each
     nodesandsigns = branchnodesandsigns(Rbnm, Nmodes, Nbranches)
-    @inbounds for q in 1:nslots
-        j = slotmode[q]
-        iszero(j) && continue
-        i = (q-1) ÷ Nmatrix + 1
+    jcount = zeros(Int32, NJJ)
+    jnode = zeros(Int32, 2NJJ)
+    jsign = zeros(T, 2NJJ)
+    for i in 1:NJJ
         ns = nodesandsigns[Ljb.nzind[i]]
-        length(ns) <= 2 || throw(ArgumentError(
+        length(ns) <= 2 || all(iszero, blockmode) || throw(ArgumentError(
             lazy"a branch touches $(length(ns)) nodes; the forward map assumes at most two."))
-        f = slotflag[q]
+        jcount[i] = length(ns)
         for (c, (node, sgn)) in enumerate(ns)
-            k = (node-1)*Nmodes + j
-            # a mode which is not self conjugate has two real slots
-            layout.ptr[k+1] - layout.ptr[k] == 2 && (f |= FWIDE)
-            if isone(c)
-                n1[q] = layout.ptr[k]
-                cn1[q] = k
-                s1[q] = T(sgn)
-            else
-                n2[q] = layout.ptr[k]
-                cn2[q] = k
-                s2[q] = T(sgn)
-            end
+            jnode[2i - 2 + c] = node
+            jsign[2i - 2 + c] = T(sgn)
         end
-        flags[q] = f
+    end
+    # the forward map's tables of every slot, filled on the backend from the
+    # block's and the junctions' tables (`forwardslotitem!`)
+    allocate = (E, n) -> backend isa CPU ? Vector{E}(undef, n) :
+        KernelAbstractions.allocate(backend, E, n)
+    n1, n2, cn1, cn2 = (allocate(Ti, nslots) for _ in 1:4)
+    s1, s2 = allocate(T, nslots), allocate(T, nslots)
+    flags = allocate(Int32, nslots)
+    small = map(x -> tobackend(backend, x), (blockmode, blockflag, jcount, jnode, jsign,
+        convert(Vector{Ti}, layout.ptr)))
+    foreachitem!(forwardslotitem!, forwardslotkernel!, backend, nslots, n1, n2, cn1, cn2,
+        s1, s2, flags, small..., Nmatrix, Nmodes)
+    if !(backend isa CPU)
+        # the small tables are copies, given back once the kernel has run
+        KernelAbstractions.synchronize(backend)
+        foreach(releasearray!, small)
     end
 
     # The backward map: for each complex output index, the frequency domain
@@ -472,17 +503,10 @@ function plannonlinearterm(Rbnm::SparseMatrixCSC, Ljb::SparseVector, Lscale,
         Nmatrix, freqindexmap, nc)
 
     # The linear term in both representations, each transposed so that
-    # applying it is a gather over the entries of one output row. Only the
-    # real representation backward map reads the real form, so with
-    # `realbackward = false` it is not built and its three arrays are left
-    # empty; converting `K` to the real layout is the largest allocation of
-    # the plan, and a solve in the complex representation never applies it.
-    kptr, kidx, kcoef = if realbackward
-        reallinearmap(Ti, T, Knm, layout)
-    else
-        (Ti[], Ti[], T[])
-    end
-    cptr, cidx, ccoef = complexlinearmap(Ti, T, Knm)
+    # applying it is a gather over the entries of one output row
+    KnmT = sparse(transpose(Knm))
+    kptr, kidx, kcoef = reallinearmap(Ti, T, Knm, layout; KnmT)
+    cptr, cidx, ccoef = complexlinearmap(Ti, T, Knm; KnmT)
 
     lptr = convert(Vector{Ti}, layout.ptr[1:nc])
     # one where the mode is not self conjugate and the index has two slots
@@ -507,8 +531,8 @@ function plannonlinearterm(Rbnm::SparseMatrixCSC, Ljb::SparseVector, Lscale,
     # the host and then moved to the backend; on `CPU()` a dense array is
     # adopted without a copy (see `tobackend`)
     d = x -> tobackend(backend, x)
-    dn1, ds1, dn2, ds2 = d(n1), d(s1), d(n2), d(s2)
-    dcn1, dcn2, dflags = d(cn1), d(cn2), d(flags)
+    dn1, ds1, dn2, ds2 = n1, s1, n2, s2
+    dcn1, dcn2, dflags = cn1, cn2, flags
     dbptr, dbsrc, dbcoef = d(bptr), d(bsrc), d(bcoef)
     dkptr, dkidx, dkcoef = d(kptr), d(kidx), d(kcoef)
     dcptr, dcidx, dccoef = d(cptr), d(cidx), d(ccoef)
@@ -560,17 +584,49 @@ function backwardjosephsonmap(::Type{Ti}, ::Type{T}, Rbnm::SparseMatrixCSC,
     return bptr, bsrc, bcoef
 end
 
+# The real form of `Knm` transposed, each stored entry its real block
+# (`realblockterm`) under `layout` for rows and columns, in compressed
+# sparse row form, its pointers and indices of type `Ti` and
+# its values of type `T`, read off the transpose `KnmT` of `Knm` in one
+# pass: the real rows of a complex row `i` hold the entries of column `i` of
+# `KnmT` in its order, each one's real columns in turn
 function reallinearmap(::Type{Ti}, ::Type{T}, Knm::SparseMatrixCSC,
-        layout::ModeLayout) where {Ti,T}
-    KrT = sparse(transpose(complex_to_real(Knm, layout, layout)))
-    return (convert(Vector{Ti}, SparseArrays.getcolptr(KrT)),
-        convert(Vector{Ti}, rowvals(KrT)),
-        convert(Vector{T}, nonzeros(KrT)))
+        layout::ModeLayout; KnmT = sparse(transpose(Knm))) where {Ti,T}
+    _checkdims(Knm, layout, layout)
+    ptr = layout.ptr
+    Ap, Ai, Av = SparseArrays.getcolptr(KnmT), rowvals(KnmT), nonzeros(KnmT)
+    kptr = Vector{Ti}(undef, layout.rdim + 1)
+    at = 1
+    kptr[1] = at
+    @inbounds for i in axes(KnmT, 2)
+        width = 0
+        for t in Ap[i]:Ap[i+1]-1
+            j = Ai[t]
+            width += ptr[j+1] - ptr[j]
+        end
+        for r in ptr[i]:ptr[i+1]-1
+            at += width
+            kptr[r+1] = at
+        end
+    end
+    kidx = Vector{Ti}(undef, at - 1)
+    kcoef = Vector{T}(undef, at - 1)
+    k = 1
+    @inbounds for i in axes(KnmT, 2), dr in 0:ptr[i+1]-ptr[i]-1
+        for t in Ap[i]:Ap[i+1]-1
+            j = Ai[t]
+            for dc in 0:ptr[j+1]-ptr[j]-1
+                kidx[k] = ptr[j] + dc
+                kcoef[k] = realblockterm(Av[t], dr, dc)
+                k += 1
+            end
+        end
+    end
+    return kptr, kidx, kcoef
 end
 
 function complexlinearmap(::Type{Ti}, ::Type{T},
-        Knm::SparseMatrixCSC) where {Ti,T}
-    KnmT = sparse(transpose(Knm))
+        Knm::SparseMatrixCSC; KnmT = sparse(transpose(Knm))) where {Ti,T}
     return (convert(Vector{Ti}, SparseArrays.getcolptr(KnmT)),
         convert(Vector{Ti}, rowvals(KnmT)),
         convert(Vector{Complex{T}}, nonzeros(KnmT)))
@@ -676,18 +732,16 @@ function valuemaps(plan::NonlinearTermPlan{Ti,T}, Knm::SparseMatrixCSC,
     nz = nnz(Knm)
     kmap = zeros(Ti, length(plan.kidx)); kre = zeros(T, length(plan.kidx))
     kim = zeros(T, length(plan.kidx))
-    if hasrealbackward(plan)
-        both = tagged(Knm, Complex{Float64}[k + im*(nz + k) for k in 1:nz])
-        p1, i1, v1 = reallinearmap(Ti, Float64, both, layout)
-        (i1 == Array(plan.kidx) && p1 == Array(plan.kptr)) || moved()
-        for t in eachindex(i1)
-            a, sa = _tagof(v1[t])
-            iszero(a) && continue
-            if a <= nz
-                kmap[t] = a; kre[t] = sa
-            else
-                kmap[t] = a - nz; kim[t] = sa
-            end
+    both = tagged(Knm, Complex{Float64}[k + im*(nz + k) for k in 1:nz])
+    p1, i1, v1 = reallinearmap(Ti, Float64, both, layout)
+    (i1 == Array(plan.kidx) && p1 == Array(plan.kptr)) || moved()
+    for t in eachindex(i1)
+        a, sa = _tagof(v1[t])
+        iszero(a) && continue
+        if a <= nz
+            kmap[t] = a; kre[t] = sa
+        else
+            kmap[t] = a - nz; kim[t] = sa
         end
     end
     # and into its complex form, a permutation
@@ -765,30 +819,20 @@ function refreshvalues!(plan::NonlinearTermPlan{Ti,T}, maps::ValueMaps,
     copyto!(maps.knz, nonzeros(Knm))
     lmolj = tobackend(backend, junctioncoefficients(T, Ljb, Lscale))
     kcoef, ccoef, bcoef = plan.kcoef, plan.ccoef, plan.bcoef
-    if hasrealbackward(plan)
-        if hostloop(backend, length(kcoef))
-            for t in eachindex(kcoef)
-                refreshrealitem!(kcoef, maps.knz, maps.kmap, maps.kre,
-                    maps.kim, t)
-            end
-        else
-            refreshrealkernel!(backend, 64)(kcoef, maps.knz, maps.kmap,
-                maps.kre, maps.kim; ndrange = length(kcoef))
-        end
+    if backend isa CPU
+        hostitems!(refreshrealitem!, length(kcoef), kcoef, maps.knz,
+            maps.kmap, maps.kre, maps.kim)
+        hostitems!(refreshcomplexitem!, length(ccoef), ccoef, maps.knz,
+            maps.cmap)
+        hostitems!(refreshjosephsonitem!, length(bcoef), bcoef, lmolj,
+            maps.bjunc, maps.bsgn)
+        return plan
     end
-    if hostloop(backend, length(ccoef))
-        for t in eachindex(ccoef)
-            refreshcomplexitem!(ccoef, maps.knz, maps.cmap, t)
-        end
-    else
-        refreshcomplexkernel!(backend, 64)(ccoef, maps.knz, maps.cmap;
-            ndrange = length(ccoef))
-    end
-    if hostloop(backend, length(bcoef))
-        for t in eachindex(bcoef)
-            refreshjosephsonitem!(bcoef, lmolj, maps.bjunc, maps.bsgn, t)
-        end
-    elseif !isempty(bcoef)
+    refreshrealkernel!(backend, 64)(kcoef, maps.knz, maps.kmap,
+        maps.kre, maps.kim; ndrange = length(kcoef))
+    refreshcomplexkernel!(backend, 64)(ccoef, maps.knz, maps.cmap;
+        ndrange = length(ccoef))
+    if !isempty(bcoef)
         refreshjosephsonkernel!(backend, 64)(bcoef, lmolj, maps.bjunc,
             maps.bsgn; ndrange = length(bcoef))
     end
@@ -808,16 +852,21 @@ copy would leave the original as garbage, which for a plan of a large circuit
 is a transient copy of every index map. Only a dense `Array` is adopted, so
 any other `AbstractArray` (a view, a range) is still materialized.
 
-The caller must therefore hand over arrays it does not retain, which every
-call site does: they are all freshly built.
+On `CPU()` the plan and the caller then share the array. Most call sites
+hand over arrays built for the plan; those which do not share on purpose:
+`solveonbackend!` and the Newton-Krylov solve adopt the caller's state
+vectors, so that the copies back to them are between an array and itself,
+and the device sparsity pattern adopts the index arrays of the linear
+matrices it reads.
 """
-function tobackend(backend::Backend, v::AbstractArray)
-    d = KernelAbstractions.allocate(backend, eltype(v), size(v)...)
-    copyto!(d, v)
-    return d
-end
+tobackend(backend::Backend, v::AbstractArray) = backendcopy(backend, v)
 
 tobackend(::CPU, v::Array) = v
+
+# a new array on `backend` holding the values of `v`, on the host as well,
+# where `tobackend` adopts an `Array`
+backendcopy(backend::Backend, v::AbstractArray) =
+    copyto!(KernelAbstractions.allocate(backend, eltype(v), size(v)...), v)
 
 """
     applyrealtocomplex!(xc::AbstractVector, plan::NonlinearTermPlan,
@@ -835,13 +884,10 @@ and read a `BitVector`.
 function applyrealtocomplex!(xc::AbstractVector, plan::NonlinearTermPlan,
     xr::AbstractVector)
     lptr, lwide, n = plan.lptr, plan.lwide, plan.ncomplex
-    if hostloop(plan.backend, n)
-        for k in 1:n
-            realtocomplexitem!(xc, xr, lptr, lwide, k)
-        end
+    if plan.backend isa CPU
+        hostitems!(realtocomplexitem!, n, xc, xr, lptr, lwide)
     else
         plan.realtocomplex!(xc, xr, lptr, lwide; ndrange = n)
-        KernelAbstractions.synchronize(plan.backend)
     end
     return xc
 end
@@ -849,13 +895,10 @@ end
 function applycomplextoreal!(xr::AbstractVector, plan::NonlinearTermPlan,
     xc::AbstractVector)
     lptr, lwide, n = plan.lptr, plan.lwide, plan.ncomplex
-    if hostloop(plan.backend, n)
-        for k in 1:n
-            complextorealitem!(xr, xc, lptr, lwide, k)
-        end
+    if plan.backend isa CPU
+        hostitems!(complextorealitem!, n, xr, xc, lptr, lwide)
     else
         plan.complextoreal!(xr, xc, lptr, lwide; ndrange = n)
-        KernelAbstractions.synchronize(plan.backend)
     end
     return xr
 end
@@ -873,13 +916,11 @@ function applyforwardterm!(phimatrix::AbstractArray,
     plan::NonlinearTermPlan, xr::AbstractVector{<:Real})
     n1, s1, n2, s2, flags, n = plan.n1, plan.s1, plan.n2, plan.s2,
         plan.flags, plan.nslots
-    if hostloop(plan.backend, n)
-        for q in 1:n
-            forwardtermitem!(phimatrix, n1, s1, n2, s2, flags, xr, q)
-        end
+    if plan.backend isa CPU
+        hostitems!(forwardtermitem!, n, phimatrix, n1, s1, n2, s2, flags,
+            xr)
     else
         plan.forward!(phimatrix, n1, s1, n2, s2, flags, xr; ndrange = n)
-        KernelAbstractions.synchronize(plan.backend)
     end
     return phimatrix
 end
@@ -888,26 +929,15 @@ function applyforwardterm!(phimatrix::AbstractArray,
     plan::NonlinearTermPlan, xc::AbstractVector{<:Complex})
     cn1, s1, cn2, s2, flags, n = plan.cn1, plan.s1, plan.cn2, plan.s2,
         plan.flags, plan.nslots
-    if hostloop(plan.backend, n)
-        for q in 1:n
-            forwardtermitemcomplex!(phimatrix, cn1, s1, cn2, s2, flags, xc, q)
-        end
+    if plan.backend isa CPU
+        hostitems!(forwardtermitemcomplex!, n, phimatrix, cn1, s1, cn2, s2,
+            flags, xc)
     else
         plan.forwardcomplex!(phimatrix, cn1, s1, cn2, s2, flags, xc;
             ndrange = n)
-        KernelAbstractions.synchronize(plan.backend)
     end
     return phimatrix
 end
-
-"""
-    hasrealbackward(plan::NonlinearTermPlan)
-
-Whether `plan` carries the real form of the linear term, and so whether the
-real representation backward map can be applied. False for a plan built with
-`realbackward = false`. The complex representation is always available.
-"""
-hasrealbackward(plan::NonlinearTermPlan) = !isempty(plan.kptr)
 
 """
     applybackwardterm!(out::AbstractVector, plan::NonlinearTermPlan,
@@ -925,23 +955,15 @@ second directional derivative requires, and `z` is not read.
 function applybackwardterm!(out::AbstractVector{<:Real},
     plan::NonlinearTermPlan, phimatrix::AbstractArray,
     xr::AbstractVector{<:Real}; addlinearterm::Bool = true)
-    hasrealbackward(plan) || throw(ArgumentError(
-        "this plan was built with realbackward = false, so the real form of "*
-        "the linear term is not available and the real representation "*
-        "backward map cannot be applied. Build the system with "*
-        "realbackward = true to use the real representation entry points."))
     kptr = addlinearterm ? plan.kptr : plan.kptrzero
     bptr, bsrc, bcoef, kidx, kcoef, lptr, lwide, n = plan.bptr, plan.bsrc,
         plan.bcoef, plan.kidx, plan.kcoef, plan.lptr, plan.lwide, plan.ncomplex
-    if hostloop(plan.backend, n)
-        for k in 1:n
-            backwardtermitem!(out, bptr, bsrc, bcoef, phimatrix, kptr, kidx,
-                kcoef, xr, lptr, lwide, k)
-        end
+    if plan.backend isa CPU
+        hostitems!(backwardtermitem!, n, out, bptr, bsrc, bcoef, phimatrix,
+            kptr, kidx, kcoef, xr, lptr, lwide)
     else
         plan.backward!(out, bptr, bsrc, bcoef, phimatrix, kptr, kidx, kcoef,
             xr, lptr, lwide; ndrange = n)
-        KernelAbstractions.synchronize(plan.backend)
     end
     return out
 end
@@ -952,15 +974,12 @@ function applybackwardterm!(out::AbstractVector{<:Complex},
     kptr = addlinearterm ? plan.cptr : plan.cptrzero
     bptr, bsrc, bcoef, cidx, ccoef, n = plan.bptr, plan.bsrc, plan.bcoef,
         plan.cidx, plan.ccoef, plan.ncomplex
-    if hostloop(plan.backend, n)
-        for k in 1:n
-            backwardtermitemcomplex!(out, bptr, bsrc, bcoef, phimatrix, kptr,
-                cidx, ccoef, xc, k)
-        end
+    if plan.backend isa CPU
+        hostitems!(backwardtermitemcomplex!, n, out, bptr, bsrc, bcoef,
+            phimatrix, kptr, cidx, ccoef, xc)
     else
         plan.backwardcomplex!(out, bptr, bsrc, bcoef, phimatrix, kptr, cidx,
             ccoef, xc; ndrange = n)
-        KernelAbstractions.synchronize(plan.backend)
     end
     return out
 end

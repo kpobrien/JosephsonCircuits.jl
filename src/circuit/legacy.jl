@@ -65,6 +65,9 @@ struct LegacyTermination{I} <: AbstractPortTermination
     component::I
 end
 namedtermination(t::LegacyTermination) = t.component
+# the resistor of a tuple netlist sends the field of the port's matched
+# environment, in the vacuum as in v0.5.4
+portbath(::LegacyTermination) = 0.0
 showtermination(io::IO, t::LegacyTermination) =
     print(io, ", termination = LegacyTermination(", repr(t.component), ")")
 
@@ -122,10 +125,14 @@ prefix; typed component models never infer behavior from an instance name.
 The one argument `Circuit(netlist)` reads a tuple netlist the same way
 when its entries end in values rather than typed components.
 
-Node labels become net names, so [`compile`](@ref) of the result gives the
-same tables the tuple netlist always produced. A port's reference
-impedance is the value of the single resistor placed across it, which the
-adapter records as the port's [`LegacyTermination`](@ref). When
+Node labels become net names. The tuple netlist ordered its nodes by
+number, which `compile(circuit; sorting = :number)` reproduces and the
+deprecated entry points apply; [`compile`](@ref) orders them by name by
+default, so integer labels of different lengths (`"10"` before `"2"`)
+come in another order, and with them the rows of every unkeyed output.
+A port's reference impedance is the value of the single resistor placed
+across it, which the adapter records as the port's
+[`LegacyTermination`](@ref). When
 `circuitdefs` is given, values are resolved with [`valuetonumber`](@ref)
 during conversion; otherwise they pass through unchanged and
 `circuitdefs` is given to the analysis as usual.
@@ -191,12 +198,11 @@ end
 const tuplenetlistmessage = "The netlist of (name, node1, node2, value) tuples is deprecated and will be removed in a future release. Write the circuit as a Circuit of typed components, `Circuit([(:P1, 1, 0, Port(1; Z0 = 50.0)), (:C1, 1, 2, Capacitor(100e-15)), ...])`, where a port states its own reference impedance and needs no resistor across it; see the Circuit docstring."
 
 # Convert the tuple netlist to a `Circuit`, its deprecation going `to` the
-# entry point the netlist was given to or to the messages of the call (see
-# `deprecate!`): each entry becomes the entry of the netlist form of a
-# `Circuit` with its typed component, its nodes labelled by their text, a
-# port with the resistor across it as its termination, and the netlist
-# form groups the nodes into nets, in order of first appearance, with
-# `Ground` appended to net "0".
+# entry point the netlist was given to (see `deprecate!`): each entry
+# becomes the entry of the netlist form of a `Circuit` with its typed
+# component, its nodes labelled by their text, a port with the resistor
+# across it as its termination, and the netlist form groups the nodes into
+# nets, in order of first appearance, with `Ground` appended to net "0".
 function legacycircuit(netlist, circuitdefs; pins = nothing, ports = nothing,
         to = :Circuit)
     # a list of typed components handed over without the Circuit around it,
@@ -318,25 +324,26 @@ end
 # === the deprecated keywords of the nonlinear solvers ===
 
 """
-    deprecatedsolverkeywords(to, atol; ftol = nothing,
+    deprecatedsolverkeywords(to, rtol; ftol = nothing,
         switchofflinesearchtol = nothing, alphamin = nothing,
         maxharmonics = nothing, maxpumpharmonics = nothing)
 
-The absolute residual tolerance of a solve given the deprecated keywords
-of the nonlinear solvers: `ftol` when it is given, which is `atol` under
-its old name, and `atol` otherwise. The deprecation of each keyword given
+The residual tolerance of a solve given the deprecated keywords of the
+nonlinear solvers: `ftol` when it is given, read as `rtol`, the tolerance
+of each equation relative to its own currents, and `rtol` otherwise. The
+deprecation of each keyword given
 goes `to` the entry point or the messages of the call (see
 [`warndeprecations`](@ref)); `switchofflinesearchtol` and `alphamin`,
 which the line search no longer has, and `maxharmonics` of `hbnlsolve`
 and `maxpumpharmonics` of `hbsolve`, whose role the retained harmonics
 took, are ignored.
 """
-function deprecatedsolverkeywords(to, atol; ftol = nothing,
+function deprecatedsolverkeywords(to, rtol; ftol = nothing,
         switchofflinesearchtol = nothing, alphamin = nothing,
         maxharmonics = nothing, maxpumpharmonics = nothing)
     if !isnothing(ftol)
-        deprecate!(to, "The `ftol` kwarg is deprecated: the absolute residual tolerance is `atol` in every solver of the package. Please use `atol` to avoid errors in future versions.")
-        atol = ftol
+        deprecate!(to, "The `ftol` kwarg is deprecated: the residual tolerance is `rtol`, relative to the currents of each equation, which `ftol` is read as. Please use `rtol` to avoid errors in future versions.")
+        rtol = ftol
     end
     unused(name) = deprecate!(to, lazy"The `$(name)` kwarg is deprecated and no longer used (and no longer necessary). Please remove it to avoid errors in future versions.")
     isnothing(switchofflinesearchtol) || unused(:switchofflinesearchtol)
@@ -344,25 +351,24 @@ function deprecatedsolverkeywords(to, atol; ftol = nothing,
     retained(name, by) = deprecate!(to, lazy"The `$(name)` kwarg is deprecated and no longer used. `$(by)` is the retained set of modes and `Nevaluationharmonics` the grid on which the nonlinearity is sampled. Please remove it to avoid errors in future versions.")
     isnothing(maxharmonics) || retained(:maxharmonics, :Nharmonics)
     isnothing(maxpumpharmonics) || retained(:maxpumpharmonics, :Npumpharmonics)
-    return atol
+    return rtol
 end
 
 """
-    deprecatedfactorization(to, method, factorization)
+    deprecatedfactorization(to, factorization)
 
-The method of a solve given `factorization`, the keyword with which
-`hbnlsolve` took the sparse factorization of its Newton iteration in
-v0.5.4. The factorization is now an option of the method: given beside
-the default, a [`NewtonKrylov`](@ref), its deprecation goes `to` the
-entry point or the messages of the call (see [`warndeprecations`](@ref)),
-and the solve takes `Newton(factorization = factorization)`, as v0.5.4
-did; given beside another method it is refused.
+Deprecate `factorization`, the keyword with which `hbnlsolve` took the
+sparse factorization of its Newton iteration in v0.5.4, which has no
+effect: its deprecation goes `to` the entry point or the messages of the
+call (see [`warndeprecations`](@ref)), and the solve runs with the method
+given, or the default. A factorization is an option of the method, such
+as `Newton(factorization = ...)` or the preconditioner of a
+[`NewtonKrylov`](@ref).
 """
-deprecatedfactorization(to, method, ::Nothing) = method
-function deprecatedfactorization(to, method, factorization)
-    method isa NewtonKrylov || throw(ArgumentError(lazy"`factorization` is an option of the method, and `method` = $(method) is given as well; pass the factorization to the method alone."))
-    deprecate!(to, "The `factorization` kwarg is deprecated: the factorization is an option of the method. Please pass `method = Newton(factorization = ...)` to avoid errors in future versions.")
-    return Newton(; factorization)
+deprecatedfactorization(to, ::Nothing) = nothing
+function deprecatedfactorization(to, factorization)
+    deprecate!(to, "The `factorization` kwarg is deprecated and has no effect: the factorization is an option of the method, such as `method = Newton(factorization = ...)`. Please remove it to avoid errors in future versions.")
+    return nothing
 end
 
 # === the tuple forms of the entry points ===
@@ -375,11 +381,10 @@ end
 # here.
 
 # the netlist compiled the way the tuple format ordered its nodes, its
-# deprecation going `to` the entry point or the messages of the call. The
-# conversion is called through an inference barrier: a solver called with
-# a circuit inference cannot see, such as a global read in a function,
-# infers its tuple form too, and would infer the conversion of a netlist
-# of unknown entries with it
+# deprecation going `to` the entry point. The conversion is called through
+# an inference barrier: a solver called with a circuit inference cannot
+# see, such as a global read in a function, infers its tuple form too, and
+# would infer the conversion of a netlist of unknown entries with it
 legacycompiled(netlist, to; sorting::Symbol = :number) =
     Base.inferencebarrier(compilenetlist)(netlist, to, sorting)::CompiledCircuit
 compilenetlist(netlist, to, sorting) =
@@ -560,34 +565,6 @@ end
 #
 # Each one warns once and forwards to its replacement.
 
-# `connectS(Sa, k, l)` and `connectS(Sa, Sb, k, l)` were split into
-# `intraconnectS` and `interconnectS` so that each can also take noise
-# covariance matrices: with one name, a second matrix argument would be
-# ambiguous between a second scattering matrix and a noise covariance.
-function connectS(Sa::AbstractArray{T,N}, k::Int, l::Int;
-    nbatches::Int = Base.Threads.nthreads()) where {T,N}
-    Base.depwarn(lazy"`connectS(Sa::AbstractArray, k::Int, l::Int)` is deprecated, use `intraconnectS(Sa, k, l)` instead.", :connectS; force=true)
-    return intraconnectS(Sa, k, l; nbatches = nbatches)
-end
-
-function connectS(Sa::AbstractArray{T,N}, Sb::AbstractArray{T,N}, k::Int, l::Int;
-    nbatches::Int = Base.Threads.nthreads()) where {T,N}
-    Base.depwarn(lazy"`connectS(Sa::AbstractArray, Sb::AbstractArray, k::Int, l::Int)` is deprecated, use `interconnectS(Sa, Sb, k, l)` instead.", :connectS; force=true)
-    return interconnectS(Sa, Sb, k, l; nbatches = nbatches)
-end
-
-function connectS!(Sout, Sa, k::Int, l::Int;
-    nbatches::Int = Base.Threads.nthreads())
-    Base.depwarn(lazy"`connectS!(Sout, Sa, k::Int, l::Int)` is deprecated, use `intraconnectS!(Sout, Sa, k, l)` instead.", :connectS!; force=true)
-    return intraconnectS!(Sout, Sa, k, l; nbatches = nbatches)
-end
-
-function connectS!(Sout, Sa, Sb, k::Int, l::Int;
-    nbatches::Int = Base.Threads.nthreads())
-    Base.depwarn(lazy"`connectS!(Sout, Sa, Sb, k::Int, l::Int)` is deprecated, use `interconnectS!(Sout, Sa, Sb, k, l)` instead.", :connectS!; force=true)
-    return interconnectS!(Sout, Sa, Sb, k, l; nbatches = nbatches)
-end
-
 # The `noise` keyword `connectS_initialize` took in v0.5.4, which has no
 # effect: `connectS!` computes the noise covariances of the networks given
 # without them when it is called with `noise = true`. Given, it warns.
@@ -607,108 +584,22 @@ function X_Y_to_sympletic_block(X::AbstractMatrix{<:Real}, Y::AbstractMatrix{<:R
     return X_Y_to_symplectic_block(X, Y; kwargs...)
 end
 
+# The factorization options of v0.5.4, functions there, named in the type
+# casing of the factorizations added since. Functions rather than
+# deprecated bindings, whose warning shows only under `--depwarn=yes`.
+function KLUfactorization(args...; kwargs...)
+    Base.depwarn("`KLUfactorization` is deprecated, use `JosephsonCircuits.KLUFactorization` instead.", :KLUfactorization; force=true)
+    return KLUFactorization(args...; kwargs...)
+end
 
-# the deprecation of the single pump form of `hbsolve`, below
-const singlepumpmessage = "This form of hbsolve, with a single pump frequency and integer harmonic counts, is deprecated: it calls the harmonic balance solvers hbnlsolve and hblinsolve, which take any number of pump tones and ports, with the syntax of the legacy solver, which supported four wave mixing of one strong tone only. Please switch to hbsolve(ws, (wp,), sources, (Nmodulationharmonics,), (Npumpharmonics,), circuit, circuitdefs)."
+function LUfactorization(args...; kwargs...)
+    Base.depwarn("`LUfactorization` is deprecated, use `JosephsonCircuits.LUFactorization` instead.", :LUfactorization; force=true)
+    return LUFactorization(args...; kwargs...)
+end
 
-#     hbsolve(ws, wp, Ip, Nsignalmodes::Int, Npumpmodes::Int, circuit,
-#         circuitdefs; pumpports = [1], keyword arguments...)
-#
-# The original `hbsolve` signature: a single pump at the scalar frequency
-# `wp`, applied to `pumpports` with the currents `Ip`, four wave mixing
-# only, and mode counts given as integers rather than tuples. It is
-# translated into a call of the current solvers and warns that it is
-# deprecated. A tuple netlist is compiled with its nodes sorted as
-# `sorting` says, and any other circuit as `compile` compiles it; the line
-# search keywords and the impedance outputs are ignored. One warning names
-# the form and every other deprecation the call meets. Note that the
-# signal modes of the result are ordered as `hblinsolve` orders them (the
-# signal at index 1, the rest as listed in `modes`), which need not match
-# the order the original solver used.
-function hbsolve(ws, wp, Ip, Nsignalmodes::Int, Npumpmodes::Int, circuit,
-    circuitdefs; pumpports = [1], iterations = 1000, ftol = 1e-8,
-    switchofflinesearchtol = nothing, alphamin = nothing,
-    symfreqvar = nothing,
-    nbatches = Base.Threads.nthreads(), sorting = :number,
-    returnS::Bool = true, returnSnoise::Bool = false, returnQE::Bool = true,
-    returnCM::Bool = true, returnnodeflux::Bool = false,
-    returnvoltage::Bool = false, returnnodefluxadjoint::Bool = false,
-    returnvoltageadjoint::Bool = false, keyedarrays::Bool = false,
-    sensitivitynames::AbstractVector = String[],
-    returnSsensitivity::Bool = false, returnZ = nothing,
-    returnZadjoint = nothing, returnZsensitivity = nothing,
-    returnZsensitivityadjoint = nothing,
-    factorization = nothing)
-
-    # the deprecations of this call, warned together below
-    deprecations = String[singlepumpmessage]
-
-    # the single pump as a one element frequency tuple
-    w = (wp,)
-    Nharmonics = (2*Npumpmodes,)
-
-    # one source per pump port, all at the pump frequency
-    length(pumpports) == length(Ip) || throw(ArgumentError(
-        lazy"there are $(length(pumpports)) pump ports and $(length(Ip)) pump currents; give one current per port."))
-    sources = [(mode = (1,), port = pumpports[i], current = Ip[i])
-        for i in eachindex(pumpports)]
-
-    # the pump harmonics: odd harmonics only, which is four wave mixing
-    freq, indices = pumpmodeset((wp,), Nharmonics, Nharmonics;
-        dc = false, odd = true, even = false)
-
-    Nmodes = length(freq.modes)
-
-    psc = circuit isa AbstractVector ?
-        legacycompiled(circuit, deprecations; sorting = sorting) :
-        compile(circuit)
-    isnothing(symfreqvar) || (psc = frequencydependentcircuit(psc,
-        circuitdefs, symfreqvar, deprecations))
-    deprecatedsolverkeywords(deprecations, ftol; switchofflinesearchtol,
-        alphamin)
-    removedimpedancekeywords(deprecations; returnZ, returnZadjoint,
-        returnZsensitivity, returnZsensitivityadjoint)
-    warndeprecations(deprecations, :hbsolve)
-    nm=numericmatrices(psc, circuitdefs, Nmodes = Nmodes)
-
-    # `factorization = nothing` leaves the preconditioner to `Automatic`; a
-    # factorization pins the block diagonal, the only preconditioner this
-    # form builds with one
-    nonlinear = hbnlsolve(w, sources, freq, indices, psc, nm;
-        iterations = iterations, atol = ftol,
-        keyedarrays = keyedarrays,
-        sensitivitynames = sensitivitynames,
-        method = NewtonKrylov(preconditioner = isnothing(factorization) ?
-            Automatic() : BlockDiagonal(factorization = factorization)))
-
-    # the signal modes: the signal and the even pump harmonics on either
-    # side of it
-    signalfreq =truncfreqs(
-        calcfreqsdft((Nsignalmodes,)),
-        dc=true,odd=false,even=true,maxintermodorder=Inf,
-    )
-
-    # the original solver kept one mode fewer when Nsignalmodes is even;
-    # drop the highest one to match
-    if mod(Nsignalmodes,2) == 0 && Nsignalmodes > 0
-        signalfreq = JosephsonCircuits.removefreqs(
-            signalfreq,
-            [(Nsignalmodes,)],
-        )
-    end
-
-    linearized = hblinsolve(ws, psc, circuitdefs, signalfreq;
-        nonlinear = nonlinear, nbatches = nbatches,
-        returnS = returnS, returnSnoise = returnSnoise, returnQE = returnQE,
-        returnCM = returnCM, returnnodeflux = returnnodeflux,
-        returnnodefluxadjoint = returnnodefluxadjoint,
-        returnvoltage = returnvoltage,
-        returnvoltageadjoint = returnvoltageadjoint,
-        keyedarrays = keyedarrays, sensitivitynames = sensitivitynames,
-        returnSsensitivity = returnSsensitivity,
-        factorization = factorization)
-
-    return HB(nonlinear, linearized)
+function QRfactorization(args...; kwargs...)
+    Base.depwarn("`QRfactorization` is deprecated, use `JosephsonCircuits.QRFactorization` instead.", :QRfactorization; force=true)
+    return QRFactorization(args...; kwargs...)
 end
 
 # `solveS!` as v0.5.4 took it, without the fill reducing ordering that
@@ -735,8 +626,8 @@ end
 A deprecation, going `to` the entry point or the messages of the call
 (see [`warndeprecations`](@ref)), when any of the impedance outputs
 v0.5.4's `hbsolve` and `hblinsolve` took is given: no output replaces
-them, and they are otherwise ignored. `hbsolve`, its single pump form
-and `hblinsolve` hand them here.
+them, and they are otherwise ignored. `hbsolve` and `hblinsolve` hand
+them here.
 """
 function removedimpedancekeywords(to; returnZ = nothing,
         returnZadjoint = nothing, returnZsensitivity = nothing,

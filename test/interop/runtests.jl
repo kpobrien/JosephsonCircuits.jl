@@ -32,7 +32,7 @@ end
 # so the order only decides when the methods reach the dispatch tables and
 # not what they do once they are there.
 using JosephsonCircuits
-using JosephsonCircuits: BlockDiagonal, Floquet, FullJacobian
+using JosephsonCircuits: FullJacobian
 isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 using Krylov
 using LinearAlgebra
@@ -135,7 +135,7 @@ end
     @test its < 15
     ref = JCX.hbnlsolve((2*pi*4.75001e9,), (8,),
         [(mode=(1,),port=1,current=0.00565e-6)], circuit, defs;
-        keyedarrays = false, atol = 1e-14)
+        keyedarrays = false, rtol = 1e-14)
     @test ref.solverinfo.converged
     urefc = vec(collect(ref.nodeflux))
     uref = JCX.complex_to_real!(zeros(prob.modelayout.rdim), urefc,
@@ -147,26 +147,22 @@ end
     _, circuit, defs = ext_problem()
     wp = (2*pi*4.75001e9,); src = [(mode=(1,),port=1,current=0.00565e-6)]
     ref = JCX.hbnlsolve(wp, (8,), src, circuit, defs;
-                        keyedarrays = false, atol = 1e-14)
+                        keyedarrays = false, rtol = 1e-14)
     @test ref.solverinfo.converged
     for m in (:gmres, :fgmres, :bicgstab)
         s = JCX.hbnlsolve(wp, (8,), src, circuit, defs; keyedarrays = false,
-            atol = 1e-14,
+            rtol = 1e-14,
             method = NewtonKrylov(linearsolver = JCX.KrylovJL(m)))
         @test s.solverinfo.converged
         @test isapprox(s.nodeflux, ref.nodeflux; rtol = 1e-8)
     end
-    # with the full Jacobian as the preconditioner, and with the Floquet
-    # preconditioner, whose base the extension applies, since Krylov.jl
-    # harvests no deflation space, so that the extension's preconditioned
-    # path runs
-    for pc in (FullJacobian(), Floquet(BlockDiagonal(); size = 12))
-        s = JCX.hbnlsolve(wp, (8,), src, circuit, defs; keyedarrays = false,
-            atol = 1e-14, method = NewtonKrylov(preconditioner = pc,
-                linearsolver = JCX.KrylovJL(:gmres)))
-        @test s.solverinfo.converged
-        @test isapprox(s.nodeflux, ref.nodeflux; rtol = 1e-8)
-    end
+    # with the full Jacobian as the preconditioner, so that the extension's
+    # preconditioned path runs
+    s = JCX.hbnlsolve(wp, (8,), src, circuit, defs; keyedarrays = false,
+        rtol = 1e-14, method = NewtonKrylov(preconditioner = FullJacobian(),
+            linearsolver = JCX.KrylovJL(:gmres)))
+    @test s.solverinfo.converged
+    @test isapprox(s.nodeflux, ref.nodeflux; rtol = 1e-8)
     # a single precision iteration: the tolerances reach Krylov.jl in the
     # iteration's precision and the operators report it, so Krylov.jl
     # neither refuses the solve nor warns
@@ -185,7 +181,7 @@ end
     u = 0.05 .* collect(range(-1, 1; length = n))
     F = JCX.hbresidual!(zeros(n), prob, u)
     J = JCX.JacobianOperator(prob, u)
-    ws = JCX.GMRESWorkspace(n, 2, Float64)
+    ws = JCX.GMRESWorkspace(zeros(n), 2)
     d = zeros(n)
     out = JCX.hblinearsolve!(JCX.KrylovJL(:gmres), d, J, F, ws, nothing;
         rtol = 1e-14, atol = 0.0, maxrestarts = 1)
@@ -197,7 +193,7 @@ end
     nw = 2000
     Aw = sprandn(MersenneTwister(1), nw, nw, 5/nw) + 10I
     Fw = randn(MersenneTwister(2), nw)
-    wsw = JCX.GMRESWorkspace(nw, 400)
+    wsw = JCX.GMRESWorkspace(zeros(nw), 400)
     dw = zeros(nw)
     solvew() = JCX.hblinearsolve!(JCX.KrylovJL(:gmres), dw, Aw, Fw, wsw,
         nothing; rtol = 1e-10, atol = 0.0, maxrestarts = 1)
@@ -211,6 +207,26 @@ end
     @test Aw*dw ≈ Fw rtol = 1e-8
 end
 
+
+@testset "structured preconditioner precision" begin
+    _, circuit, defs = ext_problem()
+    wp = (2*pi*4.75001e9,)
+    sources = [(mode = (1,), port = 1, current = 0.00565e-6)]
+    reference = JCX.hbnlsolve(wp, (8,), sources, circuit, defs;
+        keyedarrays = false, rtol = 1e-14,
+        method = Newton(factorization = JCX.KLUFactorization()))
+    @test reference.solverinfo.converged
+    for solver in (:gmres, :fgmres, :bicgstab)
+        method = NewtonKrylov(
+            preconditioner = FullJacobian(StructuredFactorization(precision = Float32)),
+            linearsolver = JCX.KrylovJL(solver))
+        result = JCX.hbnlsolve(wp, (8,), sources, circuit, defs;
+            method, keyedarrays = false, rtol = 1e-14)
+        @test result.solverinfo.converged
+        @test eltype(result.nodeflux) === ComplexF64
+        @test isapprox(result.nodeflux, reference.nodeflux; rtol = 1e-8)
+    end
+end
 
 include(joinpath(@__DIR__, "symbolics.jl"))
 

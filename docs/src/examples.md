@@ -12,8 +12,8 @@ ground.
 | [JPA with a frequency dependent environmental impedance](recipes/environment.md) | The same JPA through a cable from a mismatched source, the pump-off reflection against a closed form |
 | [Multi-tone Fourier grids](recipes/multitone.md) | The retained modes and evaluation grids of one, two and three pump tones, and their refinement |
 | [Double-pumped JPA](recipes/double-pump.md) | The gain between two pump tones, against WRspice |
-| [Flux-pumped JPA](recipes/flux-pump.md) | Three-wave mixing in a flux-biased SQUID, against WRspice, and the resonance against the bias |
-| [SNAIL parametric amplifier](recipes/snail.md) | Pump-on and pump-off gain near a Kerr-free point, against WRspice |
+| [Flux-pumped JPA](recipes/flux-pump.md) | Three-wave mixing in a flux-biased SQUID, against the transient solver, and the resonance against the bias |
+| [SNAIL parametric amplifier](recipes/snail.md) | Pump-on and pump-off gain near a Kerr-free point, against a pump-off closed form and WRspice |
 | [Josephson traveling wave parametric amplifier (JTWPA)](recipes/traveling-wave.md) | Gain, idlers, quantum efficiency and commutator of a resonantly phase-matched line, the pump-off line against the chain matrices of its cells |
 | [Floquet JTWPA](recipes/floquet.md) | A tapered line, lossless and with dielectric loss, the pump-off line against the chain matrices of its cells |
 | [Impedance-engineered JPA](recipes/lesa.md) | A snake amplifier built from nested subcircuits, signal and idler in power units, the pump-off reflection against a closed form |

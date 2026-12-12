@@ -133,6 +133,23 @@ import StaticArrays
             end
         end
 
+        # a strong passive T attenuator between 1 Ohm ports, arms (a-1)/c
+        # and (d-1)/c around a shunt c, whose chain matrix has determinant
+        # one in its floating point entries: it is reciprocal, real or
+        # complex, and both transmissions are those of the BigFloat
+        # conversion, though the determinant is the difference of two
+        # products of 1.8e16
+        n = 2.0^27
+        A = [n+1 n; n+2 n+1]
+        reference = Float64.(JosephsonCircuits.ABCDtoS(BigFloat.(A);
+            portimpedances = big(1.0)))
+        for a in (A, complex(A))
+            S = JosephsonCircuits.ABCDtoS(a; portimpedances = 1.0)
+            @test S[1, 2] ≈ S[2, 1] rtol=1e-14
+            @test S[1, 2] ≈ reference[1, 2] rtol=1e-14
+            @test S ≈ reference rtol=1e-14
+        end
+
         # [b1; a1] = T*[a2; b2]
         S = JosephsonCircuits.ZtoS(Z)
         T = JosephsonCircuits.StoT(S)

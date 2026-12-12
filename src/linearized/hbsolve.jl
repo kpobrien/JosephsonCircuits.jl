@@ -6,7 +6,7 @@
 """
     NonlinearHB(w, frequencies, nodeflux, Rbnm, Ljb, Lb, Ljbm, Nmodes,
         Nbranches, nodes, ports, modes, S, solverinfo, operatingpoint,
-        dcnodevoltage, sources, blockcurrents)
+        dcnodevoltage, sources, blockcurrents, circuit, equationhashes)
 
 The solution of the nonlinear harmonic balance problem returned by
 [`hbnlsolve`](@ref).
@@ -68,6 +68,14 @@ The solution of the nonlinear harmonic balance problem returned by
     compiled circuit, in its order (a [`TransmissionLine`](@ref) is
     one), indexed `[mode, port]` with the modes of `modes`; in time they
     are the series `nodeflux` is.
+- `circuit`, `equationhashes`: the [`CompiledCircuit`](@ref) the
+    solution is of, and the content hashes of the data of its equations
+    it holds by reference as the solve found them
+    ([`EquationHashes`](@ref)), which [`hblinsolve`](@ref) and
+    [`hbstability`](@ref) hold a circuit linearized about the solution to,
+    record by record in the circuit's order, so that the same circuit
+    with its components listed in another order is refused (see
+    [`checkoperatingpoint`](@ref)).
 """
 struct NonlinearHB
     w
@@ -88,6 +96,200 @@ struct NonlinearHB
     dcnodevoltage
     sources
     blockcurrents
+    circuit
+    equationhashes
+end
+
+"""
+    EquationHashes(relations, blocks)
+
+The content hashes of the data of the equations of a compiled circuit
+which its objects hold by reference, so that a caller can change it in
+place, as [`equationhashes`](@ref) forms them: `relations`, of the
+current-phase relations, each with the table index of its junction, in
+the order of the junctions; and `blocks`, one a scattering block in the
+circuit's order, of its terminals and its definition but for its
+noise, its scattering data, reference impedances and zero frequency model
+among them (see [`contenthash`](@ref)). A [`NonlinearHB`](@ref) holds the
+hashes of the circuit as the solve found it, and
+[`checkoperatingpoint`](@ref) compares them with a circuit's.
+"""
+struct EquationHashes
+    relations::UInt
+    blocks::Vector{UInt}
+end
+
+"""
+    checkoperatingpoint(nonlinear, psc::CompiledCircuit)
+
+Refuse `nonlinear` as the operating point of the circuit `psc` unless it
+is a [`NonlinearHB`](@ref) solved for the equations of `psc`: the same
+compiled circuit, or one with the same components of the same kinds
+between the same nodes, couplings, ports and scattering block terminals,
+listed in the same order, so that the same circuit with its components
+listed in another order is refused; and, whichever it is, the same
+current-phase relations and scattering blocks as the solve found them,
+which are compared by the content hashes it stored
+([`EquationHashes`](@ref)), so that one changed in place since is refused
+too. The component values are not compared: a circuit linearized at other
+values than its operating point's holds the pump fixed while they move,
+which the sensitivities at a fixed operating point are the derivatives
+of. Nor are the temperatures, which an analysis takes from the circuit it
+is given: a component's, a port termination's, and a block's noise,
+which a block is compared without.
+"""
+function checkoperatingpoint(nonlinear, psc::CompiledCircuit)
+    nonlinear isa NonlinearHB || throw(ArgumentError(
+        "nonlinear must be the NonlinearHB solution hbnlsolve returns."))
+    what = equationsdifference(nonlinear.circuit::CompiledCircuit,
+        nonlinear.equationhashes::EquationHashes, psc)
+    isnothing(what) || throw(ArgumentError(lazy"the operating point `nonlinear` belongs to another circuit: $(what). Solve this circuit's operating point with `hbnlsolve`, or analyze the circuit it was solved for."))
+    return nothing
+end
+
+# what other circuit than `b` the compiled circuit `a` is, whose relations
+# and blocks the solve found with the hashes `hashes`, or `nothing` when
+# the two have the same equations, each record compared in its order; the
+# structure of a compiled circuit is compared only when the two are not
+# one object
+function equationsdifference(a::CompiledCircuit, hashes::EquationHashes,
+        b::CompiledCircuit)
+    a === b || structurehash(a) == structurehash(b) ||
+        return "one with other components, kinds of component, nodes, mutual couplings, ports or scattering block terminals, or with its components listed in another order"
+    now = equationhashes(b)
+    hashes.relations == now.relations ||
+        return "one with other current-phase relations, or this one before they were changed"
+    for k in eachindex(hashes.blocks, now.blocks)
+        hashes.blocks[k] == now.blocks[k] ||
+            return "one whose scattering block $(b.scatteringblocks[k].path) holds other data, or this one before that block was changed"
+    end
+    return nothing
+end
+
+# The hash of the structure of the equations of `c`, its records in their
+# order: the node count, each table entry's kind and nodes, the couplings
+# by the entries they couple, each port's number, nodes, termination and
+# entry, and each scattering block's terminals.
+function structurehash(c::CompiledCircuit)
+    h = hash(c.Nnodes)
+    for t in c.componenttypes
+        h = hash(t, h)
+    end
+    h = contenthash(c.nodeindices, h)
+    for k in c.couplings
+        h = hash(k, h)
+    end
+    for p in c.ports
+        h = hash((p.number, p.positivenode, p.negativenode, p.environment,
+            p.component), h)
+    end
+    for b in c.scatteringblocks
+        h = contenthash(b.refnodes, contenthash(b.signalnodes, h))
+    end
+    return h
+end
+
+"""
+    equationhashes(c::CompiledCircuit)
+
+The [`EquationHashes`](@ref) of `c`, formed from its data where it is,
+without a copy.
+"""
+function equationhashes(c::CompiledCircuit)
+    relations = UInt(0)
+    if !isempty(c.junctioncprs)
+        for k in c.junctions
+            cpr = get(c.junctioncprs, k, nothing)
+            isnothing(cpr) || (relations = contenthash(cpr, hash(k, relations)))
+        end
+    end
+    blocks = UInt[]
+    for b in c.scatteringblocks
+        h = contenthash(b.refnodes, contenthash(b.signalnodes, UInt(0)))
+        d = b.definition
+        T = typeof(d)
+        # the kind of the definition, whose type names the kind of noise
+        h = hash(Base.typename(T), h)
+        for f in fieldnames(T)
+            f === :noise || (h = contenthash(getfield(d, f), h))
+        end
+        push!(blocks, h)
+    end
+    return EquationHashes(relations, blocks)
+end
+
+"""
+    contenthash(x, h::UInt)
+
+A hash of the data `x` mixed into `h`, read where it is: a symbol, a
+string, a type or a plain bits value, a number among them, by `hash`; an
+array of numbers by every entry (`hash` of an array reads only some); an
+array of other things, or a structure, by its type and its entries or
+fields. A callable is the object it is, with the values of the variables
+it captures that can be bound anew (a `Core.Box`): what it computes from
+its other captures or from global state cannot be read, so a callable is
+the same only as the same object over the same bindings. Past `depth`
+levels an object is hashed as `hash` hashes it. Two data with the same
+content have the same hash in one session; ones which differ, almost
+surely not.
+"""
+function contenthash(@nospecialize(x), h::UInt, depth::Int = 16)
+    if x isa Union{Symbol,AbstractString,Type} || isbits(x) || depth == 0
+        return hash(x, h)
+    elseif x isa AbstractArray{<:Number}
+        return numbershash(x, hash(size(x), h))
+    elseif x isa Function
+        h = hash(objectid(x), h)
+        T = typeof(x)
+        for i in 1:fieldcount(T)
+            isdefined(x, i) || continue
+            v = getfield(x, i)
+            v isa Core.Box && (h = isdefined(v, :contents) ?
+                contenthash(v.contents, h, depth - 1) : hash(nothing, h))
+        end
+        return h
+    elseif x isa AbstractArray
+        h = hash(typeof(x), hash(size(x), h))
+        for e in x
+            h = contenthash(e, h, depth - 1)
+        end
+        return h
+    else
+        T = typeof(x)
+        h = hash(T, h)
+        for i in 1:fieldcount(T)
+            h = isdefined(x, i) ? contenthash(getfield(x, i), h, depth - 1) :
+                hash(nothing, h)
+        end
+        return h
+    end
+end
+
+# The hash of every entry of an array of numbers: a dense array of 64 bit
+# words by its words, in four interleaved chains for speed, and any other
+# entry by entry.
+function numbershash(x::AbstractArray{<:Number}, h::UInt)
+    T = eltype(x)
+    if !(x isa DenseArray && isbitstype(T) && sizeof(T) % 8 == 0)
+        for e in x
+            h = hash(e, h)
+        end
+        return h
+    end
+    v = reinterpret(UInt64, vec(x))
+    a, b, c, d = h, hash(1, h), hash(2, h), hash(3, h)
+    n = length(v)
+    i = 1
+    @inbounds while i + 3 <= n
+        a, b = hash(v[i], a), hash(v[i + 1], b)
+        c, d = hash(v[i + 2], c), hash(v[i + 3], d)
+        i += 4
+    end
+    @inbounds while i <= n
+        a = hash(v[i], a)
+        i += 1
+    end
+    return hash(d, hash(c, hash(b, a)))
 end
 
 """
@@ -96,8 +298,10 @@ end
         voltageadjoint, nodenames, nodeindices, componentnames,
         componenttypes, componentnamedict, mutualinductorbranchnames,
         portnumbers, portindices, portimpedances, porttemperatures,
-        noiseportimpedanceindices, channeltemperatures, sensitivitynames,
-        sensitivityindices, Nmodes, Nnodes, Nbranches, Nports, signalindex)
+        portterminated, noiseportimpedanceindices, channeltemperatures,
+        sensitivitynames,
+        sensitivityindices, Nmodes, Nnodes, Nbranches, Nports, signalindex,
+        solverinfo)
 
 The solution of the linearized harmonic balance problem returned by
 [`hblinsolve`](@ref). An output which was not requested is an empty
@@ -142,8 +346,10 @@ their keys.
 - `Vout`: the symmetrized covariance of the waves leaving the ports,
     `S*Diagonal(sigma)*S' + Cnoise` with `sigma` the noise every input
     brings, `nbar + 1/2` at the temperature of its port's termination (see
-    [`MatchedTermination`](@ref)), when `returnVout = true`. Its axes are
-    those of `Cnoise`, and its diagonal is `nbar + 1/2`.
+    [`MatchedTermination`](@ref)) and zero at a port without one
+    (`termination = nothing`, see `portterminated`), when
+    `returnVout = true`. Its axes are those of `Cnoise`, and its diagonal
+    is `nbar + 1/2`.
 - `Ssensitivity`: the derivative of `S` with respect to a relative
     (logarithmic) perturbation of each component in `sensitivitynames`, or
     of each design parameter when the sensitivity pair interface is used,
@@ -154,13 +360,15 @@ their keys.
     frequency: `abs2(S[i,j])/(2*Vout[i,i])`, the photon gain over twice the
     noise at the output, with every input in its state, the input `j`
     included, so a warm source lowers the efficiency of a measurement of
-    its signal.
+    its signal. A port without a termination brings no noise.
 - `QEideal`: the quantum efficiency of an ideal amplifier with the same
     gain.
 - `CM`: the bosonic commutation relations of each output, `sum_j
-    |S[i,j]|^2 sign(w_j)` over the input modes, which equal `+1` for an
-    output at positive frequency and `-1` for one at negative frequency
-    when the scattering matrix is complete.
+    |S[i,j]|^2 sign(w_j)` over the input modes of the ports with a
+    termination and the noise channels, which equal `+1` for an output at
+    positive frequency and `-1` for one at negative frequency when the
+    scattering matrix is complete. A port without a termination is no
+    input: the resistor which terminates it is a channel.
 - `nbar`: the occupation of each output port mode, the mean number of
     photons per mode of the wave leaving the port, `Vout[i,i] - 1/2`: zero
     in the vacuum, and the photons an amplifier emits from the vacuum it
@@ -188,6 +396,11 @@ their keys.
     scattering parameters are normalized to.
 - `porttemperatures`: the physical temperature in kelvin of each port's
     termination, in the order of `portnumbers`.
+- `portterminated`: whether each port owns a termination, in the order of
+    `portnumbers`. A port without one (`termination = nothing`) is a
+    source and a probe with no environment: no field enters the circuit
+    there, so it is no input of `Vout`, `QE` and `nbar`, and the noise of
+    a resistor which terminates it in the circuit is in `Cnoise`.
 - `noiseportimpedanceindices`: the flat component indices of the internal
     dissipative components, in the order of the noise channel axis of
     `Snoise`.
@@ -205,6 +418,15 @@ their keys.
 - `Nports`: the number of ports.
 - `signalindex`: the position of the signal mode `(0,)` in `modes`, which
     is always 1.
+- `solverinfo`: the [`RefinementInfo`](@ref) of the sweep's checked
+    solves. On the host, the solves measured against the matrix,
+    `checked`, every solve unless `StructuredFactorization(check = false)`
+    asks for none, and the frequencies factorized again, `recovered`. On
+    a device, the frequencies whose solves in the batch missed the
+    acceptance, `checked`, and those factorized again with a matching of
+    their own values, `recovered`. On both, the frequencies whose solves
+    still miss it, `unresolved`, whose outputs are `NaN` and which a
+    warning names.
 """
 struct LinearizedHB
     w
@@ -232,6 +454,7 @@ struct LinearizedHB
     portindices
     portimpedances
     porttemperatures
+    portterminated
     noiseportimpedanceindices
     channeltemperatures
     sensitivitynames
@@ -241,6 +464,7 @@ struct LinearizedHB
     Nbranches
     Nports
     signalindex
+    solverinfo
 end
 
 """
@@ -258,19 +482,49 @@ end
 # Docstring fragments shared by `hbsolve`, `hbnlsolve` and `hblinsolve`, so
 # that one keyword is described in one place.
 const _DOC_FTOL = """
-- `atol = 1e-8`: the residual tolerance `norm(F) <= atol` at which the
-    nonlinear solution is considered converged. `F` is scaled by `Z0/w0`;
-    see [`calcsolverscale`](@ref). A tolerance below the rounding error of
-    the scaled source, which a circuit whose interior is far from its port
-    impedances can reach, is raised to it: no iteration resolves a residual
-    below the rounding of the terms which make it."""
+- `atol = 0.0`: an absolute tolerance of each equation of the nonlinear
+    solve, a current in amperes, added to its relative one (`rtol`). A
+    negative `atol` is an `ArgumentError`."""
 
 const _DOC_RTOL = """
-- `rtol = 0.0`: a relative residual tolerance; the nonlinear solve is
-    converged when `norm(F) <= max(atol, rtol*norm(F0))` with `F0` the
-    initial residual. It applies to the direct and Krylov methods; a
-    `Staged` method ignores it, holding its final solve to `atol` and its
-    interior stages to its own `interioratol`."""
+- `rtol = 1e-8`: the tolerance of each equation of the nonlinear solve,
+    the current law of a node at a mode, relative to the currents its own
+    elements carry, those of its node summed over the modes: each element
+    between two nodes on the difference of their fluxes, each to ground on
+    its node's, the inductive, conductive and capacitive ones each in
+    magnitude, a junction on the root mean square of its current over the
+    period, and the source. No other equation and no scale of the system
+    enters, so a weak part of a circuit is converged relative to itself
+    whatever a strong part beside it carries. The solution is converged
+    when every equation is within its tolerance and the step which met it
+    contracts toward a root: the Newton correction at the point reached,
+    the step the iteration solves for next with the Jacobian there, is at
+    most a quarter of the step (see [`tracecontracted!`](@ref)). The
+    solution takes that correction, so that its error on a resonance is not
+    the tolerance times the quality factor. A residual
+    within the tolerances at a point where the Jacobian is nearly singular,
+    where Newton contracts by half a step or less, is not a root, and the
+    iteration goes on. A start which meets them, an `x0` or the warm
+    start of a cache, is not accepted as it is: a step is taken from it,
+    and the point that reaches is judged. An
+    equation whose residual is within the rounding of its own terms, in
+    the precision of the iteration, cannot be evaluated closer: it is met
+    there after a step, without the contraction, which is rounding error
+    there too. The steps come from linear solves which are accurate in
+    the norm, so that an equation whose own terms are far smaller than
+    those of the part of the circuit it is connected to, a node at which
+    the pump cancels, is not resolved below the rounding of that part,
+    and no step contracts there: a point where the residual of every
+    connected part of the circuit is, in norm, within the rounding of
+    that part's terms, reached within tolerance or by a step which the
+    line search shortened, ends the iteration, converged, and one part
+    of a circuit excuses no other. A part whose rounding is more than a
+    thousandth of the currents in it is not resolved in this precision,
+    and the solve is not converged: a resistance or an inductance between
+    two nodes so small that its admittance rounds away the currents
+    beside it, `1e-12` ohms or `1e-21` henries in a circuit of tens of
+    ohms. Join such nodes instead. A `Staged` method holds its interior
+    stages to its own `interiorrtol`."""
 
 const _DOC_WARNNOTCONVERGED = """
 - `warnnotconverged = true`: warn when the nonlinear solve does not
@@ -280,17 +534,53 @@ const _DOC_WARNNOTCONVERGED = """
     and reports and checks its own outcome."""
 
 const _DOC_METHOD = """
-- `method = NewtonKrylov()`: the nonlinear solver, an
+- `method = DEFAULTMETHOD`: the nonlinear solver, an
     [`AbstractHBNonlinearSolver`](@ref) carrying its own options:
     [`NewtonKrylov`](@ref) (the matrix-free real Jacobian with a
-    preconditioner, the default), [`Newton`](@ref) (the assembled real
-    Jacobian), [`QuasiNewton`](@ref) (the complex holomorphic Jacobian, an
-    approximation, with Anderson acceleration), [`Staged`](@ref) (source
+    preconditioner), [`Newton`](@ref) (the assembled real
+    Jacobian; given alone with a search equal to its default,
+    `Backtracking()`, it takes the merit's search as a second attempt, as
+    the default does, in `hbsolve`, `hbcache` and every method of
+    `hbnlsolve`, that of `CircuitMatrices` included), [`Fallback`](@ref)
+    (a second method for a solve whose first stalls after a damped step; the default,
+    [`DEFAULTMETHOD`](@ref), is `Fallback(NewtonKrylov(),
+    NewtonKrylov(linesearch = Backtracking(model = :merit)))`, the cubic
+    residual model's search and the merit's as its second attempt from the
+    start point, each with one trial below a range of trials none of which
+    decreased the merit), [`Staged`](@ref) (source
     continuation on an adaptively grown harmonic grid, see
     [`stagedhbnlsolve`](@ref), the strategy for operating points the
     direct methods fail outright; a search which ends without the point
     reports where it stalled, which does not prove that no operating point
-    exists) or [`ExternalSolver`](@ref)."""
+    exists), [`Continuation`](@ref) (continuation in the drive scale from
+    zero on the system of its inner `NewtonKrylov`, past the folds and
+    nearly singular Jacobians where a solve at full drive stalls, within
+    `iterations` and ending when its progress stalls; it starts from `x0`
+    at no drive, ignores `rtol` and is not available through
+    [`hbcache`](@ref)) or [`ExternalSolver`](@ref). Explicit choices can be
+    faster where they apply, and are not the default because they do not
+    apply everywhere: `Staged()` for a large multi-tone pump solve from a cold
+    start (it takes no `x0`, ignores `rtol` and is not available through
+    [`hbcache`](@ref)), and on the host
+    `Newton(factorization = StructuredFactorization())`, which factorizes
+    the exact real Jacobian in node blocks that keep the modes' diagonal
+    structure and the direct current unknowns as scalar blocks, the solve
+    supplying the layout. The default preconditioner, on the host and on a
+    device alike, holds the same node blocks of the full Jacobian in single
+    precision under a double precision iteration (see [`Automatic`](@ref)):
+    a preconditioner rather than an exact solve, which stops the iteration
+    nearer `atol` than exact factors do. `NewtonKrylov(preconditioner =
+    JosephsonCircuits.FullJacobian(StructuredFactorization(precision =
+    Float64)))` in its place, or a lower `atol`, carries the operating point
+    and its scattering matrix further beyond the tolerance, near the pump
+    limit too. On a device with CUDSS.jl loaded, cuDSS's factors are the
+    alternative, `JosephsonCircuits.FullJacobian(CUDSSFactorization(precision
+    = Float32))` or `Float64`, with `matching_alg = "algo5"` on a
+    flux-biased circuit, whose zero diagonals an analysis without matching
+    cannot pivot ([`FALLBACKMATCHING`](@ref)); a device solve which needs
+    cuDSS without it (the clusters the default falls back to, the direct
+    method, a linearized sweep given `CUDSSFactorization()`) throws an
+    `ArgumentError` naming the choices."""
 
 const _DOC_RETURNS = """
 - `returnS = true`: return the scattering parameters of the linearized
@@ -312,6 +602,15 @@ const _DOC_RETURNS = """
     transposed system driven at each port and mode.
 - `keyedarrays = true`: return the outputs as keyed arrays with named,
     labeled axes rather than plain arrays."""
+
+const _DOC_STABLELINEARIZATION = """
+The scattering and noise outputs are the response of the linearization
+about the operating point, and assume that it is stable, which the solve
+does not check: for a circuit with an active element, a pump or an active
+or pumped scattering block, check it with [`hbstability`](@ref), with
+`pumpfrequency` where a block is pumped. A tabulated block without a
+Laplace realization is first fitted with [`RationalScattering`](@ref)
+for the pole analysis."""
 
 const _DOC_TEMPERATURE = """
 - `temperature = 0.0`: the physical temperature in kelvin of every
@@ -351,14 +650,33 @@ const _DOC_SENSMODE = """
     is contracted into the sensitivities. `:forward` costs one product
     against the linearized system per component and signal frequency;
     `:reverse` pushes the output functionals through the transposed pump
-    Jacobian once per output port and mode pair, so its cost does not grow
-    with the number of components. `:auto` chooses `:reverse` when the
-    components outnumber the output port and mode pairs eight times over,
-    or when the forward order's stamps, a value per stored entry of the
-    linearized system per component, would exceed
+    Jacobian once per output port and mode pair, so its solves do not grow
+    with the number of components, only a sparse inner product per
+    component and pair does. `:auto` chooses the order which costs less,
+    by the operations each counts from the sizes of the sweep and of the
+    pump Jacobian's factors, their entries those KLU's fill reducing
+    ordering predicts whatever factorization the pump Jacobian takes
+    ([`reverseorder`](@ref)), and `:reverse`
+    whatever the counts when the forward order's stamps, a value per
+    stored entry of the linearized system per component, would exceed
     [`FORWARDSENSITIVITYSTAMPBYTES`](@ref). Both take the parameters of
     scattering blocks as they take components, and support any number of
-    pumps."""
+    pumps. A device sweep solves the shift of the operating point once a
+    sweep by cuDSS on the device, a right-hand side per component (refused
+    without CUDSS.jl, naming the host sweep), its solves checked by their
+    backward error as a sweep's are, and a shift which misses it with
+    matching `NaN` with a warning ([`devicenodefluxsensitivity`](@ref)),
+    and chooses the order as the host does: the forward order's stamps are contracted on the device as
+    the components' own are, and in place of the reverse order the
+    directional derivative of the pump's coefficients along each shift is
+    contracted on the device against the junctions' branch fluxes in its
+    solutions, a product per component and frequency over the junctions'
+    coefficients (see [`OperatingPointShift`](@ref)), within the
+    sensitivity workspace
+    ([`DEVICESENSITIVITYWORKSPACE`](@ref)). `:auto` takes the forward
+    order where that contraction exceeds the workspace
+    ([`deviceshiftorder`](@ref)); with `:reverse` such a sweep is refused
+    before it starts, for the host (`backend = CPU()`)."""
 
 const _DOC_SSENS = """
 - `returnSsensitivity = false`: return `dS/dr`, the derivative of the
@@ -369,27 +687,41 @@ const _DOC_SSENS = """
 const _DOC_NBATCHES = """
 - `nbatches = Base.Threads.nthreads()`: the number of batches the signal
     frequencies are split into for multithreading; `1` runs single
-    threaded."""
+    threaded. On the host the batches whose factors are sized
+    (structured) are fewer when not all of them fit in the
+    free memory less a margin ([`concurrentbatches`](@ref)). On a device backend the batches are sized by the device's
+    memory instead, and `nbatches` is not read."""
 
 const _DOC_LINBACKEND = """
 - `backend = CPU()`: the KernelAbstractions backend the sweep is solved
     on. On a device the system matrices of a batch of signal frequencies,
     which share one sparsity pattern, are assembled by one kernel and
-    factorized and solved as a uniform batch: with a sparse factorization
-    by cuDSS ([`CUDSSFactorization`](@ref)), and with a
-    [`BlockFactorization`](@ref), the default from two tones, by the
-    batched dense block factorization, whose batch is sized by the free
-    memory of the device. The adjoint (transposed) solve and the noise
-    scattering parameters run on the device too, and the sensitivities of
-    `S` on host threads from the solutions the device returns. A
+    factorized and solved together in double precision at every tone
+    count, one factorization a frequency serving both directions: in
+    structured node blocks by default, which needs CUDA.jl alone, or as a
+    uniform batch by cuDSS ([`CUDSSFactorization`](@ref)), which needs
+    CUDSS.jl (see `factorization`). The adjoint (transposed) solve and the noise
+    scattering parameters run on the device too, and so does the
+    contraction of the sensitivities of `S`, of which only a port mode
+    matrix per stamp comes back, the shift of the operating point
+    included, in the order `sensitivitymode` chooses. A
     component whose value depends on the frequency is stamped on the
     device from its function's values, which the host evaluates per batch,
-    each distinct function once a mode frequency. The sweep falls back to
-    the host when sensitivities with respect to scattering block
-    parameters are requested, whose stamps are rebuilt per frequency on
-    the host; a scattering block whose parameters cannot be evaluated on
-    the device forms its noise channels on the host from the whole adjoint
-    solution copied back."""
+    each distinct function once a mode frequency. The stamps of
+    scattering block parameters (`sensitivityblockpairs`) are evaluated
+    on the device from tabulated or constant derivatives, and on the host
+    per batch from a callable one, and contracted on the device as the
+    other stamps are. The noise channels of the scattering blocks are
+    formed and contracted on the device; the data of a block a kernel
+    cannot evaluate (a callable, a pumped block) or of a block which states
+    its noise is evaluated on the host at each frequency's modes and sent
+    a batch at a time, the completion of a stated covariance and the
+    factors of a pumped block's channels with it. The noise kernels run
+    once a batch over its frequencies and the reductions come back in one
+    transfer a batch. A `CUDSSFactorization` without CUDSS.jl loaded
+    is refused before anything is solved, and a cuDSS phase which cannot
+    complete stops the sweep with cuDSS's status as an error (see
+    [`CUDSSFactorization`](@ref))."""
 
 """
     checksweepoptions(w, nbatches, psc, backend, factorization,
@@ -403,8 +735,13 @@ before anything is built: [`hblinsolve`](@ref) checks them first, and
 frequencies which are not finite or none at all, fewer than one batch, a
 temperature which is not finite and nonnegative, an unknown
 `sensitivitymode`, sensitivity pairs without `nsensitivityparameters` or
-beside `sensitivitynames`, a [`CUDSSFactorization`](@ref) for a sweep on
-the host, a [`QRfactorization`](@ref), whose factors have no transposed
+beside `sensitivitynames`, a [`CUDSSFactorization`](@ref) or a
+[`StructuredFactorization`](@ref) asking for a `precision` other than
+double, which the sweep does not take, a `CUDSSFactorization` for a
+sweep on the host or, without CUDSS.jl loaded, on a device, any other
+factorization, [`KLUFactorization`](@ref) or
+[`LUFactorization`](@ref) among them, for a sweep on a device, a
+[`QRFactorization`](@ref), whose factors have no transposed
 solve ([`trysolvetranspose!`](@ref)) for the outputs which read the noise,
 the sensitivities or the adjoint node outputs, and, when the
 sensitivities are asked for, a component named for one which is not a
@@ -436,10 +773,30 @@ function checksweepoptions(w, nbatches, psc::CompiledCircuit, backend,
                 lazy"Sensitivities are only supported for C, L, R, and Lj components, not $(psc.componenttypes[i]), the type of $(psc.componentnames[i])."))
         end
     end
+    checksweepprecision(factorization)
     factorization isa CUDSSFactorization && backend isa CPU &&
-        throw(ArgumentError(lazy"the sweep runs on the host on the backend $(backend), and CUDSSFactorization factorizes on a device; leave `factorization` to its default or pass a host factorization such as KLUfactorization()."))
-    factorization isa QRfactorization && throw(ArgumentError(
-        "the sweep solves the transposed system on the factors of each frequency, which QRfactorization() does not provide; leave `factorization` to its default or pass KLUfactorization() or LUfactorization()."))
+        throw(ArgumentError(lazy"the sweep runs on the host on the backend $(backend), and CUDSSFactorization factorizes on a device; leave `factorization` to its default or pass a host factorization such as JosephsonCircuits.KLUFactorization()."))
+    factorization isa CUDSSFactorization && !cudssloaded() && throw(ArgumentError(
+        "a CUDSSFactorization sweep needs CUDSS.jl, which is not loaded: load it (`using CUDSS`), or leave `factorization` to its default, the structured factors, which a device sweep takes with CUDA.jl alone."))
+    # a device sweep factorizes with the structured factors or cuDSS; the
+    # host's sparse factorizations run only where the sweep is on the host
+    ondevice = !(backend isa CPU)
+    ondevice && !(factorization isa Union{Nothing,StructuredFactorization,CUDSSFactorization}) && throw(ArgumentError(
+        lazy"the sweep runs on the device backend $(backend), and $(nameof(typeof(factorization)))() does not factorize there; leave `factorization` to its default, the structured factors, pass CUDSSFactorization() with CUDSS.jl loaded, or sweep on the host (`backend = CPU()`)."))
+    factorization isa QRFactorization && throw(ArgumentError(
+        "the sweep solves the transposed system on the factors of each frequency, which JosephsonCircuits.QRFactorization() does not provide; leave `factorization` to its default or pass JosephsonCircuits.KLUFactorization() or JosephsonCircuits.LUFactorization()."))
+    return nothing
+end
+
+# A linearized sweep factorizes in double precision; a factorization
+# asking for another precision is refused rather than ignored.
+function checksweepprecision(factorization)
+    factorization isa Union{CUDSSFactorization,StructuredFactorization} ||
+        return nothing
+    p = factorization.precision
+    name = nameof(typeof(factorization))
+    isnothing(p) || p === Float64 || throw(ArgumentError(
+        lazy"a linearized sweep factorizes in double precision, and a $(name) with `precision` = $(p) is refused; leave `precision` at its default, `nothing`, which is double. A single precision $(name) is a setting of a NewtonKrylov preconditioner."))
     return nothing
 end
 
@@ -461,7 +818,7 @@ end
         Nevaluationharmonics = map(i -> 2i, Npumpharmonics),
         frequencywindow = (0, Inf),
         maxmodulationharmonics = Nmodulationharmonics,
-        iterations = 1000, atol = 1e-8, rtol = 0.0, method = NewtonKrylov(),
+        iterations = 1000, rtol = 1e-8, atol = 0.0, method = DEFAULTMETHOD,
         x0 = nothing, warnnotconverged = true,
         nbatches = Base.Threads.nthreads(),
         returnS = true, returnSnoise = false,
@@ -495,6 +852,8 @@ not the auxiliary variables. The linearized solve throws an
 zero; estimate a direct current limit from a sequence of decreasing
 nonzero frequencies instead.
 
+$(_DOC_STABLELINEARIZATION)
+
 # Arguments
 - `ws`: the signal angular frequency or frequencies in radians per second,
     such as `2*pi*5.0e9` or `2*pi*(4.5:0.001:5.0)*1e9`; a real number or
@@ -504,7 +863,9 @@ nonzero frequencies instead.
     for two, as real numbers or names, as a component value may be,
     which `circuitdefs` defines. The pumps should be non-commensurate; for
     commensurate pumps give the lowest frequency here and add the others to
-    `sources` with a mode index equal to the frequency ratio. The pump
+    `sources` with a mode index equal to the frequency ratio: pumps with
+    two retained modes at the same frequency, of the pump solve or of the
+    linearization, are refused with an `ArgumentError`. The pump
     solution's `S` then drives several port modes at once, so it is not a
     scattering matrix (see [`NonlinearHB`](@ref)); the linearized
     solution's is.
@@ -513,10 +874,11 @@ nonzero frequencies instead.
     frequency, `port` the port number, and `current` the complex current
     amplitude in Amperes; see [`sourcetable`](@ref) for the checks. `[(mode=(1,0), port=1, current=Ip1), (mode=(0,1), port=1,
     current=Ip2)]` applies a source at `1*wp[1] + 0*wp[2]` and one at
-    `0*wp[1] + 1*wp[2]`, both at port 1. A source with `mode = (0,)` and
-    `dc = true` is a direct current bias. A current may be written in
-    terms of parameters, as a component value is, and `circuitdefs` then
-    gives them their values.
+    `0*wp[1] + 1*wp[2]`, both at port 1. A source drives its current into
+    the port's first terminal (see [`Port`](@ref)). A source with
+    `mode = (0,)` and `dc = true` is a direct current bias. A current may
+    be written in terms of parameters, as a component value is, and
+    `circuitdefs` then gives them their values.
 - `Nmodulationharmonics::NTuple{M,Int}`: how many harmonics of each pump to
     retain around the signal in the linearized solve, which sets the
     signal and idler modes.
@@ -570,7 +932,8 @@ nonzero frequencies instead.
     `wp`, on the absolute frequency of the retained pump modes; see
     [`hbnlsolve`](@ref). The signal modes are not windowed.
 - `iterations = 1000`: the maximum number of nonlinear solver iterations
-    before it returns unconverged.
+    before it returns unconverged; for a [`Staged`](@ref) method, those of
+    every solve of its walk together.
 $(_DOC_FTOL)
 $(_DOC_RTOL)
 $(_DOC_METHOD)
@@ -596,30 +959,35 @@ $(_DOC_SENSMODE)
     operating point contribution is identically zero and is skipped.
 $(_DOC_SSENS)
 - `factorization = nothing`: the factorization of the linearized solve at
-    each signal frequency. `nothing` takes the backend's sparse
-    factorization for one tone, [`KLUfactorization`](@ref) on the host and
-    cuDSS ([`CUDSSFactorization`](@ref)) on a device, and for two or more
-    tones [`BlockFactorization`](@ref), the dense node blocks of the
-    multi-tone system with BLAS-3 arithmetic, when its factors fit in half
-    the free memory ([`linearizedfactorization`](@ref)). Any of them can
-    be given explicitly. The block factorization pivots only within its
-    dense blocks and stops at a singular one: chosen by `nothing`, the
-    sweep then runs again on the sparse factorization, and given
-    explicitly it throws. On a device the choice also picks the
-    solver of the batch, cuDSS for a sparse factorization and the batched
-    block factorization for a `BlockFactorization`.
-    [`QRfactorization`](@ref) is refused (see [`hblinsolve`](@ref)). The
-    nonlinear solve's factorization is an option of its `method`.
-    The precision of the linearized solutions is the factorization's:
-    `BlockFactorization(precision = Float32, refine = false)` solves each
-    signal frequency entirely in single precision (see
-    [`BlockFactorization`](@ref)). The nonlinear solve's precision is
+    each signal frequency. `nothing` takes [`StructuredFactorization`](@ref),
+    node blocks which stay diagonal in the modes where only linear
+    components fill them, on the host and on a device at every tone count
+    ([`linearizedfactorization`](@ref)), with as many host batches at once
+    as hold their factors in the free memory less a margin
+    ([`concurrentbatches`](@ref)). It, [`CUDSSFactorization`](@ref) on a
+    device with CUDSS.jl loaded, and [`KLUFactorization`](@ref) or
+    [`LUFactorization`](@ref) on the host can be given explicitly where
+    they run. The structured factorization pivots only within its node
+    blocks: on the host the solves of factors which have grown are checked
+    against the assembled matrix, and at a frequency with a singular block
+    or a solve which fails the check it factorizes the frequency again
+    with a matching and a plan of its own values, and with KLU where those
+    factors fail too; on a device every solve is refined once and its
+    backward error measured, and a frequency which misses the tolerance is
+    factorized again with a matching of its own values, and by cuDSS's
+    where those factors still miss it and CUDSS.jl is loaded (see
+    [`hblinsolve`](@ref)).
+    [`QRFactorization`](@ref) is refused (see [`hblinsolve`](@ref)). The
+    nonlinear solve's factorization is an option of its `method`. The
+    linearized sweep factorizes in double precision: a
+    `CUDSSFactorization` or `StructuredFactorization` with another
+    `precision` is refused. The nonlinear solve's precision is
     `NewtonKrylov(precision = ...)`.
 - `backend = CPU()`: the KernelAbstractions backend both solves run on. The
     nonlinear solve assembles, factorizes and iterates there; the
     linearized sweep solves batches of signal frequencies there and falls
     back to the host for what it cannot serve (see [`hblinsolve`](@ref)).
-- `ftol`: deprecated, read as `atol` with a warning.
+- `ftol`: deprecated, read as `rtol` with a warning.
 - `switchofflinesearchtol`, `alphamin`: deprecated and ignored with a
     warning.
 - `symfreqvar = nothing`: deprecated, the parameter a frequency dependent
@@ -679,9 +1047,9 @@ function hbsolve(ws::Vector{Float64}, wp::NTuple{N,Float64},
     maxpumpharmonics = nothing,
     frequencywindow = (0, Inf),
     maxmodulationharmonics::NTuple{M,Number} = Nmodulationharmonics,
-    iterations = 1000, atol = 1e-8, rtol = 0.0, ftol = nothing,
+    iterations = 1000, rtol = 1e-8, atol = 0.0, ftol = nothing,
     switchofflinesearchtol = nothing, alphamin = nothing,
-    method::AbstractHBNonlinearSolver = NewtonKrylov(), x0 = nothing,
+    method::AbstractHBNonlinearSolver = DEFAULTMETHOD, x0 = nothing,
     warnnotconverged::Bool = true, nbatches = Base.Threads.nthreads(),
     returnS::Bool = true, returnSnoise::Bool = false,
     returnQE::Bool = true, returnCM::Bool = true, returnnodeflux::Bool = false,
@@ -722,8 +1090,8 @@ function hbsolve(ws::Vector{Float64}, wp::NTuple{N,Float64},
         returnSsensitivity)
 
     # the deprecated keywords join them whichever method solves the pump,
-    # and `ftol` is read as `atol`
-    atol = deprecatedsolverkeywords(deprecations, atol; ftol,
+    # and `ftol` is read as `rtol`
+    rtol = deprecatedsolverkeywords(deprecations, rtol; ftol,
         switchofflinesearchtol, alphamin, maxpumpharmonics)
     removedimpedancekeywords(deprecations; returnZ, returnZadjoint,
         returnZsensitivity, returnZsensitivityadjoint)
@@ -740,7 +1108,12 @@ function hbsolve(ws::Vector{Float64}, wp::NTuple{N,Float64},
 
     Nmodes = length(freq.modes)
 
-    # the matrices at the pump mode count
+    # the matrices at the pump mode count, whose type depends on the values
+    # of the definitions. The pump solve takes them, and the sweep its
+    # result, through `invokelatest`, a barrier inference does not cross: a
+    # plain call is also inferred for the abstract signature (one method
+    # matches), the whole solve and each method's path of an instance which
+    # never runs
     nm = numericmatrices(psc, circuitdefs; Nmodes = Nmodes)
 
     # whether a sensitivity is taken through the shift of the operating
@@ -756,26 +1129,35 @@ function hbsolve(ws::Vector{Float64}, wp::NTuple{N,Float64},
     # manages its own warm starts; every other method solves the system
     # assembled above.
     # `factorization` is the linearized solve's; the nonlinear solve's is
-    # an option of its method
-    nonlinear = if method isa Staged
-        stagedhbnlsolve(method, wp, Npumpharmonics, sources, psc,
-            circuitdefs;
-            iterations = iterations, atol = atol,
-            Nevaluationharmonics = Nevaluationharmonics,
-            maxintermodorder = maxpumpintermodorder,
-            frequencywindow = frequencywindow,
-            dc = dc, odd = fourwavemixing, even = threewavemixing,
-            keyedarrays = keyedarrays, sensitivitynames = sensitivitynames,
-            returnoperatingpoint = throughoperatingpoint,
-            backend = backend, warnnotconverged = warnnotconverged)
-    else
-        hbnlsolve(wp, sources, freq, indices, psc, nm;
-            iterations = iterations, x0 = initialguess(x0), atol = atol,
-            rtol = rtol, method = method,
-            keyedarrays = keyedarrays,
-            sensitivitynames = sensitivitynames,
-            returnoperatingpoint = throughoperatingpoint,
-            backend = backend, warnnotconverged = warnnotconverged)
+    # an option of its method. A `Fallback` with a `Staged` method runs
+    # each of its methods so, the `Staged` one cold. `psc` is bound anew,
+    # so that the closure captures no variable this function assigns twice
+    nonlinear = let psc = psc
+        pumpsolve(m, n) = if m isa Staged
+            stagedhbnlsolve(m, wp, Npumpharmonics, sources, psc,
+                circuitdefs;
+                iterations = n, rtol = rtol, atol = atol,
+                Nevaluationharmonics = Nevaluationharmonics,
+                maxintermodorder = maxpumpintermodorder,
+                frequencywindow = frequencywindow,
+                dc = dc, odd = fourwavemixing, even = threewavemixing,
+                keyedarrays = keyedarrays, sensitivitynames = sensitivitynames,
+                returnoperatingpoint = throughoperatingpoint,
+                backend = backend, warnnotconverged = warnnotconverged)
+        else
+            Base.invokelatest(solvemethod, wp, sources, freq, indices, psc, nm;
+                iterations = n, x0 = initialguess(x0), atol = atol,
+                rtol = rtol, method = m,
+                keyedarrays = keyedarrays,
+                sensitivitynames = sensitivitynames,
+                returnoperatingpoint = throughoperatingpoint,
+                backend = backend, warnnotconverged = warnnotconverged)
+        end
+        # the attempts the caller's method runs (`withfallback`)
+        attempts = withfallback(method)
+        attempts isa Fallback && hasstaged(attempts) ?
+            fallbacksolve(pumpsolve, attempts, iterations) :
+            pumpsolve(attempts, iterations)
     end
 
     # The derivative of the harmonic balance residual with respect to each
@@ -818,7 +1200,7 @@ function hbsolve(ws::Vector{Float64}, wp::NTuple{N,Float64},
     # The linearized solve. The component values were resolved for the
     # nonlinear solve, so the signal side matrices are built from `nm.vvn`
     # rather than resolving the values again at the signal mode count.
-    linearized = hblinsolve(ws, psc, nm.vvn, signalfreq;
+    linearized = Base.invokelatest(hblinsolve, ws, psc, nm.vvn, signalfreq;
         nonlinear = nonlinear, nbatches = nbatches,
         returnS = returnS, returnSnoise = returnSnoise, returnQE = returnQE,
         returnCM = returnCM, returnnodeflux = returnnodeflux,

@@ -309,19 +309,125 @@ using Test
             (:p2, 2, 0, Port(2))]); keyedarrays = false).S
         yseries = file("y2.s2p", v2("Y", 50, ["0.01 0.0 -0.01 0.0 -0.01 0.0 0.01 0.0"]))
         @test series(ScatteringParameters(yseries)) ≈ series(Resistor(100.0)) atol = 1e-12
-        # an open circuit written as an admittance reflects everything, and
-        # hybrid parameters, which mix units, are refused
+        # an open circuit written as an admittance reflects everything
         dopen = zeros(ComplexF64, 1, 1, 1)
         JosephsonCircuits.evaluatescattering!(dopen, ScatteringParameters(
             file("open.s1p", "# GHz Y RI R 50\n1.0 0.0 0.0\n2.0 0.0 0.0\n")), [wt])
         @test dopen[1, 1, 1] ≈ 1
-        @test_throws ArgumentError ScatteringParameters(file("h.s2p",
-            "# GHz H RI R 50\n1.0 0 0 1 0 -1 0 0 0\n2.0 0 0 1 0 -1 0 0 0\n"))
-        # and a version 1 file of Y or Z parameters in dB, which the
-        # loader scales wrongly, is refused rather than read as another
-        # load: z = 2 is 6.02 dB
-        @test_throws ArgumentError ScatteringParameters(file("zdb.s1p",
-            "# GHz Z DB R 50\n1.0 6.020599913 0.0\n2.0 6.020599913 0.0\n"))
+        # data whose conversion is singular at a frequency, an impedance or
+        # admittance of minus the reference, or such a hybrid two port, are
+        # refused naming the file and the frequency
+        for (name, text) in (("zpole.s1p", "# GHz Z RI R 1\n1 3 0\n2 -1 0\n"),
+                ("ypole.s1p", "# GHz Y RI R 1\n1 3 0\n2 -1 0\n"),
+                ("hpole.s2p", "# GHz H RI R 1\n1 3 0 0 0 0 0 1 0\n2 -1 0 0 0 0 0 1 0\n"))
+            path = file(name, text)
+            err = try
+                ScatteringParameters(path)
+            catch e
+                e
+            end
+            @test err isa ArgumentError
+            @test occursin(path, sprint(showerror, err)) &&
+                occursin("frequency 2", sprint(showerror, err))
+        end
+        # the hybrid parameters of a two port reproduce their circuits: H
+        # = [R1 1; -1 1/R2] of a series R1 = 30 then a shunt R2 = 120, and
+        # G = [1/R1 -1; 1 R2] of a shunt R1 then a series R2, stated in
+        # version 2 and normalized to R 50 in version 1 (h11 = R1/50, h22 =
+        # 50/R2, g11 = 50/R1, g22 = R2/50, the ratios as they are, in the
+        # order 21_12), and version 1 Y and Z data in dB (z = 2 is 6.02
+        # dB), read as the specification states them.
+        circuit(entries...) = hblinsolve([wt], Circuit(Any[entries...]); keyedarrays = false).S
+        ports(n) = ((Symbol(:p, i), i, 0, Port(i)) for i in 1:n)
+        hseries = circuit(ports(2)..., (:r1, 1, 2, Resistor(30.0)), (:r2, 2, 0, Resistor(120.0)))
+        gseries = circuit(ports(2)..., (:r1, 1, 0, Resistor(30.0)), (:r2, 1, 2, Resistor(120.0)))
+        version2(p, v) = "[Version] 2.0\n# GHz $(p) RI R 50\n[Number of Ports] 2\n[Two-Port Data Order] 12_21\n" *
+            "[Number of Frequencies] 2\n[Network Data]\n" * join("$(f) " * join(("$(x) 0" for x in v), " ") * "\n" for f in (1.0, 2.0)) *
+            "[End]\n"
+        version1(p, v) = "# GHz $(p) RI R 50\n" * join("$(f) " * join(("$(x) 0" for x in v), " ") * "\n" for f in (1.0, 2.0))
+        twoport(text) = circuit(ports(2)..., (:x, 1, 2, ScatteringParameters(file("hybrid.ts", text))))
+        @test twoport(version2("H", [30, 1, -1, 1/120])) ≈ hseries atol = 1e-12
+        @test twoport(version2("G", [1/30, -1, 1, 120])) ≈ gseries atol = 1e-12
+        h1 = version1("H", [30/50, -1, 1, 50/120])
+        g1 = version1("G", [50/30, 1, -1, 120/50])
+        @test twoport(h1) ≈ hseries atol = 1e-12
+        @test twoport(g1) ≈ gseries atol = 1e-12
+        zdb = "# GHz Z DB R 50\n" * join("$(f) $(20log10(2)) 0.0\n" for f in (1.0, 2.0))
+        ydb = "# GHz Y DB R 50\n" * join("$(f) $(20log10(0.5)) 0.0\n" for f in (1.0, 2.0))
+        for text in (zdb, ydb)
+            @test loaded((:x, 1, ScatteringParameters(file("db.s1p", text)))) ≈
+                loaded((:x, 1, 0, Resistor(100.0))) atol = 1e-12
+        end
+        # mixed-mode data are converted to single-ended data (Touchstone
+        # 2.0, Appendix A), and each file reproduces its circuit: a series
+        # 150 ohm resistor as mixed-mode S (Sdd = (R - 2r0)/(R + 2r0), Scc =
+        # 1); the same with a 75 ohm shunt at a single-ended port between
+        # the modes, as mixed-mode Y (Ydd = 1/R, Y33 = 1/75, Ycc = 0); and
+        # shunts of 30 and 120 ohms as mixed-mode Z with port 1 the
+        # reference (Zdd = 150, Zcc = 37.5, Zdc = Zcd = (120 - 30)/2)
+        mixed(param, order, ref, values) = "[Version] 2.0\n# GHz $(param) RI R 50\n" *
+            "[Number of Ports] $(length(order))\n" *
+            (length(order) == 2 ? "[Two-Port Data Order] 12_21\n" : "") *
+            "[Number of Frequencies] 2\n[Reference] $(ref)\n" *
+            "[Mixed-Mode Order] $(join(order, " "))\n[Network Data]\n" *
+            join("$(f) " * join(("$(x) 0" for x in values), " ") * "\n" for f in (1.0, 2.0)) * "[End]\n"
+        smixed = file("smixed.ts", mixed("S", ["D1,2", "C1,2"], "50 50", [0.2, 0, 0, 1]))
+        @test circuit(ports(2)..., (:x, 1, 2, ScatteringParameters(smixed))) ≈
+            circuit(ports(2)..., (:x, 1, 2, Resistor(150.0))) atol = 1e-12
+        ymixed = file("ymixed.ts", mixed("Y", ["D1,2", "S3", "C1,2"], "50 50 50",
+            [1/150, 0, 0, 0, 1/75, 0, 0, 0, 0]))
+        @test circuit(ports(3)..., (:x, 1, 2, 3, ScatteringParameters(ymixed))) ≈
+            circuit(ports(3)..., (:x, 1, 2, Resistor(150.0)), (:y, 3, 0, Resistor(75.0))) atol = 1e-12
+        zmixed = file("zmixed.ts", mixed("Z", ["D2,1", "C2,1"], "50 50", [150, 45, 45, 37.5]))
+        @test circuit(ports(2)..., (:x, 1, 2, ScatteringParameters(zmixed))) ≈
+            circuit(ports(2)..., (:x, 1, 0, Resistor(30.0)), (:y, 2, 0, Resistor(120.0))) atol = 1e-12
+        # values at the edge of double precision: a frequency whose angular
+        # frequency overflows, and mixed-mode data whose single-ended
+        # conversion overflows, are errors which name the file
+        refusal(p) = try
+                ScatteringParameters(p); nothing
+            catch err
+                err
+            end
+        for p in (file("wide.s1p", "# Hz S RI R 50\n1 0.5 0\n1e308 0.5 0\n"),
+                file("huge.ts", mixed("S", ["D1,2", "C1,2"], "50 50", fill(1.5e308, 4))))
+            err = refusal(p)
+            @test err isa ArgumentError && occursin(p, sprint(showerror, err))
+        end
+        # a pair of unequal reference impedances, and an order that does
+        # not name each port once, are refused: by the conversion, and in a
+        # file by the reader or by the conversion, either way as an
+        # argument error which names the file
+        for (order, ref, parsed) in [(["D1,2", "C1,2"], "50 75", [('D', [1, 2]), ('C', [1, 2])]),
+                (["D1,2", "S2"], "50 50", [('D', [1, 2]), ('S', [2])])]
+            p = file("refused.ts", mixed("S", order, ref, [0.2, 0, 0, 1]))
+            err = refusal(p)
+            @test err isa ArgumentError && occursin(p, sprint(showerror, err))
+            @test_throws ArgumentError JosephsonCircuits.mixedmodetosingleended!(
+                reshape(ComplexF64[0.2, 0, 0, 1], 2, 2, 1), "s", parsed,
+                parse.(Float64, split(ref)), "data")
+        end
+        # a count the reader cannot parse, or which overflows, is refused
+        # naming the file as well
+        for count in ("x", "99999999999999999999")
+            p = file("count.s1p", "[Version] 2.0\n# GHz S RI R 50\n[Number of Ports] $(count)\n")
+            err = refusal(p)
+            @test err isa ArgumentError && occursin(p, sprint(showerror, err))
+        end
+        # nonsymmetric data of five ports, two pairs in reverse order about
+        # a single-ended port, from mixed modes formed by their definitions:
+        # voltages `Tv V`, currents `inv(Tv') I` and waves `Tw a`, whose D
+        # and C rows have unit norm
+        order = [('D', [4, 3]), ('S', [5]), ('C', [2, 1]), ('D', [2, 1]), ('C', [4, 3])]
+        Tv = [0 0 -1 1 0; 0 0 0 0 1; 0.5 0.5 0 0 0; -1 1 0 0 0; 0 0 0.5 0.5 0]
+        Ti = inv(transpose(Tv))
+        Tw = Diagonal([1/sqrt(2), 1, sqrt(2), 1/sqrt(2), sqrt(2)]) * Tv
+        single = [complex(i + 2j, i*j - 3) for i in 1:5, j in 1:5]
+        for (p, mm) in (("s", Tw * single / Tw), ("y", Ti * single / Tv), ("z", Tv * single / Ti))
+            N = reshape(mm, 5, 5, 1)
+            JosephsonCircuits.mixedmodetosingleended!(N, p, order, [50.0, 50, 75, 75, 60], "data")
+            @test N[:, :, 1] ≈ single rtol = 1e-14
+        end
     end
 
     @testset "one contract for a block's data" begin
@@ -383,7 +489,8 @@ using Test
         turn(w) = [cis(w*(taus[p] - taus[q])) for p in 1:2, q in 1:2]
         rotated = ScatteringParameters(S; noise = NoiseCovariance(
             JC.RotatedMatrixProvider(JC.ConstantMatrixProvider(K/2 .* conj.(turn(wq))), taus)))
-        @test JC.quantumnoisemargin(K/2 .* conj.(turn(wq)), S) < -0.1
+        Vq = K/2 .* conj.(turn(wq))
+        @test JC.commutationmargin(Vq, K, JC.commutationscales!(zeros(2), Vq, S)) < -0.1
         @test abs(hblinsolve([wq], two(rotated); keyedarrays = false, returnCM = true).CM[1, 1]) ≈ 1 atol = 1e-8
         @test_throws ArgumentError hblinsolve([2wq], two(rotated); keyedarrays = false, returnCnoise = true)
         # a stated zero frequency matrix is held square, finite and real

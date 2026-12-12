@@ -179,23 +179,18 @@ function cubic_trial_step(α0, α1, ϕ0, ϕα0, ϕα1, dϕ0dα, ls::Backtracking
 end
 
 """
-    linesearchtrialpoint!(xcandidate, x, α, deltax, beta, correction)
+    linesearchtrialpoint!(xcandidate, x, α, deltax)
 
-Overwrite `xcandidate` with the line search trial points on the curvilinear
-path: `xcandidate = x + α*deltax - beta*α²*correction`, or the straight path
-`x + α*deltax` when `correction == nothing` or `beta == 0`. Overwrites and
-returns `xcandidate`.
+Overwrite `xcandidate` with the line search trial point
+`x + α*deltax`, and return it.
 """
 function linesearchtrialpoint!(xcandidate::AbstractVector, x::AbstractVector,
-    α::Real, deltax::AbstractVector, beta::Real,
-    correction::Union{Nothing, AbstractVector})
+    α::Real, deltax::AbstractVector)
     if iszero(α)
         # if α is zero just copy `x` into `xcandidate`.
         copyto!(xcandidate, x)
-    elseif isnothing(correction) || iszero(beta)
-        @. xcandidate = x + α*deltax
     else
-        @. xcandidate = x + α*deltax - (beta*α*α)*correction
+        @. xcandidate = x + α*deltax
     end
     return xcandidate
 end
@@ -210,7 +205,7 @@ complex vectors.
 merit(F::AbstractVector) = real(dot(F, F)/2)
 
 """
-    linesearchevaluate!(f!, F, xcandidate, x, α, deltax, beta, correction)
+    linesearchevaluate!(f!, F, xcandidate, x, α, deltax)
 
 Evaluate the line search merit function at the trial step `α`: generate the
 trial point with [`linesearchtrialpoint!`](@ref), evaluate the residual there
@@ -219,44 +214,30 @@ and `F` contain the trial point and its residual when this function finishes.
 """
 function linesearchevaluate!(f!, F::AbstractVector,
     xcandidate::AbstractVector, x::AbstractVector, α::Real,
-    deltax::AbstractVector, beta::Real,
-    correction::Union{Nothing, AbstractVector})
-    linesearchtrialpoint!(xcandidate, x, α, deltax, beta, correction)
+    deltax::AbstractVector)
+    linesearchtrialpoint!(xcandidate, x, α, deltax)
     f!(F, xcandidate)
     return merit(F)
 end
 
 """
     backtracking_linesearch!(f!, F, xcandidate, x0, deltax, ϕ0, dϕ0dα;
-        ls = Backtracking(), correction = nothing, beta = 1.0,
-        Fbest = copy(F), ϕfullstep = nothing)
+        ls = Backtracking(), Fbest = copy(F), r = nothing)
 
-Backtracking line search on the curvilinear trial path:
-
-    `x(α) = x0 + α*deltax - beta*α²*correction`
-
-with objective `ϕ(α) = 0.5*||F(x(α))||²`, following Nocedal & Wright section
-3.5 with the addition of a curvilinear path. The `α²` term is a correction
-to the approximate Jacobian, which improves convergence on strongly driven
-three wave mixing problems. Its `α²` scaling makes it vanish at `α = 0` with
-its derivative, so it changes neither the merit function nor its slope at
-the starting point, and the Armijo condition is that of the straight path.
-`correction` is the Anderson acceleration (Anderson mixing) correction of
-[`nlsolve!`](@ref). When `correction == nothing` or `beta == 0` the path is
-the straight path `x + α*deltax`.
+Backtracking line search on the trial path `x(α) = x0 + α*deltax`, with
+objective `ϕ(α) = 0.5*||F(x(α))||²`, following Nocedal & Wright section
+3.5.
 
 `F` holds the residual at `x0`, from which `ϕ0` was computed, and `Fbest`
 is scratch: the search keeps there the residual of its best trial,
 starting from the residual at `x0`, and restores it into `F` when it ends
-without an accepted step. When `ϕfullstep` is given, `F` and `xcandidate`
-hold the full step instead, and `Fbest` must hold the residual at `x0`.
+without an accepted step.
 
 [`quadratic_trial_step`](@ref) performs a quadratic interpolation on the
 full-step data to estimate the trial step `α` at which the minimum of the
 merit function occurs. The full step data consists of the merit function value
 `ϕ0` and derivative `dϕ0dα` at the starting point `α=0` and the merit function
-value `ϕfullstep` at the full step `α=1`, evaluated first when the caller
-does not provide it. A full step which [`quadratic_trial_step`](@ref)
+value at the full step `α=1`, evaluated first. A full step which [`quadratic_trial_step`](@ref)
 returns as `measured` has passed the Armijo sufficient-decrease condition
 `ϕα <= ϕ0 + c1*α*dϕ0dα` and is returned.
 
@@ -265,10 +246,14 @@ Otherwise trial evaluations alternate with the cubic fits of
 returned, or `maxbacktracks` trials have been made, when the best of them
 is.
 The Armijo constant `c1`, the safeguards of the fits, the trial budget
-`maxbacktracks` and whether the fits are made at all are the fields of
-`ls`, a [`Backtracking`](@ref). Without interpolation neither fit is made:
-the first backtrack is to `α = 1/2` and every later one multiplies `α` by
-`safeguardhigh`, with the Armijo test at each trial.
+`maxbacktracks`, whether the fits are made at all and what the first one
+fits (`ls.model`, with `r` the linear solve's residual `F + J deltax` of
+an inexact step, `nothing` for an exact one; see
+[`residualmodeltrial`](@ref), and [`rescaletrial`](@ref), which takes
+the same `r`) are the fields of `ls`, a
+[`Backtracking`](@ref). Without interpolation neither fit is made:
+the first backtrack is to `α = 1/2`, and every later one
+multiplies `α` by `safeguardhigh`, with the Armijo test at each trial.
 
 This function always leaves `xcandidate == x(α)` and `F` holds the residual
 there (for `α == 0` that is the residual at `x0`).
@@ -278,7 +263,12 @@ Returns `(α, ϕα, accepted, backtracks)`:
   `ϕα <= ϕ0 + c1*α*dϕ0dα`, and `ϕα` is its measured objective value.
 - `accepted == false`: maxbacktracks was reached. `α` is the best
   (lowest measured ϕ) trial found, which may still be a useful step; if no
-  trial produced any decrease at all, `α == 0` and `ϕα == ϕ0`.
+  trial produced any decrease at all, `α == 0` and `ϕα == ϕ0`. With
+  `ls.rescale` such a search makes one more trial first, strictly between
+  zero and its shortest ([`rescaletrial`](@ref)), unless that trial
+  leaves the iterate unchanged at its precision, and returns it with
+  `accepted == false` when it decreases the merit, whether or not it
+  meets the Armijo condition.
 - `backtracks` counts the trial evaluations after the full step, so the
   total number of `f!` residual evaluations is exactly `backtracks + 1`:
   the failure path restores the best trial's residual from a copy saved
@@ -288,34 +278,20 @@ Returns `(α, ϕα, accepted, backtracks)`:
 function backtracking_linesearch!(f!, F::AbstractVector,
     xcandidate::AbstractVector, x0::AbstractVector, deltax::AbstractVector,
     ϕ0::Real, dϕ0dα::Real; ls::Backtracking = Backtracking(),
-    correction::Union{Nothing, AbstractVector} = nothing, beta::Real = 1.0,
-    Fbest::AbstractVector = copy(F),
-    ϕfullstep::Union{Nothing, Real} = nothing)
+    Fbest::AbstractVector = copy(F), r = nothing)
 
-    if !isfinite(beta) || beta < zero(beta)
-        throw(ArgumentError(lazy"`beta` = $(beta) must be finite and nonnegative."))
-    end
     # the settings of the search, validated when `ls` was built
     c1 = ls.c1
     safeguard_high = ls.safeguardhigh
     maxbacktracks = ls.maxbacktracks
     interpolate = ls.interpolate
 
-    # First take a full step, unless the merit function value ϕfullstep is
-    # already provided (with F and xcandidate left at that full step), in
-    # which case the evaluation is not repeated. linesearchevaluate! returns
-    # the merit function value and overwrites F and xcandidate.
-    # quadratic_trial_step will later check the Armijo condition at α = 1.
-    ϕ1 = if isnothing(ϕfullstep)
-        # F holds the residual at x0. save it so the no-decrease
-        # failure path can restore it by copy (a caller passing ϕfullstep
-        # must pre-populate Fbest with the residual at x0 itself)
-        copyto!(Fbest, F)
-        linesearchevaluate!(f!, F, xcandidate, x0, one(ϕ0), deltax, beta,
-            correction)
-    else
-        ϕfullstep
-    end
+    # First take a full step. linesearchevaluate! returns the merit
+    # function value and overwrites F and xcandidate. quadratic_trial_step
+    # will later check the Armijo condition at α = 1. F holds the residual
+    # at x0; save it so the no-decrease failure path can restore it by copy
+    copyto!(Fbest, F)
+    ϕ1 = linesearchevaluate!(f!, F, xcandidate, x0, one(ϕ0), deltax)
 
     # the quadratic fit through the full step proposes the first trial, and
     # an accepted full step returns at once; otherwise the cubic fit
@@ -325,7 +301,15 @@ function backtracking_linesearch!(f!, F::AbstractVector,
     # with nothing measured in between, which is what halving avoids for a
     # caller whose trials are cheap next to the direction they test.
     α, ϕpred, accepted = if interpolate
-        quadratic_trial_step(ϕ0, ϕ1, dϕ0dα, ls)
+        q = quadratic_trial_step(ϕ0, ϕ1, dϕ0dα, ls)
+        # the residual model's fit only where a backtrack can try it
+        if ls.model !== :merit && !q[3] && isfinite(ϕ1) && maxbacktracks > 0
+            # Fbest holds the residual at x0 and F the one at the full step
+            αr, ϕr = residualmodeltrial(Fbest, F, r, ϕ0, ϕ1, ls)
+            (oftype(q[1], αr), oftype(q[2], ϕr), false)
+        else
+            q
+        end
     else
         armijo = isfinite(ϕ1) && ϕ1 <= muladd(c1, dϕ0dα, ϕ0)
         (armijo ? one(ϕ0) : one(ϕ0)/2, ϕ1, armijo)
@@ -352,8 +336,7 @@ function backtracking_linesearch!(f!, F::AbstractVector,
     while backtracks < maxbacktracks
         backtracks += 1
         # evaluate the merit function for the proposed trial step
-        ϕα = linesearchevaluate!(f!, F, xcandidate, x0, α, deltax, beta,
-            correction)
+        ϕα = linesearchevaluate!(f!, F, xcandidate, x0, α, deltax)
         αeval = α
         if isfinite(ϕα) && ϕα < bestϕ
             bestα, bestϕ = α, ϕα
@@ -388,13 +371,184 @@ function backtracking_linesearch!(f!, F::AbstractVector,
         α = αnext
     end
 
+    # no trial decreased the merit, so the decrease a descent direction
+    # has near zero lies below every scale the search reached: `rescale`
+    # takes one recovery there, from the quadratic residual model at the
+    # shortest trial, which F holds when it was the last
+    if ls.rescale && iszero(bestα) && isfinite(ϕprev) && αprev == αeval &&
+            αeval < 1
+        # Fbest holds the residual at x0, no trial having been better
+        αs = oftype(αeval, rescaletrial(Fbest, F, r, Float64(αeval),
+            ls.safeguardhigh))
+        linesearchtrialpoint!(xcandidate, x0, αs, deltax)
+        # the trial lies strictly inside the range no trial reached,
+        # `(0, αeval)`, and one which leaves the iterate unchanged at its
+        # precision is no step: neither is evaluated
+        if zero(αs) < αs < αeval && xcandidate != x0
+            backtracks += 1
+            f!(F, xcandidate)
+            ϕα = merit(F)
+            # a decrease found below the budget's range is returned as a
+            # step short of the Armijo condition, whatever its decrease,
+            # so that the solvers count it toward their stall
+            # (`maxfailures`): two such steps in a row end the solve
+            if isfinite(ϕα) && ϕα < bestϕ
+                return αs, ϕα, false, backtracks
+            end
+            αeval = αs
+        end
+    end
+
     # with the trials spent the search has failed: the best trial's
     # residual is restored from its saved copy and its trial point
     # recomputed, unless the best trial is the last one evaluated, which F
     # and xcandidate hold already
     if bestα != αeval
         copyto!(F, Fbest)
-        linesearchtrialpoint!(xcandidate, x0, bestα, deltax, beta, correction)
+        linesearchtrialpoint!(xcandidate, x0, bestα, deltax)
     end
     return bestα, bestϕ, false, backtracks
+end
+
+"""
+    residualmodeltrial(F0, F1, r, ϕ0, ϕ1, ls)
+
+The first backtrack of the residual model of [`Backtracking`](@ref)
+(`ls.model = :residual`): the residual along the step modelled as
+`F(α) = (1 - α) F0 + α r + α³ w`, `w = F1 - r`, which matches the residual at both ends and its slope
+`J d = r - F0` at zero; `r = nothing` is an exact step, `r = 0`. `ϕ0` and
+`ϕ1` are the merits at the ends. Returns the minimizer of the model's
+merit over `(0, 1)`, or the full step when it has none there, clamped to
+the safeguards, and the model's merit there ([`meritpolymin`](@ref)).
+The inner products are taken in units of a power of two near the larger
+merit, an exact rescaling, so that the trial is the same under any common
+scale of the residuals at which the merits are finite.
+"""
+function residualmodeltrial(F0, F1, r, ϕ0, ϕ1, ls::Backtracking)
+    # the inner products in units of a power of two near the larger merit,
+    # which scales them exactly, so that the polynomial's coefficients and
+    # its derivative's cannot overflow where the merits are finite
+    m = max(Float64(ϕ0), Float64(ϕ1))
+    unit = isfinite(m) && m > 0 ? exp2(exponent(m)) : 1.0
+    AA = 2*(Float64(ϕ0)/unit); FF = 2*(Float64(ϕ1)/unit)
+    AF = Float64(real(dot(F0, F1)))/unit
+    aR, RR, RF = isnothing(r) ? (0.0, 0.0, 0.0) :
+        (Float64(real(dot(F0, r)))/unit, Float64(real(dot(r, r)))/unit,
+            Float64(real(dot(r, F1)))/unit)
+    # u = r - F0 and W = F1 - r: the merit is |F0 + α u + α³ W|²/2
+    Au = aR - AA; uu = RR - 2aR + AA
+    AW = AF - aR; uW = RF - RR - AF + aR; WW = FF - 2RF + RR
+    c = zeros(7)
+    c[1] = AA; c[2] = 2Au; c[3] = uu
+    c[4] = 2AW; c[5] = 2uW; c[7] = WW
+    best, _ = meritpolymin(c)
+    α = clamp(best, ls.safeguardlow, ls.safeguardhigh)
+    return α, unit*(evalpoly(α, c)/2)
+end
+
+"""
+    meritpolymin(c)
+
+The minimizer over `(0, 1)` of the polynomial with coefficients `c`
+(constant first), a model's merit along the step, or `1` when it has
+none there below its value at `1`, and the polynomial's value there.
+The critical points are the real eigenvalues of the companion matrix of
+the derivative; an eigenvalue is taken as real when its imaginary part
+is below the square root of the rounding unit of its size.
+"""
+function meritpolymin(c::AbstractVector{Float64})
+    p(α) = evalpoly(α, c)
+    # the derivative, without its leading coefficients at rounding level
+    d = [i*c[i+1] for i in 1:length(c)-1]
+    scale = maximum(abs, d)
+    while length(d) > 1 && abs(d[end]) <= eps()*scale
+        pop!(d)
+    end
+    best, pbest = 1.0, p(1.0)
+    if length(d) > 1
+        n = length(d) - 1
+        C = zeros(n, n)
+        for i in 2:n
+            C[i, i-1] = 1
+        end
+        C[:, n] .= -d[1:n] ./ d[end]
+        for z in eigvals(C)
+            a = real(z)
+            (abs(imag(z)) <= sqrt(eps())*max(abs(a), 1) && 0 < a < 1) ||
+                continue
+            pa = p(a)
+            pa < pbest && ((best, pbest) = (a, pa))
+        end
+    end
+    return best, pbest
+end
+
+"""
+    polymerit(vs, M)
+
+The coefficients, constant first, of `2ϕ(α) = |Σᵢ αⁱ⁻¹ Vᵢ|²`, a residual
+model along the step whose `i`th coefficient vector is
+`Vᵢ = Σⱼ M[i, j] vs[j]`, a combination of the residuals `vs` (`nothing`
+a zero vector), and the unit, a power of two near the largest squared
+norm of `vs`, in which they are taken: an exact rescaling, so that the
+model's minimizer is the same under any common scale of the residuals.
+"""
+function polymerit(vs::Tuple, M::AbstractMatrix{Float64})
+    n = length(vs)
+    G = zeros(n, n)
+    for j in 1:n, i in 1:j
+        (isnothing(vs[i]) || isnothing(vs[j])) && continue
+        G[i, j] = G[j, i] = Float64(real(dot(vs[i], vs[j])))
+    end
+    m = maximum(G[i, i] for i in 1:n)
+    unit = isfinite(m) && m > 0 ? exp2(exponent(m)) : 1.0
+    G ./= unit
+    P = M*G*transpose(M)
+    d = size(M, 1)
+    c = zeros(2d - 1)
+    for j in 1:d, i in 1:d
+        c[i+j-1] += P[i, j]
+    end
+    return c, unit
+end
+
+"""
+    rescaletrial(F0, Fs, r, s, high)
+
+The recovery at another scale of a search with `rescale`
+([`Backtracking`](@ref)): the residual along the step below the shortest
+trial `s`, whose residual is `Fs`, modelled as
+`F(β s) = F0 + β s u + β² w`, `u = r - F0` (`r = nothing` an exact step),
+`w = Fs - F0 - s u`, the quadratic model, which below `s` takes the
+nonlinearity at its largest of the powers from two up and so proposes the
+shorter step. Returns `β s` for the minimizer `β` of the model's merit
+over `(0, 1)`, or `high*s` when it has none there: a step below `s`,
+whose merit the search measures before it takes it.
+"""
+function rescaletrial(F0, Fs, r, s::Float64, high::Float64)
+    M = [1.0 0.0 0.0; -s s 0.0; s - 1 -s 1.0]
+    c, _ = polymerit((F0, r, Fs), M)
+    best, _ = meritpolymin(c)
+    β = best < 1 ? best : high
+    return β*s
+end
+
+# Both HB methods require a finite merit and a finite, negative slope.
+# Their recovery from a direction which fails this test differs.
+descenttrial(ϕ0, slope) = isfinite(ϕ0) && isfinite(slope) && slope < zero(slope)
+
+# the residual alone of `fj!(F, J, x)`, its Jacobian not wanted
+struct ResidualOnly{F} <: Function
+    fj!::F
+end
+(f::ResidualOnly)(r, y) = f.fj!(r, nothing, y)
+
+# The residual-only trial evaluation and its trace are the same for an
+# assembled and an inexact direction. Record a zero step too: the
+# caller decides whether to stop or rebuild and try another direction.
+@inline function newtontrial!(tr, fj!, F, xcandidate, x, deltax, ϕ0, slope, ls, Fbest; r = nothing)
+    trial = backtracking_linesearch!(ResidualOnly(fj!), F, xcandidate, x, deltax, ϕ0, slope; ls, Fbest, r)
+    alpha, _, _, backtracks = trial
+    tracetrial!(tr, alpha, backtracks)
+    return trial
 end

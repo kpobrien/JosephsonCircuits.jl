@@ -42,7 +42,7 @@ Everything a solver asks for is a method on `prob`:
 | `hbd2F!` / `hbd3F!` | exact second and third directional derivatives |
 | `hbdFdp!(out, prob)` | the derivative with respect to the drive |
 | `JacobianOperator(prob, u)` | the Jacobian as a `mul!`-able operator |
-| `preconditioner(prob, u)` | the mode coupling preconditioner |
+| `preconditioner(prob, u; spec)` | the mode coupling preconditioner, the block diagonal by default; `spec` selects another of the family, such as the full Jacobian the solver's default takes for one tone |
 
 The state uses the **equivalent real representation**. The residual
 depends on complex coefficients and their conjugates, so exact derivatives
@@ -98,10 +98,11 @@ handling are untouched.
 
 ## A nonlinear solver
 
-Pass a solver object as `method`. `NewtonKrylov()`, `Newton()` and
-`QuasiNewton()` are the built-ins; `ExternalSolver(f)` takes a root finder
-of your own, which receives the problem and the initial value and returns
-`(u, converged)`.
+Pass a solver object as `method`. `NewtonKrylov()`, `Newton()`,
+`Staged()` and their composition `Fallback(primary, fallback)` are the
+built-ins; `ExternalSolver(f)` takes
+a root finder of your own, which runs on the host, receives the problem
+and the initial value, and returns `(u, converged)`.
 
 This minimal Newton loop uses the `Krylov` and `LinearAlgebra` imports
 above. It has no line search or continuation, so it is an interface
@@ -128,8 +129,9 @@ end
 hbnlsolve(wp, Nharmonics, sources, circuit; method = mysolver)
 ```
 
-`prob.atol` is the tolerance of the solve, which the root is held to
-whatever the solver reports.
+`prob.atol` is the norm of the residual which meets the tolerance of the
+solve at the starting point, which the root is held to whatever the
+solver reports.
 
 To use NonlinearSolve.jl, install and load `SciMLBase` and
 `NonlinearSolve`. Rebuild the same problem with an assembled Jacobian plan

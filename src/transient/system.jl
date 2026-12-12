@@ -156,13 +156,13 @@ end
 The floating subnetworks of a [`TransientProblem`](@ref) which its drives
 feed, judged whenever the drives are evaluated (`checkbalance`): a net
 current into a subnetwork no element connects to ground has no path back.
-`islands` indexes the problem's `floatingcomponents` and `nodes` names
+`islands` indexes the `connected` groups of the problem's `subnetworks` and `nodes` names
 their nodes; `net[k, r]` is the net injection of a unit current of drive
 `k` into island `r`, a column for each island holding the drives which
 feed it, two islands at most for a drive's two terminals, `constant[r]`
 the net constant current into it and `magnitude[r]` the sum of the
-magnitudes that net gathers, and the total may differ from zero by
-`terms` roundings of the magnitudes it sums.
+magnitudes that net gathers, and the total may differ from zero by the
+rounding of a sum of `terms` terms (`isnumericallyzero`).
 """
 struct FloatingBalance
     islands::Vector{Int}
@@ -191,9 +191,18 @@ integrated in time by [`transientsolve`](@ref). Built by
     of the circuit as harmonic balance uses at zero frequency, fixed for
     the problem so that a state is independent of the step: an auxiliary
     current `i` is stored as `Lscale*i/phi0`.
-- `coupledbranches`, `floatingcomponents`, `gaugeindices`: the branches
-    the augmentation promotes, the subnetworks no element connects to
-    ground, whose flux offset is free, and the gauge rows fixing it.
+- `coupledbranches`, `subnetworks`, `gaugeindices`: the branch of each
+    coupled inductor the augmentation promotes, the topology of the
+    circuit ([`Subnetworks`](@ref)), whose `connected` groups no element
+    connects to ground and have a free flux offset, and the gauge rows
+    fixing it.
+- `couplednull`: the null vectors of the inductance matrix of the coupled
+    inductors, the constraints `w' Rc phi = 0` of their perfect
+    couplings, as the orthonormal columns of a sparse matrix over the
+    coupled currents, none without a perfect coupling. The current along
+    such a vector has no
+    constitutive row of its own: it is the multiplier of the constraint,
+    which the node equations determine.
 - `inertialess`: the directions of the state that carry no inertia, one
     set of state indices per subnetwork of the capacitive graph no
     capacitor connects to ground, including every unknown no capacitor
@@ -202,8 +211,7 @@ integrated in time by [`transientsolve`](@ref). Built by
 - `algebraic`: the directions among them that carry no dissipation
     either, one set per subnetwork no capacitor or resistor connects to
     ground, each a union of inertialess ones; along them the equations
-    constrain the flux alone, and the rate is what the constraint
-    differentiated says.
+    constrain the flux alone, and the rate enters no equation.
 - `directions`, `constraints`: the algebraic directions as the columns
     of a sparse matrix over the state, in the order of `algebraic`, and
     the constraints along them as the rows of one over the equations, the
@@ -244,7 +252,8 @@ struct TransientProblem
     Naux::Int
     Lscale::Float64
     coupledbranches::Vector{Int}
-    floatingcomponents::Vector{Vector{Int}}
+    couplednull::SparseMatrixCSC{Float64,Int}
+    subnetworks::Subnetworks
     gaugeindices::Vector{Int}
     inertialess::Vector{Vector{Int}}
     algebraic::Vector{Vector{Int}}
@@ -282,8 +291,8 @@ Base.length(p::TransientProblem) = p.Nnodal + p.Naux
 # field shared, the one place which lists the fields for such a copy.
 function TransientProblem(p::TransientProblem; injection = p.injection, drives = p.drives,
         constantcurrent = p.constantcurrent, balance = p.balance, blocks = p.blocks)
-    return TransientProblem(p.circuit, p.matrices, p.Nnodal, p.Naux, p.Lscale, p.coupledbranches,
-        p.floatingcomponents, p.gaugeindices, p.inertialess, p.algebraic, p.directions, p.constraints,
+    return TransientProblem(p.circuit, p.matrices, p.Nnodal, p.Naux, p.Lscale, p.coupledbranches, p.couplednull,
+        p.subnetworks, p.gaugeindices, p.inertialess, p.algebraic, p.directions, p.constraints,
         injection, drives, constantcurrent, balance, p.ports, p.portpositive, p.portnegative, p.portimpedances,
         p.portconductances, blocks, p.lines, p.relations, p.C, p.G, p.L, p.lineE, p.RJ, p.lmolj)
 end
@@ -307,7 +316,8 @@ end
 
 Compile a circuit for integration in time: the same compiler and
 [`numericmatrices`](@ref) as harmonic balance, at one mode, with the
-mutually coupled inductors promoted to auxiliary branch currents and the
+mutually coupled inductors promoted to their currents as auxiliary
+unknowns and the
 floating inductive subnetworks gauge fixed as [`hbnlsolve`](@ref) does.
 `sources` is a tuple or vector of [`TransientSource`](@ref)s; the
 netlist's constant `CurrentSource` components keep their constant values
@@ -315,17 +325,36 @@ unless a source names them. The circuit may be a typed [`Circuit`](@ref)
 or a compiled circuit.
 
 Supported are real, constant resistors, capacitors, inductors, mutual
-inductors, Josephson junctions and nonlinear inductors with a polynomial
-current-phase relation (see [`PolynomialCPR`](@ref)), current sources and
-ports. Frequency dependent or complex values are rejected, since they
-need a causal realization in time, which a block may carry: a
+inductors, perfect couplings `|k| = 1` included, Josephson junctions and
+nonlinear inductors with a polynomial current-phase relation (see
+[`PolynomialCPR`](@ref)), current sources and ports. A perfect coupling
+makes the inductance matrix of its group of coupled inductors singular
+to its rounding, judged at the tolerance `COUPLEDRANKRTOL`, and
+constrains their fluxes (see [`LobattoIIIA`](@ref)); a start given to
+[`transientstate`](@ref) must meet the constraint, and the current along
+the null vector, which the fluxes leave free, is read at the start where
+a node without capacitance determines it. A group of nodes which
+capacitors tie to each other and none ties to ground has no inertia as
+a whole: the sum of its equations holds no rate, and a start must
+satisfy it. A capacitor to ground, however small, gives the group that
+inertia. A system of the problem at a step, as [`transientsolve`](@ref)
+builds it, refuses a group tied to the rest of the circuit and to ground
+over the step more weakly than the part `STAGERESOLUTION`, the square
+root of the rounding, of the elements among its nodes, since the step's
+equations carry what it moves against as the difference of entries that
+much larger. A DC block far larger than the capacitance behind it is
+such a tie unless a resistance holds the node over the step: 1 uF into a
+node of 10 fF is refused at short steps, where a block that only passes
+the circuit's frequencies, or more capacitance at the node, is not.
+Frequency dependent or complex
+values are rejected, since they need a causal realization in time, which
+a block may carry: a
 [`ScatteringParameters`](@ref) block with a constant real matrix is
 realized as it is, a [`RationalScattering`](@ref) block and a pumped
 block fitted for time with `RationalScattering(block, npoles)` by their
 states, see [`TransientBlock`](@ref), and an ideal
-[`TransmissionLine`](@ref) by its delay, see [`TransientLine`](@ref);
-circuits with blocks or lines step under [`GaussLegendre`](@ref). Any
-other block is rejected.
+[`TransmissionLine`](@ref) by its delay, see [`TransientLine`](@ref).
+Any other block is rejected.
 """
 Base.@nospecializeinfer function transientproblem(circuit::CompilableCircuit,
         circuitdefs::AbstractDict = Dict{Symbol,Any}();
@@ -341,7 +370,6 @@ Base.@nospecializeinfer function transientproblem(circuit::CompilableCircuit,
             lazy"the component $(psc.componentnames[k]) has an infinite value; only a resistor may be an open."))
         vvn[k] = v
     end
-    checkstaticstiffnessvalues(psc.componenttypes, vvn)
     nm = numericmatrices(psc, vvn; Nmodes = 1)
     for (name, A) in (("capacitance", nm.Cnm), ("conductance", nm.Gnm),
             ("inverse inductance", nm.invLnm))
@@ -357,13 +385,16 @@ Base.@nospecializeinfer function transientproblem(circuit::CompilableCircuit,
     end
 
     Nnodal = psc.Nnodes - 1
-    coupledbranches = mnacoupledbranches(nm.Mb)
+    coupledbranches = nm.coupledbranches
     # the auxiliary unknowns: the coupled inductor currents, then the
     # port currents of the scattering blocks
     blocks = transientblocks(psc, Nnodal + length(coupledbranches))
     lines = transientlines(psc)
     Naux = length(coupledbranches) + sum(b -> length(b.signal), blocks; init = 0)
-    floatingcomponents = transientfloatingcomponents(psc, vvn)
+    # the topology, read once: the gauge fixes the flux offset of each
+    # subnetwork no element connects to ground
+    sn = subnetworks(psc, vvn)
+    floatingcomponents = sn.connected.groups
     gaugeindices = calcdcgaugeindices(floatingcomponents, [0.0], 1)
     # the scale of the equations, which no step size enters: the package's
     # at zero frequency, the mean inductance, and for a circuit without
@@ -372,7 +403,7 @@ Base.@nospecializeinfer function transientproblem(circuit::CompilableCircuit,
     Lscale = transientscale(psc, vvn, nm)
     C, G, L, lineE = transientlinearmatrices(nm, coupledbranches, psc.topology.Rbn, gaugeindices, blocks, lines, Lscale, Nnodal, Naux)
     inertialess, algebraic, directions, constraints =
-        transientclassification(psc, vvn, G, L, Nnodal, length(coupledbranches), blocks)
+        transientclassification(sn, G, L, Nnodal, length(coupledbranches), blocks)
     RJ, lmolj = junctionincidence(nm, Naux, Lscale)
 
     # the port terminals and terminations, for the port waves, in the
@@ -388,8 +419,8 @@ Base.@nospecializeinfer function transientproblem(circuit::CompilableCircuit,
 
     drives, injection, constantcurrent, balance = bindsources(psc, vvn, ports, portpositive, portnegative, Nnodal + Naux,
         floatingcomponents, sources)
-    return TransientProblem(psc, nm, Nnodal, Naux, Lscale, coupledbranches,
-        floatingcomponents, gaugeindices, inertialess, algebraic, directions, constraints,
+    return TransientProblem(psc, nm, Nnodal, Naux, Lscale, coupledbranches, couplednull(nm.Lc),
+        sn, gaugeindices, inertialess, algebraic, directions, constraints,
         injection, drives, constantcurrent, balance, ports, portpositive, portnegative, portimpedances, portconductances, blocks, lines,
         calcjunctionrelations(psc.componenttypes, psc.nodeindices,
             psc.junctioncprs, psc.topology.edge2indexdict, nm.Ljb), C, G, L, lineE, RJ, lmolj)
@@ -474,12 +505,12 @@ Base.@nospecializeinfer function bindsources(psc::CompiledCircuit, vvn::Vector, 
             push!(fed, r); push!(constants, net); push!(magnitudes, scale)
         else
             nodes = join(psc.nodenames[island], ", ")
-            abs(net) <= 2length(psc.currentsources)*eps(Float64)*scale || throw(ArgumentError(
+            isnumericallyzero(net, scale, length(psc.currentsources)) || throw(ArgumentError(
                 lazy"the constant current sources drive a net current into the nodes ($(nodes)), which no element connects to ground, so the current has no path back; connect them to ground (a resistor or a capacitor will do)."))
         end
     end
     balance = FloatingBalance(fed, [join(psc.nodenames[floating[r]], ", ") for r in fed],
-        nets[:, fed], constants, magnitudes, 2*(length(psc.currentsources) + length(drives)))
+        nets[:, fed], constants, magnitudes, length(psc.currentsources) + length(drives))
     return drives, injection, constantcurrent, balance
 end
 
@@ -497,7 +528,7 @@ function checkbalance(p::TransientProblem, values::AbstractVector, t)
             net += x
             scale += abs(x)
         end
-        abs(net) <= b.terms*eps(Float64)*scale || throw(ArgumentError(
+        isnumericallyzero(net, scale, b.terms) || throw(ArgumentError(
             lazy"the sources drive a net current of $(net) A into the nodes ($(b.nodes[r])) at t = $(t) s, which no element connects to ground, so the current has no path back; balance the sources, or connect the nodes to ground (a resistor or a capacitor will do)."))
     end
     return nothing
@@ -649,6 +680,122 @@ function transientscale(psc::CompiledCircuit, vvn::Vector, nm::CircuitMatrices)
     return isempty(caps) ? Z0*1e-12 : Z0^2*exp(sum(log, caps)/length(caps))
 end
 
+# the rank tolerance of the rate system, relative to its largest
+# singular value, and the part of its orthonormal null vectors below
+# which an entry is roundoff, which the classification and the rate
+# constraints read the null vectors at, as the rate system formed them
+const RATESYSTEMRTOL = 1e-8
+# the entries of the algebraic directions and constraints, of unit size,
+# and of the products formed from them, below which they are negligible
+const ALGEBRAICDROPTOL = 1e-14
+# The part of a node's diagonal entry in the stage matrix of a step that
+# must remain once the nodes eliminated before it move with it, for the
+# matrix to resolve the node (see `checkstage`): half the digits. The
+# entries of the matrix and the products with them are rounded per unit
+# of the node's whole entry, so that what remains carries the rounding
+# `eps/STAGERESOLUTION`, the other half.
+const STAGERESOLUTION = sqrt(eps(Float64))
+# The rank tolerance of a group of coupled inductors, relative to the
+# largest row sum of its inductance matrix on the unit diagonal scale,
+# `U = D Lc D` with `D = diag(|Lc_ii|^(-1/2))`. A perfect coupling is
+# singular in exact arithmetic only: each entry `K sqrt(|L1 L2|)` and its
+# balancing carry about four roundings, so the matrix formed is `U + E`
+# with `|E| <= 4 eps |U|`, whose smallest singular value is then at most
+# `||E|| <= 4 eps max_i sum_j |U_ij|` whatever the size of the group, and
+# the decomposition that reads it adds a few roundings of that norm more.
+# Sixteen roundings keep a margin of two over both; a coupling closer to
+# one than that, `1 - k` below about `7e-15`, is a leakage inductance
+# below the rounding of the inductances themselves, and is perfect.
+const COUPLEDRANKRTOL = 16*eps(Float64)
+
+# The null vectors of the inductance matrix `Lc` of the coupled inductors,
+# the flux constraints of the perfect couplings, as the orthonormal
+# columns of a sparse matrix over the coupled currents, each within one
+# group of inductors coupled to each other (a connected component of
+# `Lc`), none when every group is regular. Each group is judged on its
+# unit diagonal scale `U` at the tolerance `rtol` times its largest row
+# sum (see `COUPLEDRANKRTOL`): a group whose diagonal dominates its rows
+# by more than that is regular by Gershgorin's theorem, with no
+# factorization; a small group, of at most `maxdense` inductors, is
+# decomposed densely; a larger one by inverse subspace iteration with the
+# sparse LU of `U + tol I`, shifted so that an exactly singular group
+# factorizes, which converges on the null space at the ratio of the
+# tolerance to the next singular value, and whose Ritz values below the
+# tolerance are its null vectors.
+function couplednull(Lc::SparseMatrixCSC; rtol::Real = COUPLEDRANKRTOL, maxdense::Integer = 64,
+        iterations::Integer = 4)
+    nc = size(Lc, 1)
+    dominant(Lc, rtol) && return spzeros(Float64, nc, 0)
+    wr, wc, wv = Int[], Int[], Float64[]
+    nnull = 0
+    for (g, _) in blockcomponents(Lc)
+        isempty(g) && continue
+        d = [1/sqrt(abs(real(Lc[i, i]))) for i in g]
+        U = Diagonal(d)*real.(Lc[g, g])*Diagonal(d)
+        rowsum = vec(sum(abs, U; dims = 2))
+        tol = rtol*maximum(rowsum)
+        # Gershgorin: every eigenvalue of the symmetric `U` lies within
+        # `sum_{j != i} |U_ij|` of a diagonal entry of magnitude one
+        margin = minimum(2 .- rowsum)
+        margin > tol && continue
+        W = if length(g) <= maxdense
+            e = eigen(Symmetric(Matrix(U)))
+            e.vectors[:, abs.(e.values) .<= tol]
+        else
+            nullsubspace(U, tol, iterations)
+        end
+        size(W, 2) == 0 && continue
+        # back to the inductors' scale, `Lc (D W) = D^-1 U W = 0`, and
+        # orthonormal there
+        W = Matrix(qr(Diagonal(d)*W).Q)[:, 1:size(W, 2)]
+        for j in axes(W, 2), (i, c) in enumerate(g)
+            iszero(W[i, j]) || (push!(wr, c); push!(wc, nnull + j); push!(wv, W[i, j]))
+        end
+        nnull += size(W, 2)
+    end
+    return sparse(wr, wc, wv, nc, nnull)
+end
+
+# Whether every group of the symmetric `Lc` is regular by the test
+# `couplednull` makes of each, Gershgorin's on the unit diagonal scale,
+# taken over the whole matrix at once: each row's sum dominated by its
+# diagonal by more than `rtol` times the largest row sum of any group.
+# One pass over the entries, so that the check of a sweep's refill costs
+# no more than the refill where no coupling is near perfect.
+function dominant(Lc::SparseMatrixCSC, rtol::Real)
+    n = size(Lc, 1)
+    d = [1/sqrt(abs(real(Lc[i, i]))) for i in 1:n]
+    rowsum = zeros(n)
+    for j in 1:n, q in nzrange(Lc, j)
+        i = rowvals(Lc)[q]
+        rowsum[i] += abs(d[i]*real(nonzeros(Lc)[q])*d[j])
+    end
+    largest = maximum(rowsum; init = 0.0)
+    return all(r -> 2 - r > rtol*largest, rowsum)
+end
+
+# The null space of the symmetric `U` at the tolerance `tol` by inverse
+# subspace iteration with the LU of `U + tol I`: a block of two columns,
+# doubled while every Ritz value of the block is below the tolerance, so
+# that the block holds one direction more than the null space. The start
+# is deterministic, so that a problem is the same at every build.
+function nullsubspace(U::SparseMatrixCSC, tol::Real, iterations::Integer)
+    n = size(U, 1)
+    F = lu(U + tol*I)
+    p = 2
+    while true
+        p = min(p, n)
+        X = Matrix(qr([cospi(0.618*i*j + 0.25*j) for i in 1:n, j in 1:p]).Q)[:, 1:p]
+        for _ in 1:iterations
+            X = Matrix(qr(F \ X).Q)[:, 1:p]
+        end
+        e = eigen(Symmetric(transpose(X)*(U*X)))
+        small = abs.(e.values) .<= tol
+        (count(small) < p || p == n) && return X*e.vectors[:, small]
+        p *= 2
+    end
+end
+
 # The directions of the state without inertia, and among them those the
 # equations constrain instead of driving. The capacitance matrix is the
 # Laplacian of the capacitive graph, so its left null space is spanned by
@@ -678,10 +825,12 @@ end
 # constraining the flux. Returns the inertialess subnetworks, the
 # supports of the algebraic directions, the directions as the columns of
 # a sparse matrix, and the constraints as its rows over every equation.
-function transientclassification(psc::CompiledCircuit, vvn::Vector, G::SparseMatrixCSC, L::SparseMatrixCSC,
-        Nnodal::Int, Naux::Int, blocks = TransientBlock[])
+# The rate system is decomposed at the tolerance `rtol`, which its null
+# vectors are read at.
+function transientclassification(sn::Subnetworks, G::SparseMatrixCSC, L::SparseMatrixCSC,
+        Nnodal::Int, Naux::Int, blocks = TransientBlock[]; rtol = RATESYSTEMRTOL)
     n = size(G, 1)
-    (; islands, Z0, auxrows, rs) = circuitratesystem(psc, vvn, G, L, blocks)
+    (; islands, Z0, auxrows, rs) = circuitratesystem(sn, G, L, blocks; rtol)
     inertialess = copy(islands)
     for k in 1:Naux
         push!(inertialess, [Nnodal + k])
@@ -698,7 +847,7 @@ function transientclassification(psc::CompiledCircuit, vvn::Vector, G::SparseMat
     # current, which the circuit does not support. A block of the rate
     # system has null vectors of its own (see ratesystem), so its
     # directions are formed within it.
-    # the null vectors are orthonormal, so a part below 1e-8 is roundoff
+    # the null vectors are orthonormal, so a part below `rtol` is roundoff
     vr, vc, vv = Int[], Int[], Float64[]
     d = 0
     for b in rs.blocks
@@ -706,9 +855,9 @@ function transientclassification(psc::CompiledCircuit, vvn::Vector, G::SparseMat
         flux, current = findall(<=(k0), b.cols), findall(>(k0), b.cols)
         Nalpha = b.rightnull[flux, :]
         cu = isempty(current) ? Matrix(1.0I, size(Nalpha, 2), size(Nalpha, 2)) :
-            nullspace(b.rightnull[current, :]; atol = 1e-8)
+            nullspace(b.rightnull[current, :]; atol = rtol)
         V = orthonormalcolumns(Nalpha*cu)
-        rank(Nalpha; atol = 1e-8) == size(V, 2) || throw(ArgumentError(
+        rank(Nalpha; atol = rtol) == size(V, 2) || throw(ArgumentError(
             "a flux direction without capacitance is tied to a scattering block's port current that no equation determines; the circuit is singular in time."))
         for j in axes(V, 2), (i, c) in enumerate(b.cols[flux])
             push!(vr, c); push!(vc, d + j); push!(vv, V[i, j])
@@ -727,7 +876,7 @@ function transientclassification(psc::CompiledCircuit, vvn::Vector, G::SparseMat
     rowst = nullcombinations(rs, islands, auxrows, n)
     leak = sparse(transpose(rowst))*G
     leakt = sparse(transpose(leak))
-    atol = 1e-8*max(norm(G, Inf), floatmin(Float64))
+    atol = rtol*max(norm(G, Inf), floatmin(Float64))
     cr, cc, cv = Int[], Int[], Float64[]
     f = 0
     at = zeros(Int, n)
@@ -748,7 +897,7 @@ function transientclassification(psc::CompiledCircuit, vvn::Vector, G::SparseMat
         "a scattering block ties the rate of a node with capacitance to a constraint on a node without one; that coupling is not supported in time."))
     algebraic = [Int[] for _ in 1:d]
     for j in 1:d, q in nzrange(Valpha, j)
-        abs(nonzeros(Valpha)[q]) > 1e-8 && append!(algebraic[j], islands[rowvals(Valpha)[q]])
+        abs(nonzeros(Valpha)[q]) > rtol && append!(algebraic[j], islands[rowvals(Valpha)[q]])
     end
     foreach(sort!, algebraic)
     # the coupled inductor currents, each its own direction
@@ -764,16 +913,17 @@ end
 # `ratesystem` and `transientclassification`): the capacitor free
 # islands, their indicators `Z0`, the rows of the blocks' port equations
 # `auxrows`, and the system of the islands' rates and the blocks' port
-# currents in the islands' summed rows and the blocks' rows.
-function circuitratesystem(psc::CompiledCircuit, vvn::Vector, G::SparseMatrixCSC,
-        L::SparseMatrixCSC, blocks)
+# currents in the islands' summed rows and the blocks' rows, decomposed at
+# the tolerance `rtol`.
+function circuitratesystem(sn::Subnetworks, G::SparseMatrixCSC,
+        L::SparseMatrixCSC, blocks; rtol = RATESYSTEMRTOL)
     n = size(G, 1)
-    islands = transientsubnetworks(psc, vvn, (:C,))
+    islands = stategroups(sn.capacitive)
     Z0 = sparse(foldl(append!, islands; init = Int[]), [c for (c, z) in enumerate(islands) for _ in z],
         ones(sum(length, islands; init = 0)), n, length(islands))
     auxrows = [b.auxbase + q for b in blocks for q in eachindex(b.signal)]
     Ea = sparse(auxrows, 1:length(auxrows), ones(length(auxrows)), n, length(auxrows))
-    return (; islands, Z0, auxrows, rs = ratesystem(G, L, Z0, Ea))
+    return (; islands, Z0, auxrows, rs = ratesystem(G, L, Z0, Ea; rtol))
 end
 
 # The left null vectors of the rate system `rs` of `circuitratesystem` as
@@ -852,17 +1002,46 @@ end
 # capacitance say, is factorized by sparse QR instead (see RateFactor),
 # whose cost grows with its pattern rather than as the cube of its size,
 # at the same tolerance, the largest singular value bounded there by the
-# norms of its balanced matrix. Returns the blocks, the pseudoinverse and
-# the size of the system.
+# norms of its balanced matrix. The rows `hidden`, over the state and
+# acting on the rates, are appended below the system's own: the hidden
+# constraints `w' Rc v = 0` of the perfect couplings, which no row of an
+# island or a current holds (see `ConstraintProjection`); the system is
+# then rectangular, and its pseudoinverse maps its rows to its columns.
+# The rows `extra`, over the equations, are combinations of them which
+# hold the index three constraints of the perfect couplings, appended to
+# the system's own before the hidden ones.
+# Returns the blocks, the pseudoinverse and the number of rows.
 function ratesystem(G::SparseMatrixCSC, L::SparseMatrixCSC, Z0::SparseMatrixCSC, Ea::SparseMatrixCSC;
-        rtol = 1e-8, maxdense::Integer = 64)
-    Q = sparse(transpose(hcat(Z0, Ea)))
-    K = dropzeros!(hcat(Q*G*Z0, Q*L*Ea))
-    m = size(K, 1)
-    dc = ones(m)
-    for j in 1:m
-        x = maximum(abs, view(nonzeros(K), nzrange(K, j)); init = 0.0)
+        rtol = RATESYSTEMRTOL, maxdense::Integer = 64, hidden::SparseMatrixCSC = spzeros(0, size(G, 1)),
+        extra::SparseMatrixCSC = spzeros(0, size(G, 1)))
+    Q = vcat(sparse(transpose(hcat(Z0, Ea))), extra)
+    own = dropzeros!(hcat(Q*G*Z0, Q*L*Ea))
+    K = size(hidden, 1) > 0 ? dropzeros!(vcat(own, hcat(hidden*Z0, spzeros(size(hidden, 1), size(Ea, 2))))) : own
+    m, nk = size(K)
+    # the columns balanced by the system's own rows: a hidden row, of unit
+    # size on the rates, would otherwise set the scale of a rate column
+    # whose conductance is small in the equations' scale, and hide it
+    m0 = m - size(hidden, 1)
+    dc = ones(nk)
+    for j in 1:nk
+        r = nzrange(K, j)
+        x = maximum((abs(nonzeros(K)[q]) for q in r if rowvals(K)[q] <= m0); init = 0.0)
+        x > 0 || (x = maximum(abs, view(nonzeros(K), r); init = 0.0))
         x > 0 && (dc[j] = 1/x)
+    end
+    # The rate columns a hidden row weighs share one scale, the largest
+    # of their own rows' entries, per set of them the hidden rows join: a
+    # hidden row holds a relation between rates, which a scale of each
+    # column apart would distort, and the rate of a direction with no row
+    # of its own, a node no capacitor or resistor touches, would vanish
+    # beside a rate scaled up by a small conductance.
+    if size(hidden, 1) > 0
+        Kh = sparse(transpose(K[m0 + 1:end, 1:size(Z0, 2)]))
+        for (cols, _) in blockcomponents(Kh)
+            isempty(cols) && continue
+            x = maximum((abs(nonzeros(K)[q]) for j in cols for q in nzrange(K, j) if rowvals(K)[q] <= m0); init = 0.0)
+            x > 0 && (dc[cols] .= 1/x)
+        end
     end
     Kc = K*Diagonal(dc)
     rmax = zeros(m)
@@ -912,7 +1091,7 @@ function ratesystem(G::SparseMatrixCSC, L::SparseMatrixCSC, Z0::SparseMatrixCSC,
                 orthonormalcolumns(dr[R] .* f.U[:, r + 1:end])))
         end
     end
-    return (; blocks, pinv = RatePseudoinverse(sparse(pr, pc, pv, m, m), factors), m)
+    return (; blocks, pinv = RatePseudoinverse(sparse(pr, pc, pv, nk, m), factors), m)
 end
 
 # `theta = P g`, or with `transposed` `theta = P' g`, for the
@@ -1044,44 +1223,60 @@ function orthonormalcolumns(M::AbstractMatrix; rtol = 1e-10)
     return F.U[:, 1:r]
 end
 
-# the branches of the elements of the given types which have a finite
-# nonzero value, and with `blocks` the ports of every scattering block or
-# line, which connect their two terminals as an element does
-function transientedges(psc::CompiledCircuit, vvn::Vector, types;
-        blocks::Bool = false)
-    edges = Tuple{Int,Int}[]
-    for k in eachindex(psc.componenttypes)
-        psc.componenttypes[k] in types || continue
-        v = vvn[k]
-        (v isa Number && isfinite(v) && !iszero(v)) || continue
-        push!(edges, (psc.nodeindices[1, k], psc.nodeindices[2, k]))
+# Refuses a step whose stage matrix does not resolve a group of nodes:
+# one the elements tie to each other more strongly, by `1/rtol`, than
+# anything holds the group as a whole over the step `h`, its capacitance,
+# conductance and stiffness to ground and to the rest of the circuit. The
+# equations of such a group hold what it moves against as the difference
+# of entries that large, of which their rounding leaves less than the part
+# `eps/rtol`, or nothing, or the wrong sign, and a step follows the
+# rounding. `alpha` and `beta` weigh the capacitance and the conductance
+# in the real part of the stage matrix, `alpha C + beta G + L`, as the
+# step holds it, its junctions taken at their inductance. The pivot of a
+# node in the matrix's `L D L'` factorization is what the node keeps with
+# the nodes before it floating and those after it held (see
+# `keptparts`), so a group tied to the rest more weakly than the part `r`
+# of its own ties yields a pivot of no more than that part, whatever the
+# order. A node an auxiliary current reaches is held by that current's
+# row, and is left out as held. A subnetwork no element connects to
+# ground is not such a group: its common flux is the gauge's, so one of
+# its nodes is left out as the reference of the others, the one of the
+# smallest diagonal entry. Were it inside such a group, every node across
+# the group's ties would have a larger entry than it, so those nodes
+# would form such a group too, the reference outside them: the verdict
+# depends on the elements, not on the names of the nodes. The part it
+# needs is half the digits, `STAGERESOLUTION`, since the step's
+# recurrence carries the rounding over many steps.
+function checkstage(p::TransientProblem, h::Real, alpha::Real, beta::Real;
+        rtol::Float64 = STAGERESOLUTION)
+    nn = p.Nnodal
+    nn == 0 && return nothing
+    held = falses(nn)
+    for A in (p.G, p.L), j in nn+1:size(A, 2), q in nzrange(A, j)
+        i = rowvals(A)[q]
+        i <= nn && !iszero(nonzeros(A)[q]) && (held[i] = true)
     end
-    blocks && for cb in psc.scatteringblocks, q in eachindex(cb.signalnodes)
-        push!(edges, (cb.signalnodes[q], cb.refnodes[q]))
+    nodal = 1:nn
+    RJ = p.RJ[:, nodal]
+    M = alpha .* p.C[nodal, nodal] .+ beta .* p.G[nodal, nodal] .+ p.L[nodal, nodal] .+
+        sparse(transpose(RJ))*(Diagonal(abs.(p.lmolj))*RJ)
+    # without the gauge's unit rows
+    for i in p.gaugeindices
+        M[i, i] -= 1
     end
-    return edges
+    d = diag(M)
+    for z in stategroups(p.subnetworks.connected)
+        held[z[argmin(view(d, z))]] = true
+    end
+    free = findall(!, held)
+    kept = keptparts(M[free, free])
+    for (k, i) in enumerate(free)
+        kept[k] > rtol && continue
+        throw(ArgumentError(
+            lazy"the elements tie the node $(p.circuit.nodenames[i + 1]) to the nodes around it so much more strongly than anything holds the group over a step of $(h) s that the step's matrix keeps only the part $(max(kept[k], 0.0)) of what holds it, below the $(rtol) the equations resolve in time; make the strong capacitors smaller (a DC block need only pass the frequencies of the circuit), give the group more capacitance, conductance or inductance to ground or remove the weak elements, join the nodes the strong ones tie, or change the step."))
+    end
+    return nothing
 end
-
-# the subnetworks of the nodes that no element of the given types with a
-# finite nonzero value connects to ground, as sorted lists of state indices
-# in the order of their first node
-function transientsubnetworks(psc::CompiledCircuit, vvn::Vector, types)
-    nodes = nodecomponents(psc.Nnodes, transientedges(psc, vvn, types))
-    return [n .- 1 for n in nodes]
-end
-
-# The floating subnetworks of the circuit in time. Harmonic balance gauge
-# fixes the components of the static flux stiffness graph, whose edges are
-# the inductors and junctions, because at zero frequency a capacitor and a
-# resistor are open and the flux of a node reached through them alone is
-# undetermined. In time that flux is the integral of the node's voltage and
-# is determined; only a subnetwork no element connects to ground has a free
-# flux offset, and it is those the gauge rows fix. The same union-find as
-# `calcstaticfluxcomponents`, over every two terminal element with a finite
-# nonzero value.
-transientfloatingcomponents(psc::CompiledCircuit, vvn::Vector) =
-    nodecomponents(psc.Nnodes,
-        transientedges(psc, vvn, (:C, :R, :L, :Lj); blocks = true))
 
 """
     TransientState
@@ -1127,7 +1322,12 @@ order without ground: the scaled fluxes `flux/phi0`, augmented with the
 auxiliary currents the coupled inductors' constitutive equations imply
 and normalized into the gauge of the floating subnetworks, and the scaled
 flux rates `voltage/phi0` with the auxiliary rates the same equations
-imply. The default is the zero state. [`transientsolve`](@ref) checks
+imply. A perfect coupling, `|k| = 1`, leaves the current along each null
+vector of its inductance matrix free of those equations: it is zero here,
+and [`transientsolve`](@ref) reads it at the start from the node
+equations, with the drive at the start; the voltages of the coupled
+nodes meet the coupling's constraint differentiated, which the check
+holds them to. The default is the zero state. [`transientsolve`](@ref) checks
 that a state satisfies the algebraic equations of the circuit at the
 start; it does not project one that does not. With transmission lines
 the waves leaving the ports of each line come from the port voltages and
@@ -1140,7 +1340,12 @@ window before the end, which is what the lines read after the start, so
 a continuation is the uninterrupted solve to the solver's tolerance at
 the same step and to the interpolation of the history at another, and
 the final states of the rational blocks, which every solve of the
-package's rules keeps whatever it records.
+package's rule keeps whatever it records. The rate along a direction
+with neither capacitance nor conductance, which no equation reads, is
+the exception: the first step after a start or a continuation takes it
+second order, having no last step to read, and the steps after it third
+order (see [`LobattoIIIA`](@ref)). A replay from a checkpoint retraces
+the steps exactly.
 """
 function transientstate(p::TransientProblem; flux = zeros(p.Nnodal), voltage = zeros(p.Nnodal),
         linecurrents = zeros(length(p.lines)))
@@ -1153,13 +1358,13 @@ function transientstate(p::TransientProblem; flux = zeros(p.Nnodal), voltage = z
     # initial guess; the constitutive rows are algebraic, so the auxiliary
     # rates follow the node rates the same way
     xc = complex(x)
-    mnagaugenormalize!(xc, p.floatingcomponents, [0.0], 1)
-    mnainitialauxind!(xc, p.coupledbranches, p.matrices.Lb, p.matrices.Mb,
-        p.circuit.topology.Rbn, 1, p.Nnodal, p.Lscale)
+    mnagaugenormalize!(xc, p.subnetworks.connected.groups, [0.0], 1)
+    mnainitialauxind!(xc, p.coupledbranches, p.matrices.Lc,
+        p.circuit.topology.Rbn, 1, p.Nnodal, p.Lscale; null = p.couplednull)
     vc = complex(v)
-    mnagaugenormalize!(vc, p.floatingcomponents, [0.0], 1)
-    mnainitialauxind!(vc, p.coupledbranches, p.matrices.Lb, p.matrices.Mb,
-        p.circuit.topology.Rbn, 1, p.Nnodal, p.Lscale)
+    mnagaugenormalize!(vc, p.subnetworks.connected.groups, [0.0], 1)
+    mnainitialauxind!(vc, p.coupledbranches, p.matrices.Lc,
+        p.circuit.topology.Rbn, 1, p.Nnodal, p.Lscale; null = p.couplednull)
     xr = real.(xc)
     # the port currents of the blocks from their constitutive rows at the
     # port voltages, where the rows determine them
@@ -1199,19 +1404,12 @@ end
 # The drive of a harmonic balance solution in time, one source for each
 # of its sources: at a nonzero mode of the frequency `f` the current
 # `2 real(current*cis(f t))`, and at the zero mode the current itself.
-# Harmonic balance drives a port along its branch, into the branch's
-# destination whichever order the port's terminals are written in, and
-# the transient into the port's positive terminal, so the current is
-# turned where the two differ.
-function orbitsources(psc::CompiledCircuit, nonlinear::NonlinearHB)
+# Both solvers drive a port into its positive terminal.
+function orbitsources(nonlinear::NonlinearHB)
     w = collect(Float64, nonlinear.w)
-    _, destination = branchendpoints(psc.topology.Rbn, psc.topology.Nbranches)
     return map(nonlinear.sources) do s
-        port = psc.ports[findfirst(q -> q.number == s.port, psc.ports)]
-        b = psc.topology.edge2indexdict[(port.positivenode, port.negativenode)]
-        current = destination[b] == port.positivenode ? s.current : -s.current
-        all(iszero, s.mode) && return TransientSource(s.port, real(current))
-        f = sum(s.mode .* w)
+        all(iszero, s.mode) && return TransientSource(s.port, real(s.current))
+        current, f = s.current, sum(s.mode .* w)
         return TransientSource(s.port, t -> 2real(current*cis(f*t)))
     end
 end
@@ -1301,31 +1499,51 @@ initialblockstates(state::TransientState, p::TransientProblem) = isempty(state.b
 # column carried unchanged, a history at the same step as it is, its
 # earliest column repeated before it begins, and a history at another
 # step read at the columns' times through the same stencil the lines
-# read their history with. Zero for a circuit without lines.
-function initialwaves(state::TransientState, p::TransientProblem, h, npre::Int)
+# read their history with. Zero for a circuit without lines. Linear in
+# the waves, so a perturbation of a state's waves maps the same way.
+initialwaves(state::TransientState, p::TransientProblem, h, npre::Int) = initialwaves(state.waves, state.wavesdt, p, h, npre)
+function initialwaves(w::AbstractMatrix, wavesdt, p::TransientProblem, h, npre::Int)
     nl = 2length(p.lines)
     out = zeros(nl, npre)
-    (nl == 0 || isempty(state.waves)) && return out
-    w = state.waves
+    (nl == 0 || isempty(w)) && return out
     size(w, 1) == nl || throw(DimensionMismatch(lazy"the state needs $(nl) line waves; use transientstate."))
-    nh = size(w, 2)
-    if nh == 1 || state.wavesdt <= 0
-        out .= view(w, :, nh)
-    elseif state.wavesdt == h
+    historyreads((c, k, weight) -> (view(out, :, c) .+= weight .* view(w, :, k)), size(w, 2), wavesdt, h, npre)
+    return out
+end
+
+# the transpose of `initialwaves`: the cotangent of the `nh` columns at
+# the spacing `wavesdt` a state carries from that of the `npre` columns
+# at the step `h` a solve reads, `(port, column)`
+function initialwavescotangent(abar::AbstractMatrix, nh::Int, wavesdt, h, npre::Int)
+    out = zeros(size(abar, 1), nh)
+    (size(abar, 1) == 0 || nh == 0) && return out
+    historyreads((c, k, weight) -> (view(out, :, k) .+= weight .* view(abar, :, c)), nh, wavesdt, h, npre)
+    return out
+end
+
+# The reads `initialwaves` is made of: `read(c, k, weight)` for each
+# column `k` of the `nh` a state carries at the spacing `wavesdt` that
+# column `c` of the `npre` at the step `h` takes with `weight`.
+function historyreads(read, nh::Int, wavesdt, h, npre::Int)
+    if nh == 1 || wavesdt <= 0
         for c in 1:npre
-            out[:, c] .= view(w, :, max(nh - (npre - c), 1))
+            read(c, nh, 1.0)
+        end
+    elseif wavesdt == h
+        for c in 1:npre
+            read(c, max(nh - (npre - c), 1), 1.0)
         end
     else
         weights = zeros(6)
-        tpre = -(nh - 1)*state.wavesdt
+        tpre = -(nh - 1)*wavesdt
         for c in 1:npre
-            first, nst = linestencil!(weights, -(npre - c)*h, tpre, state.wavesdt, nh)
+            first, nst = linestencil!(weights, -(npre - c)*h, tpre, wavesdt, nh)
             for k in 1:nst
-                out[:, c] .+= weights[k] .* view(w, :, first + k)
+                read(c, first + k, weights[k])
             end
         end
     end
-    return out
+    return nothing
 end
 
 # the current each line port forces into its node from the far port's
@@ -1336,41 +1554,80 @@ lineforcing(p::TransientProblem, q) = [2q[k]/sqrt(p.lines[(k + 1) ÷ 2].Z) for k
 # initial waves, which the lines carry unchanged
 arrivingwaves(p::TransientProblem, waves) = [waves[isodd(k) ? k + 1 : k - 1] for k in eachindex(waves)]
 
-# The waves arriving at the line ports at the start of a solve, at the
-# time `t` after it, from a state's own history at its own step: the far
+# The waves arriving at the line ports at the start of a solve from a
+# state's own history at its own step: the far
 # port's wave a delay earlier, read with the same stencil the lines read
-# theirs with, and the far port's single wave for a constant history.
+# theirs with at the endpoint of a step, through the column before the
+# last (`last = 1`; `last = 0` reads through the last), and the far
+# port's single wave for a constant history.
 # The check of the algebraic equations reads these, so a state is judged
 # against the history it carries; the interpolation which resamples that
 # history onto another step is an error of the continuation and not an
-# inconsistency of the state.
-function initialarrivals(state::TransientState, p::TransientProblem, t = 0.0)
+# inconsistency of the state. `shift` moves each stencil that many
+# samples into the past, where the history holds them, for the estimate
+# of the read's own error (see `stateforcing`).
+initialarrivals(state::TransientState, p::TransientProblem; shift::Int = 0, last::Int = 1) =
+    initialarrivals(state.waves, state.wavesdt, p; shift, last)
+function initialarrivals(w::AbstractMatrix, wavesdt, p::TransientProblem; shift::Int = 0, last::Int = 1)
     nl = 2length(p.lines)
     q = zeros(nl)
-    (nl == 0 || isempty(state.waves)) && return q
-    w = state.waves
-    nh = size(w, 2)
-    (nh == 1 || state.wavesdt <= 0) && return arrivingwaves(p, view(w, :, nh))
-    weights = zeros(6)
-    tpre = -(nh - 1)*state.wavesdt
-    for (l, line) in enumerate(p.lines), e in 1:2
-        row = 2(l - 1) + e
-        far = isodd(row) ? row + 1 : row - 1
-        first, nst = linestencil!(weights, t - line.delay, tpre, state.wavesdt, nh)
-        for k in 1:nst
-            q[row] += weights[k]*w[far, first + k]
-        end
-    end
+    (nl == 0 || isempty(w)) && return q
+    arrivalreads((row, far, k, weight) -> (q[row] += weight*w[far, k]), size(w, 2), wavesdt, p; shift, last)
     return q
 end
 
+# The reads `initialarrivals` is made of: `read(row, far, k, weight)` for
+# each column `k` of the `nh` a state carries at the spacing `wavesdt`
+# that the arrival at port `row` takes of the far port's waves with
+# `weight`.
+function arrivalreads(read, nh::Int, wavesdt, p::TransientProblem; shift::Int = 0, last::Int = 1)
+    if nh == 1 || wavesdt <= 0
+        for row in 1:2length(p.lines)
+            read(row, isodd(row) ? row + 1 : row - 1, nh, 1.0)
+        end
+        return nothing
+    end
+    weights = zeros(6)
+    tpre = -(nh - 1)*wavesdt
+    for (l, line) in enumerate(p.lines), e in 1:2
+        row = 2(l - 1) + e
+        far = isodd(row) ? row + 1 : row - 1
+        first, nst = linestencil!(weights, -line.delay, tpre, wavesdt, nh - last; shift)
+        for k in 1:nst
+            read(row, far, first + k, weights[k])
+        end
+    end
+    return nothing
+end
+
+# the currents the lines force at the start from the waves `w` a state
+# carries at the spacing `wavesdt`, as the start reads them, linear in
+# the waves, so the tangent maps a perturbation of them the same way
+startlineforcing(w::AbstractMatrix, wavesdt, p::TransientProblem) = lineforcing(p, initialarrivals(w, wavesdt, p))
+
+# the transpose of `startlineforcing`: the cotangent of the `nh` columns
+# at the spacing `wavesdt` a state carries from that of the currents the
+# lines force at the start, `(port, column)`
+function startlineforcingcotangent(fbar::AbstractVector, nh::Int, wavesdt, p::TransientProblem)
+    out = zeros(length(fbar), nh)
+    (isempty(fbar) || nh == 0) && return out
+    qbar = lineforcing(p, fbar)
+    arrivalreads((row, far, k, weight) -> (out[far, k] += weight*qbar[row]), nh, wavesdt, p)
+    return out
+end
+
 # The currents the lines force at the start of a solve from a state's own
-# history, `2 q / sqrt(Z)` of the arriving waves, and their rate by the
-# central difference of `delta` a stepper's reading takes of its history
-# (see `readstepper!`), so that a state taken from the end of a solve
-# meets the check of the next start as it met the reading there
-function stateforcing(state::TransientState, p::TransientProblem, delta)
-    forced = lineforcing(p, initialarrivals(state, p))
-    rate = (lineforcing(p, initialarrivals(state, p, delta)) .- lineforcing(p, initialarrivals(state, p, -delta))) ./ (2delta)
-    return forced, rate
+# history, `2 q / sqrt(Z)` of the arriving waves, as the stepper read them
+# at the endpoint of a step, which the check of a start reads, and the
+# estimate of the error of the read: its difference from the read through
+# the last column, of an order as high or higher, and that read's
+# difference from the read on the stencil of the same width a sample
+# earlier, which is of its own order. A state a solve left at its step
+# meets the read exactly; a history sampled at the step, as a harmonic
+# balance orbit's is, is consistent with the state within the estimate.
+function stateforcing(state::TransientState, p::TransientProblem)
+    forced = startlineforcing(state.waves, state.wavesdt, p)
+    full = lineforcing(p, initialarrivals(state, p; last = 0))
+    shifted = lineforcing(p, initialarrivals(state, p; last = 0, shift = 1))
+    return forced, abs.(forced .- full) .+ abs.(full .- shifted)
 end

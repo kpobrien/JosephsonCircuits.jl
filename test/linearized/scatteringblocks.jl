@@ -203,8 +203,11 @@ end
          ((:cc, 2), (:jj, 1), (:c2, 1)),
          ((:jj, 2), (:p1, 2), Ground)],
     )
-    sol1 = hbsolve(ws, wp, sources, (8,), (16,), lumped)
-    sol2 = hbsolve(ws, wp, sources, (8,), (16,), stamped)
+    # exact Newton steps, so that the two pump solves agree to rounding
+    # rather than to the tolerance of the default's inexact steps
+    exact = NewtonKrylov(preconditioner = JosephsonCircuits.FullJacobian(JosephsonCircuits.KLUFactorization()))
+    sol1 = hbsolve(ws, wp, sources, (8,), (16,), lumped; method = exact)
+    sol2 = hbsolve(ws, wp, sources, (8,), (16,), stamped; method = exact)
     S1 = sol1.linearized.S((0,), 1, (0,), 1, :)
     S2 = sol2.linearized.S((0,), 1, (0,), 1, :)
     @test isapprox(S1, S2; rtol = 1e-8)
@@ -477,8 +480,12 @@ end
             ("zero beyond the band", 1.0, fband, :zero, false),
             ("one definition twice", 0.85, ftab, :constant, true))
         tab = reshape([scale*capval(w) for w in f], 1, 1, :)
+        # a lossless response is tabulated linearly: its cubic
+        # interpolant overshoots |S| = 1 between the samples, and its
+        # chords are passive
         blk = ScatteringParameters((f, tab); nports = 1, grounded = true,
-            extrapolation = extrapolation)
+            extrapolation = extrapolation,
+            interpolation = scale == 1 ? :linear : :cubic)
         shunt = twice ? Any[:c2 => blk, :c3 => blk] : Any[:c2 => blk]
         circuit = Circuit(
             Any[:p1 => Port(1; Z0 = 50.0),
@@ -501,7 +508,6 @@ end
 
         A = copy(d.lsys.Asparse)
         nz = JosephsonCircuits.SparseArrays.nnz(A)
-        perm = JosephsonCircuits.cscvaluepermutation(A)
         host = Matrix{ComplexF64}(undef, nz, length(wsweep))
         for (i, w) in enumerate(wsweep)
             JosephsonCircuits.assemblesystemmatrix!(A, d.lsys,
@@ -509,11 +515,10 @@ end
             host[:, i] .= JosephsonCircuits.SparseArrays.nonzeros(A)
         end
         plan, _, _ = JosephsonCircuits.planfrequencysweep(d.lsys,
-            JosephsonCircuits.CPU(); adjoint = false)
+            JosephsonCircuits.CPU())
         got = Matrix{ComplexF64}(undef, nz, length(wsweep))
         JosephsonCircuits.assemblesweep!(got, plan, wsweep)
-        st = JosephsonCircuits.plandevicescattering(ssys,
-            JosephsonCircuits.sweepdestinations(A, ssys.Aindex, false),
+        st = JosephsonCircuits.plandevicescattering(ssys, ssys.Aindex,
             nz, length(wsweep), JosephsonCircuits.CPU(), d.Nmodes)
         dp = JosephsonCircuits.plandeviceproviders(ssys, length(wsweep),
             JosephsonCircuits.CPU(), d.wpumpmodes, ssys.scale)
@@ -522,7 +527,7 @@ end
         JosephsonCircuits.stagedeviceproviders!(st.values, dp, wsweep, 1,
             length(wsweep))
         JosephsonCircuits.applyscatteringstamps!(got, st)
-        @test got[invperm(perm), :] == host
+        @test got == host
     end
 
     # a callable provider is not something a kernel can evaluate, and
@@ -641,55 +646,43 @@ end
     @test maximum(abs, sol.linearized.S((0,),2,(0,),1,:)) > 0.1
     @test maximum(abs, sol.linearized.S((0,),1,(0,),2,:)) < 1e-10
 
-    # the forward system and its transpose, which for this block are
-    # genuinely different matrices, each reproduced by the device
-    # assembly: the adjoint direction of a sweep stamps the block
-    # into the transposed structure, so its destinations differ from
-    # the forward ones while its values do not
+    # the system, which for this block is genuinely different from its
+    # transpose, reproduced by the device assembly in its stored order,
+    # the compressed sparse row form of the transpose the sweep factorizes
     A = copy(lsys.Asparse)
     nz = JosephsonCircuits.SparseArrays.nnz(A)
-    perm = JosephsonCircuits.cscvaluepermutation(A)
     JosephsonCircuits.assemblesystemmatrix!(A, lsys,
         wsweep[1] .+ d.wpumpmodes)
     # a non-reciprocal block makes the system genuinely
     # non-symmetric, so its transpose is a different matrix
     @test A != JosephsonCircuits.SparseArrays.sparse(transpose(A))
 
-    for isadjoint in (false, true)
-        dest = JosephsonCircuits.sweepdestinations(lsys.Asparse,
-            lsys.scattering.Aindex, isadjoint)
-        host = Matrix{ComplexF64}(undef, nz, length(wsweep))
-        for (i, w) in enumerate(wsweep)
-            JosephsonCircuits.assemblesystemmatrix!(A, lsys,
-                w .+ d.wpumpmodes)
-            host[:, i] .=
-                JosephsonCircuits.SparseArrays.nonzeros(A)
-        end
-        plan, _, _ = JosephsonCircuits.planfrequencysweep(lsys,
-            JosephsonCircuits.CPU(); adjoint = isadjoint)
-        got = Matrix{ComplexF64}(undef, nz, length(wsweep))
-        JosephsonCircuits.assemblesweep!(got, plan, wsweep)
-        st = JosephsonCircuits.plandevicescattering(lsys.scattering,
-            dest, nz, length(wsweep), JosephsonCircuits.CPU(),
-            d.Nmodes)
-        dp = JosephsonCircuits.plandeviceproviders(lsys.scattering,
-            length(wsweep), JosephsonCircuits.CPU(), d.wpumpmodes,
-            lsys.scattering.scale)
-        if isnothing(dp)
-            JosephsonCircuits.stagescatteringstamps!(st, wsweep, 1,
-                length(wsweep), d.wpumpmodes)
-        else
-            JosephsonCircuits.stagedeviceproviders!(st.values, dp,
-                wsweep, 1, length(wsweep))
-        end
-        JosephsonCircuits.applyscatteringstamps!(got, st)
-        # a sweep of the system itself stores its values in
-        # compressed sparse row order; one of the transpose stores
-        # them in the system's own order, because compressed sparse
-        # row of the transpose is compressed sparse column of the
-        # matrix, which is how the host holds it
-        @test (isadjoint ? got : got[invperm(perm), :]) == host
+    host = Matrix{ComplexF64}(undef, nz, length(wsweep))
+    for (i, w) in enumerate(wsweep)
+        JosephsonCircuits.assemblesystemmatrix!(A, lsys,
+            w .+ d.wpumpmodes)
+        host[:, i] .=
+            JosephsonCircuits.SparseArrays.nonzeros(A)
     end
+    plan, _, _ = JosephsonCircuits.planfrequencysweep(lsys,
+        JosephsonCircuits.CPU())
+    got = Matrix{ComplexF64}(undef, nz, length(wsweep))
+    JosephsonCircuits.assemblesweep!(got, plan, wsweep)
+    st = JosephsonCircuits.plandevicescattering(lsys.scattering,
+        lsys.scattering.Aindex, nz, length(wsweep),
+        JosephsonCircuits.CPU(), d.Nmodes)
+    dp = JosephsonCircuits.plandeviceproviders(lsys.scattering,
+        length(wsweep), JosephsonCircuits.CPU(), d.wpumpmodes,
+        lsys.scattering.scale)
+    if isnothing(dp)
+        JosephsonCircuits.stagescatteringstamps!(st, wsweep, 1,
+            length(wsweep), d.wpumpmodes)
+    else
+        JosephsonCircuits.stagedeviceproviders!(st.values, dp,
+            wsweep, 1, length(wsweep))
+    end
+    JosephsonCircuits.applyscatteringstamps!(got, st)
+    @test got == host
 
     # the commutation relations, which the isolator's own vacuum
     # noise closes and a confusion of the two systems does not
@@ -740,34 +733,25 @@ end
         @test !isnothing(lsys.scattering)
         A = copy(lsys.Asparse)
         nz = JosephsonCircuits.SparseArrays.nnz(A)
-        perm = JosephsonCircuits.cscvaluepermutation(A)
-        # both directions of the sweep: the forward system and its
-        # transpose, which is the adjoint the noise and quantum
-        # efficiency calculations are read from
-        for isadjoint in (false, true)
-            dest = JosephsonCircuits.sweepdestinations(A,
-                lsys.scattering.Aindex, isadjoint)
-            host = Matrix{ComplexF64}(undef, nz, length(wsweep))
-            for (i, w) in enumerate(wsweep)
-                JosephsonCircuits.assemblesystemmatrix!(A, lsys,
-                    w .+ d.wpumpmodes)
-                host[:, i] .= JosephsonCircuits.SparseArrays.nonzeros(A)
-            end
-            plan, _, _ = JosephsonCircuits.planfrequencysweep(lsys,
-                JosephsonCircuits.CPU(); adjoint = isadjoint)
-            got = Matrix{ComplexF64}(undef, nz, length(wsweep))
-            JosephsonCircuits.assemblesweep!(got, plan, wsweep)
-            st = JosephsonCircuits.plandevicescattering(lsys.scattering,
-                dest, nz, length(wsweep), JosephsonCircuits.CPU(),
-                d.Nmodes)
-            JosephsonCircuits.stagescatteringstamps!(st, wsweep, 1,
-                length(wsweep), d.wpumpmodes)
-            JosephsonCircuits.applyscatteringstamps!(got, st)
-            # the plan stores its values in compressed sparse row order
-            # for the system and in the system's own order for the
-            # transpose, whose compressed sparse row it already is
-            @test (isadjoint ? got : got[invperm(perm), :]) == host
+        host = Matrix{ComplexF64}(undef, nz, length(wsweep))
+        for (i, w) in enumerate(wsweep)
+            JosephsonCircuits.assemblesystemmatrix!(A, lsys,
+                w .+ d.wpumpmodes)
+            host[:, i] .= JosephsonCircuits.SparseArrays.nonzeros(A)
         end
+        plan, _, _ = JosephsonCircuits.planfrequencysweep(lsys,
+            JosephsonCircuits.CPU())
+        got = Matrix{ComplexF64}(undef, nz, length(wsweep))
+        JosephsonCircuits.assemblesweep!(got, plan, wsweep)
+        st = JosephsonCircuits.plandevicescattering(lsys.scattering,
+            lsys.scattering.Aindex, nz, length(wsweep),
+            JosephsonCircuits.CPU(), d.Nmodes)
+        JosephsonCircuits.stagescatteringstamps!(st, wsweep, 1,
+            length(wsweep), d.wpumpmodes)
+        JosephsonCircuits.applyscatteringstamps!(got, st)
+        # the plan stores its values in the system's own order, the
+        # compressed sparse row form of its transpose
+        @test got == host
     end
 end
 
@@ -962,14 +946,16 @@ end
         @test isnothing(JosephsonCircuits.planscatteringnoise(ssys)) !=
             haschannels
     end
-    # the block really is unitary, so declaring it changes no answer
+    # the block really is unitary, so declaring it changes no answer but
+    # the rounding: the sweep of the passive block's channels solves the
+    # transposed system alone, the lossless one's the system itself
     wsl = 2*pi*collect(range(4.5e9, 5.0e9, length = 4))
     wpl = (2*pi*2*4.75e9,)
     srcl = [(mode=(1,), port=1, current=0.3e-6)]
     sol(noise) = hbsolve(wsl, wpl, srcl, (4,), (8,), mk(noise);
         returnSnoise = true).linearized
     a, b = sol(Passive()), sol(Lossless())
-    @test a.S == b.S
+    @test a.S ≈ b.S rtol = 1e-12
     @test isapprox(a.QE, b.QE; atol = 1e-12)
     @test isapprox(a.CM, b.CM; atol = 1e-12)
 
@@ -1037,6 +1023,20 @@ end
     @test_throws ArgumentError hblinsolve([2*pi*9.0e9], two(table))
     @test abs(hblinsolve([2*pi*4.5e9], two(table);
         keyedarrays = false).S[2, 1, 1]) < 1
+
+    # the pump solve holds a block to it at its own frequencies: a cubic
+    # through passive samples reaches 1.2 at 2.5 GHz, a chord 1; and the
+    # direct current limit of a block is held as a stated one is
+    load(x) = Circuit([(:p1, 1, 0, Port(1)), (:x, 1, x)])
+    ft = 2*pi*1e9*(1.0:5.0)
+    St = reshape(ComplexF64[1, 1, 1, -1, -1], 1, 1, 5)
+    pump(x; kw...) = hbnlsolve((2*pi*2.5e9,), (1,), [(mode = (1,), port = 1,
+        current = 1e-7)], load(x); keyedarrays = false, kw...)
+    @test_throws "is not passive at" pump(ScatteringParameters((ft, St); interpolation = :cubic))
+    @test only(pump(ScatteringParameters((ft, St); interpolation = :linear)).S) ≈ 1
+    atdc(s) = ScatteringParameters(w -> fill(iszero(w) ? s : 0.0, 1, 1); nports = 1)
+    @test_throws "is not passive at 0.0 rad/s" pump(atdc(2.0); dc = true, even = true)
+    @test pump(atdc(0.5); dc = true, even = true).solverinfo.converged
 end
 
 @testset "a pumped circuit with a dissipative block" begin
@@ -1102,6 +1102,12 @@ end
     # which must not become a negative square root
     L = factor(ComplexF64[-1e-18 0; 0 -2e-18])
     @test all(iszero, L)
+    # the commutator of a lossless block is zero to rounding at the scale
+    # of one quantum, and its pivots can be rounding too: dividing rounding
+    # by one must not give the factor entries of order one
+    V = ComplexF64[1e-32 1e-16; 1e-16 1e-16]
+    L = factor(V)
+    @test isapprox(L*L', V; atol = 1e-14)
 end
 
 @testset "the scattering block noise channels are formed on the backend" begin
@@ -1165,33 +1171,20 @@ end
             d.wpumpmodes, ssys.scale)
         @test !isnothing(dp)
         got = zeros(ComplexF64, nrows, nrhs)
+        factors = zeros(ComplexF64, bp.factorlength)
         JosephsonCircuits.blocknoisefactorkernel!(backend, 64)(
-            bp.factors, bp.factorentries, bp.blockindex,
+            factors, bp.factorentries, bp.blockindex,
             bp.factoroff, dp.nports, dp.freqoff, dp.nfreq, dp.freqs,
             dp.valoff, dp.vals, dp.curv, dp.slopeoff, dp.eslopes,
-            dp.conjsym, dp.zeroout, wmodes, Nmodes;
-            ndrange = bp.nfactors*Nmodes)
+            dp.conjsym, dp.zeroout, bp.atols, wmodes, Nmodes, bp.nfactors,
+            bp.factorlength; ndrange = bp.nfactors*Nmodes)
         JosephsonCircuits.blocknoisecontractkernel!(backend, 64)(got,
-            phiadj, bp.factors, bp.blockindex, bp.factoroff, bp.auxbase,
+            phiadj, factors, bp.blockindex, bp.factoroff, bp.auxbase,
             dp.nports, bp.channelentry, bp.channellocal, wmodes, Nmodes,
-            bp.nchannels, 0, nrhs;
+            bp.nchannels, 0, nrhs, bp.factorlength;
             ndrange = bp.nchannels*Nmodes*nrhs)
         @test isapprox(got, want; rtol = 1e-12)
         @test maximum(abs, want) > 0     # or this compares two zeros
-
-        # A sweep on a backend forms the outputs of the frequencies of a
-        # batch on several workers at once, and the covariance factors
-        # are written and read at one frequency, so a worker cannot share
-        # them. Everything which says where each block is, it can.
-        other = JosephsonCircuits.withfactors(bp)
-        @test other.factors !== bp.factors
-        @test length(other.factors) == length(bp.factors)
-        for f in (:blockindex, :factoroff, :auxbase, :channelentry,
-                  :channellocal, :factorentries)
-            @test getfield(other, f) === getfield(bp, f)
-        end
-        @test (other.nfactors, other.nchannels) ==
-            (bp.nfactors, bp.nchannels)
     end
 end
 
@@ -1325,15 +1318,17 @@ end
         dp = JosephsonCircuits.plandeviceproviders(ssys, 1, backend,
             d.wpumpmodes, ssys.scale)
         got = zeros(ComplexF64, size(want)...)
+        factors = zeros(ComplexF64, bp.factorlength)
         JosephsonCircuits.blocknoisefactorkernel!(backend, 64)(
-            bp.factors, bp.factorentries, bp.blockindex, bp.factoroff,
+            factors, bp.factorentries, bp.blockindex, bp.factoroff,
             dp.nports, dp.freqoff, dp.nfreq, dp.freqs, dp.valoff, dp.vals,
             dp.curv, dp.slopeoff, dp.eslopes, dp.conjsym, dp.zeroout,
-            wmodes, Nmodes; ndrange = bp.nfactors*Nmodes)
+            bp.atols, wmodes, Nmodes, bp.nfactors, bp.factorlength;
+            ndrange = bp.nfactors*Nmodes)
         JosephsonCircuits.blocknoisecontractkernel!(backend, 64)(got,
-            phiadj, bp.factors, bp.blockindex, bp.factoroff, bp.auxbase,
+            phiadj, factors, bp.blockindex, bp.factoroff, bp.auxbase,
             dp.nports, bp.channelentry, bp.channellocal, wmodes, Nmodes,
-            bp.nchannels, 0, nrhs;
+            bp.nchannels, 0, nrhs, bp.factorlength;
             ndrange = bp.nchannels*Nmodes*nrhs)
         @test isapprox(got, want; rtol = 1e-12)
         @test maximum(abs, want) > 0
@@ -1371,7 +1366,7 @@ end
     # a capacitor and the junction: the junction goes through the
     # operating point's own residual term, which is a different path
     sens(c, m) = hbsolve(wsens, wpsens, srcsens, (8,), (16,), c;
-        keyedarrays = false, atol = 1e-13,
+        keyedarrays = false, rtol = 1e-13,
         sensitivitynames = ["cc", "jj"],
         returnSsensitivity = true, sensitivityoperatingpoint = true,
         sensitivitymode = m).linearized.Ssensitivity
@@ -1386,7 +1381,7 @@ end
         norm = v -> maximum(abs, v))
     # central finite differences of a relative perturbation
     S(c) = hbsolve(wsens, wpsens, srcsens, (8,), (16,), c;
-        keyedarrays = false, atol = 1e-13).linearized.S
+        keyedarrays = false, rtol = 1e-13).linearized.S
     h = 1e-6
     fd = (S(blockjpa(Cc0*(1+h))) .- S(blockjpa(Cc0*(1-h))))./(2*h)
     @test isapprox(fwd[:,:,1,:], fd; rtol = 1e-6,
@@ -1659,6 +1654,15 @@ end
     vout = sum(abs2, o.S[2, :, 1])/2 + real(o.Cnoise[2, 2, 1])
     @test isapprox(vout/Gtot - 1/2, nadd/eta + (1 - eta)/(2eta); rtol = 1e-12)
     @test isapprox(o.CM, [1.0, 1.0]; atol = 1e-10)
+    # beside a lumped channel whose kind is decided at each mode, a
+    # resistance written as a function of the frequency, passive and
+    # active, the channels of the amplifier keep theirs
+    for R in (200.0, -200.0)
+        shunted = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:att, 1, 2, att),
+            (:rf, 2, 0, Resistor(JosephsonCircuits.FrequencyDependent(w -> R))),
+            (:hemt, 2, 3, hemt), (:p2, 3, 0, Port(2; Z0 = Z0))])
+        @test isapprox(run(shunted).CM, [1.0, 1.0]; atol = 1e-10)
+    end
     # the amplifier's channels carry no temperature: the analysis
     # temperature warms the attenuator and nothing else, whose loss adds
     # its nbar photons amplified
@@ -1728,9 +1732,9 @@ end
         (:hemt, 3, 5, hemt), (:p2, 5, 0, Port(2; Z0 = Z0))])
     fp, fs, ip = 4.75e9, 4.7e9, 0.00565e-6
     alone = hbsolve([2pi*fs], (2pi*fp,), [(mode = (1,), port = 1, current = ip)],
-        (8,), (16,), jpa; atol = 1e-14, returnCnoise = true)
+        (8,), (16,), jpa; rtol = 1e-14, returnCnoise = true)
     both = hbsolve([2pi*fs], (2pi*fp,), [(mode = (1,), port = 1, current = ip)],
-        (8,), (16,), chain; atol = 1e-14, returnCnoise = true)
+        (8,), (16,), chain; rtol = 1e-14, returnCnoise = true)
     @test all(x -> isapprox(abs(x), 1.0; atol = 1e-8), both.linearized.CM)
     Ga = abs2(alone.linearized.S((0,), 1, (0,), 1, 1))
     # the noise leaving the signal mode of a port: every input mode of
@@ -1937,7 +1941,7 @@ end
         # a band which does not contain the pump, where a signal solve is
         # degenerate
         ws = 2pi*collect(range(4.5e9, 5.0e9; length = 12))
-        sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), jpa; atol = 1e-14)
+        sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), jpa; rtol = 1e-14)
         blk = LinearizedScattering(sol.linearized, 2pi*fp)
         @test blk.harmonics == collect(0:2:16)
         @test all(p -> p isa JC.PiecewiseTabulatedProvider && all(t -> t.extrapolation == :zero, p.tables), blk.providers)
@@ -1949,7 +1953,7 @@ end
         # the block states nothing between them: alone it is the junctions
         # at that frequency, and halfway to the next sideband its harmonic
         # transfer functions are zero, not a spline through the sidebands
-        onef = hbsolve(ws[3:3], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), jpa; atol = 1e-14)
+        onef = hbsolve(ws[3:3], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), jpa; rtol = 1e-14)
         single = LinearizedScattering(onef.linearized, 2pi*fp)
         alonef = hbsolve(ws[3:3], (2pi*fp,), [], (8,), (16,), Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, single)]))
         @test maximum(abs, S(alonef) .- S(onef)) < 1e-9
@@ -1964,13 +1968,13 @@ end
             (:line, 2, 3, TransmissionLine(Z0, len; vp = vp))]
         cj = Circuit(vcat(front, [(:cc, 3, 4, Capacitor(100.0e-15)), (:jj, 4, 0, JosephsonJunction(1000.0e-12)),
             (:cj, 4, 0, Capacitor(1000.0e-15))]))
-        sj = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip/g)], (8,), (16,), cj; atol = 1e-14)
+        sj = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip/g)], (8,), (16,), cj; rtol = 1e-14)
         cb = Circuit(vcat(front, [(:b, 3, LinearizedScattering(sol.linearized, 2pi*fp; phase = -2pi*fp*tau))]))
         sb = hbsolve(ws, (2pi*fp,), [], (8,), (16,), cb)
         @test maximum(abs, S(sb) .- S(sj)) < 1e-8
         # the phase keyword is the phase of the pump: a source of that
         # phase rotates the conversion entries the same way
-        solp = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip*cis(0.4))], (8,), (16,), jpa; atol = 1e-14)
+        solp = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip*cis(0.4))], (8,), (16,), jpa; rtol = 1e-14)
         sp = hbsolve(ws, (2pi*fp,), [], (8,), (16,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, LinearizedScattering(sol.linearized, 2pi*fp; phase = 0.4))]))
         @test maximum(abs, S(sp) .- S(solp)) < 1e-9
@@ -1978,12 +1982,12 @@ end
         # block's, and a solve of several pumps is not one pump
         lossy = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:cc, 1, 2, Capacitor(100.0e-15)),
             (:jj, 2, 0, JosephsonJunction(1000.0e-12)), (:cj, 2, 0, Capacitor(1000.0e-15)), (:r, 2, 0, Resistor(2.0e4))])
-        soll = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), lossy; atol = 1e-14)
+        soll = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), lossy; rtol = 1e-14)
         @test_throws ArgumentError LinearizedScattering(soll.linearized, 2pi*fp)
         @test_throws ArgumentError LinearizedScattering(sol.linearized, 2pi*fp; ports = [2])
         @test_throws ArgumentError LinearizedScattering(sol.linearized, 2pi*fp; noise = Passive())
         # the data must be keyed
-        plain = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), jpa; atol = 1e-14, keyedarrays = false)
+        plain = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), jpa; rtol = 1e-14, keyedarrays = false)
         @test_throws ArgumentError LinearizedScattering(plain.linearized, 2pi*fp)
     end
 
@@ -1993,7 +1997,7 @@ end
         chain = Circuit(vcat([(:p1, 1, 0, Port(1; Z0 = Z0)), (:c1, 1, 0, Capacitor(40e-15))], cells, [(:p2, 5, 0, Port(2; Z0 = Z0))]))
         fp, ip = 7.0e9, 0.6e-6
         ws = 2pi*collect(range(5.0e9, 6.0e9; length = 7))
-        sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (6,), (12,), chain; atol = 1e-14)
+        sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (6,), (12,), chain; rtol = 1e-14)
         blk = LinearizedScattering(sol.linearized, 2pi*fp)
         @test blk.nports == 2 && blk.harmonics == collect(0:2:12)
         alone = hbsolve(ws, (2pi*fp,), [], (6,), (12,),
@@ -2005,7 +2009,7 @@ end
         after = [(:line, 5, 6, TransmissionLine(Z0, 0.03)), (:pad, 6, 7, ScatteringParameters([0.0 g; g 0.0]; zref = Z0)),
             (:p2, 7, 0, Port(2; Z0 = Z0))]
         sj = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (6,), (12,),
-            Circuit(vcat([(:p1, 1, 0, Port(1; Z0 = Z0)), (:c1, 1, 0, Capacitor(40e-15))], cells, after)); atol = 1e-14)
+            Circuit(vcat([(:p1, 1, 0, Port(1; Z0 = Z0)), (:c1, 1, 0, Capacitor(40e-15))], cells, after)); rtol = 1e-14)
         sb = hbsolve(ws, (2pi*fp,), [], (6,), (12,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, 5, blk), after...]))
         @test maximum(abs, S(sb) .- S(sj)) < 1e-12
@@ -2021,7 +2025,7 @@ end
         # pump
         mixed = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, 2, blk), (:cc, 2, 3, Capacitor(100.0e-15)),
             (:jj, 3, 0, JosephsonJunction(1000.0e-12)), (:cj, 3, 0, Capacitor(1000.0e-15))])
-        sm = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = 1.0e-9)], (6,), (12,), mixed; atol = 1e-12)
+        sm = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = 1.0e-9)], (6,), (12,), mixed; rtol = 1e-12)
         @test all(x -> isapprox(abs(x), 1.0; atol = 1e-10), sm.linearized.CM)
     end
 
@@ -2039,7 +2043,7 @@ end
             (:jj, 2, 0, JosephsonJunction(1000.0e-12)), (:cj, 2, 0, Capacitor(1000.0e-15)), (:r, 2, 0, Resistor(2.0e4))])
         fp, ip = 4.75e9, 0.00565e-6
         ws = 2pi*collect(range(4.5e9, 5.0e9; length = 12))
-        sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), lossy; atol = 1e-14, returnCnoise = true)
+        sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), lossy; rtol = 1e-14, returnCnoise = true)
         # without its noise the device is refused as not lossless, and
         # with too little of it as violating the commutation relations
         @test_throws ArgumentError LinearizedScattering(sol.linearized, 2pi*fp)
@@ -2063,7 +2067,7 @@ end
             (:line, 2, 3, TransmissionLine(Z0, len; vp = vp))]
         cj = Circuit(vcat(front, [(:cc, 3, 4, Capacitor(100.0e-15)), (:jj, 4, 0, JosephsonJunction(1000.0e-12)),
             (:cj, 4, 0, Capacitor(1000.0e-15)), (:r, 4, 0, Resistor(2.0e4))]))
-        sj = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip/g)], (8,), (16,), cj; atol = 1e-14, returnCnoise = true)
+        sj = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip/g)], (8,), (16,), cj; rtol = 1e-14, returnCnoise = true)
         blkp = LinearizedScattering(sol.linearized, 2pi*fp; noise = NoiseCovariance(sol.linearized.Cnoise), phase = -2pi*fp*tau)
         sb = hbsolve(ws, (2pi*fp,), [], (8,), (16,), Circuit(vcat(front, [(:b, 3, blkp)])); returnCnoise = true)
         @test d(sb.linearized.S, sj.linearized.S) < 1e-8
@@ -2078,7 +2082,7 @@ end
         fp2, ip2 = 7.0e9, 0.6e-6
         ws2 = 2pi*collect(range(5.0e9, 6.0e9; length = 5))
         s2 = hbsolve(ws2, (2pi*fp2,), [(mode = (1,), port = 1, current = ip2)], (6,), (12,),
-            Circuit(vcat(head, cells, [(:p2, 5, 0, Port(2; Z0 = Z0))])); atol = 1e-14, returnCnoise = true)
+            Circuit(vcat(head, cells, [(:p2, 5, 0, Port(2; Z0 = Z0))])); rtol = 1e-14, returnCnoise = true)
         blk2 = LinearizedScattering(s2.linearized, 2pi*fp2; noise = NoiseCovariance(s2.linearized.Cnoise))
         alone2 = hbsolve(ws2, (2pi*fp2,), [], (6,), (12,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, 2, blk2), (:p2, 2, 0, Port(2; Z0 = Z0))]); returnCnoise = true)
@@ -2087,7 +2091,7 @@ end
         after = [(:line, 5, 6, TransmissionLine(Z0, 0.03)), (:pad, 6, 7, ScatteringParameters([0.0 g; g 0.0]; zref = Z0)),
             (:p2, 7, 0, Port(2; Z0 = Z0))]
         sj2 = hbsolve(ws2, (2pi*fp2,), [(mode = (1,), port = 1, current = ip2)], (6,), (12,),
-            Circuit(vcat(head, cells, after)); atol = 1e-14, returnCnoise = true)
+            Circuit(vcat(head, cells, after)); rtol = 1e-14, returnCnoise = true)
         sb2 = hbsolve(ws2, (2pi*fp2,), [], (6,), (12,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, 5, blk2), after...]); returnCnoise = true)
         @test d(sb2.linearized.Cnoise, sj2.linearized.Cnoise) < 1e-9
@@ -2096,7 +2100,7 @@ end
         # the covariance must come from the same solve as the scattering
         # matrix, and from one which returned it
         other = hbsolve(ws2, (2pi*fp2,), [(mode = (1,), port = 1, current = ip2)], (6,), (12,),
-            Circuit(vcat(head, cells, [(:p2, 5, 0, Port(2; Z0 = Z0))])); atol = 1e-14)
+            Circuit(vcat(head, cells, [(:p2, 5, 0, Port(2; Z0 = Z0))])); rtol = 1e-14)
         @test_throws ArgumentError LinearizedScattering(s2.linearized, 2pi*fp2; noise = NoiseCovariance(sol.linearized.Cnoise))
         @test_throws ArgumentError LinearizedScattering(other.linearized, 2pi*fp2; noise = NoiseCovariance(other.linearized.Cnoise))
         # the same device solved behind a line, fitted with the line's
@@ -2109,9 +2113,9 @@ end
         len3, vp3 = 0.03, 2.0e8
         ws3 = 2pi*collect(range(5.0e9, 6.0e9; length = 21))
         s3 = hbsolve(ws3, (2pi*fp2,), [(mode = (1,), port = 1, current = ip2)], (6,), (12,),
-            Circuit(vcat(head, cells, [(:line, 5, 6, TransmissionLine(Z0, len3; vp = vp3)), (:p2, 6, 0, Port(2; Z0 = Z0))])); atol = 1e-14, returnCnoise = true)
+            Circuit(vcat(head, cells, [(:line, 5, 6, TransmissionLine(Z0, len3; vp = vp3)), (:p2, 6, 0, Port(2; Z0 = Z0))])); rtol = 1e-14, returnCnoise = true)
         bare = hbsolve(ws3, (2pi*fp2,), [(mode = (1,), port = 1, current = ip2)], (6,), (12,),
-            Circuit(vcat(head, cells, [(:p2, 5, 0, Port(2; Z0 = Z0))])); atol = 1e-14, returnCnoise = true)
+            Circuit(vcat(head, cells, [(:p2, 5, 0, Port(2; Z0 = Z0))])); rtol = 1e-14, returnCnoise = true)
         blk3 = LinearizedScattering(s3.linearized, 2pi*fp2; noise = NoiseCovariance(s3.linearized.Cnoise))
         fit3 = RationalScattering(blk3, 16; band = (2pi*4.5e9, 2pi*9.5e9), delays = [0.0, len3/vp3], tol = 0.1, noisetol = 0.1)
         @test fit3.noise isa NoiseCovariance && fit3.noise.completed && fit3.atol == blk3.atol && fit3.noise.atol == blk3.noise.atol
@@ -2195,8 +2199,7 @@ end
 # block types.
 @testset verbose=true "scattering blocks at zero frequency" begin
     JC = JosephsonCircuits
-    mk(S; n = 2) = ScatteringParameters(S; nports = n, grounded = true,
-        noise = Lossless())
+    mk(S; n = 2) = ScatteringParameters(S; nports = n, grounded = true)
     descr(lab, blk) = JC.dcblockdescriptor(JC.StampedScatteringBlock(
         blk, collect(1:blk.nports), zeros(Int, blk.nports), 0, lab))
 
@@ -2473,8 +2476,8 @@ end
     squeezer = LinearizedScattering([bogo0, bogo1], wp; harmonics = [0, 1], nports = 1, zref = Z0)
     rows, cols, Kf = JC.pumpedfamily(squeezer, (1.4wp,))
     @test rows ≈ [0.4wp, 1.4wp, 2.4wp] && cols ≈ [-0.6wp, 0.4wp, 1.4wp, 2.4wp, 3.4wp]
-    @test JC.pumpedviolation(squeezer, rows, cols, Kf) < 1e-12
-    @test JC.pumpedviolation(squeezer, rows, Kf[:, 2:4]) > 0.1
+    @test isnothing(JC.pumpedviolation(squeezer, rows, cols, Kf, 1e-12))
+    @test JC.pumpedviolation(squeezer, rows, Kf[:, 2:4], 1e-12) > 0.1
     # the covariance a solve reports holds its rows at the modes of the
     # solve, so an idler is stored at a negative frequency; the noise at
     # the conjugate of a mode is that of the mode transposed,
@@ -2564,4 +2567,125 @@ end
     @test maximum(abs, Vr .- Vr') == 0
     @test maximum(abs, let V = JC.statedcovariance(padinvalid, JC.paddedladder(padinvalid, retained)); V .- V' end) ≈ 2
     @test_throws ArgumentError hbsolve([0.4wp], (wp,), [], (1,), (2,), one(padinvalid); threewavemixing = true, returnCnoise = true)
+end
+
+@testset "a table read beyond an end knot by roundoff" begin
+    # a frequency within the edge tolerance of an end knot is on the knot,
+    # whatever the table extrapolates by, on the host and in the kernel of
+    # the device assembly, at positive and at negative frequencies: the
+    # values staged are the host's, and the reflection read back from them
+    # is the knot's
+    JC = JosephsonCircuits
+    function edges(fs, vs, ws)
+        tbl = ScatteringParameters((fs, reshape(ComplexF64.(vs), 1, 1, :));
+            zref = 50.0, interpolation = :linear, extrapolation = :linear)
+        d = hblinsolve(ws, Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), (:b, 1, tbl)]);
+            debuglsys = true, keyedarrays = false)
+        st, dp, _ = JC.devicestamps(d.lsys, length(ws), JC.CPU())
+        q = findfirst(!=(1), dp.coeff)
+        reflection(z) = real(-z/(dp.iscale*sqrt(50.0)) - 1)
+        return map((ws, -ws)) do v
+            kernel = copy(JC.stagedeviceproviders!(st.values, dp, v, 1, length(v)))
+            host = similar(kernel)
+            for i in eachindex(v)
+                JC.scatteringvalues!(view(host, :, i), d.lsys.scattering,
+                    [v[i]], JC.ScatteringWorkspace())
+            end
+            @test isapprox(kernel, host; rtol = 1e-14)
+            reflection.(kernel[q, :])
+        end
+    end
+    f = 2*pi*5e9
+    for r in edges([f, nextfloat(f, 4)], [0.25, 0.75],
+            [prevfloat(f), f, nextfloat(f, 4), nextfloat(f, 5)])
+        @test isapprox(r, [0.25, 0.25, 0.75, 0.75]; rtol = 1e-14)
+    end
+    for r in edges([10.0, 20.0, 1e15], [0.25, 0.75, 0.75], [9.0, 10.0, 20.0])
+        @test isapprox(r, [0.25, 0.25, 0.75]; rtol = 1e-14)
+    end
+end
+
+@testset "a block's contract is held port by port" begin
+    # What a block states at a quiet port is held to the contract, and
+    # emitted, as it is with nothing beside it: a hot port, a high gain
+    # path or an interpolant must not loosen the verdict on the others.
+    # Each case compares two spellings of one statement which must agree.
+    JC = JosephsonCircuits
+    Z0 = 50.0
+    wp = 2pi*8e9
+    w = [0.4wp]
+    refuses(f) = try f(); false catch e; e isa ArgumentError end
+    run(c, ws = w) = hblinsolve(ws, c; keyedarrays = false,
+        returnCnoise = true, returnCM = true)
+    one(x) = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:x, 1, x)])
+    two(x) = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:x, 1, 2, x),
+        (:p2, 2, 0, Port(2; Z0 = Z0))])
+
+    # two matched absorbers in one block, the first at 1e16 quanta and
+    # the second in the vacuum: the second emits its half photon, as it
+    # does alone and as the same data in a pumped block does (B1/Q2: the
+    # pivot floor of the factor stood at the largest diagonal entry)
+    V = [1e16 0.0; 0.0 0.5]
+    pumped = run(two(LinearizedScattering([zeros(2, 2)], wp; harmonics = [0],
+        nports = 2, zref = Z0, noise = NoiseCovariance([V]))))
+    ordinary = run(two(ScatteringParameters(zeros(2, 2); zref = Z0,
+        noise = NoiseCovariance(V))))
+    @test isapprox(real(pumped.Cnoise[2, 2, 1]), 0.5; rtol = 1e-12)
+    @test isapprox(real(ordinary.Cnoise[2, 2, 1]), 0.5; rtol = 1e-12)
+    @test isapprox(ordinary.CM[2, 1], 1.0; atol = 1e-12)
+
+    # a lossless through between ports 2 and 3 whose covariance states 50
+    # below the diagonal and 0 above it: refused as not Hermitian beside
+    # a port at 1e10 quanta as it is alone (E1: the skew was judged
+    # against the largest entry)
+    S3 = [0.0 0 0; 0 0 1; 0 1 0]
+    three(x) = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)),
+        (:p2, 2, 0, Port(2; Z0 = Z0)), (:p3, 3, 0, Port(3; Z0 = Z0)),
+        (:x, 1, 2, 3, x)])
+    lower(H) = [H 0 0; 0 1 0; 0 50 1.0]
+    for H in (0.0, 1e10)
+        @test refuses(() -> run(three(ScatteringParameters(S3; zref = Z0,
+            noise = NoiseCovariance(lower(H))))))
+    end
+
+    # a gain of 1e6 on port 1 and a quiet port 2 stating 1e-3 quanta less
+    # than the vacuum: refused as an ordinary block and as a pumped one
+    # (B2: the pumped block's tolerance was scaled by the square of its
+    # largest entry); the quantum limit itself is accepted by both
+    G, x = 1e6, 1e-3
+    Sg = [sqrt(G) 0.0; 0.0 0.0]
+    Vg(x) = [(G - 1)/2 0.0; 0.0 0.5 - x]
+    @test refuses(() -> run(two(ScatteringParameters(Sg; zref = Z0,
+        noise = NoiseCovariance(Vg(x))))))
+    @test refuses(() -> run(two(LinearizedScattering([Sg], wp;
+        harmonics = [0], nports = 2, zref = Z0, noise = NoiseCovariance([Vg(x)])))))
+    limit = run(two(LinearizedScattering([Sg], wp; harmonics = [0], nports = 2,
+        zref = Z0, noise = NoiseCovariance([Vg(0.0)]))))
+    # each to the rounding of the gain, which its sum cancels
+    @test isapprox(limit.CM[:, 1], [1.0, 1.0]; atol = G*1e-14)
+
+    # a passive table whose cubic interpolant overshoots |S| = 1 between
+    # its knots is refused there, as the same interpolant as a callable
+    # is (E2: a table was held at its knots only); its chords, the linear
+    # table, are passive and accepted
+    wk = 2pi*1e9 .* [1.0, 2, 3, 4, 5]
+    data = (wk, reshape(ComplexF64[1, 1, 1, -1, -1], 1, 1, 5))
+    table = ScatteringParameters(data; zref = Z0)
+    interpolant(w) = (S = zeros(ComplexF64, 1, 1, 1);
+        JC.evaluatescattering!(S, table, [w]); S[:, :, 1])
+    between = [2pi*2.5e9]
+    @test refuses(() -> run(one(ScatteringParameters(interpolant; nports = 1,
+        zref = Z0)), between))
+    @test refuses(() -> run(one(table), between))
+    chords = run(one(ScatteringParameters(data; zref = Z0, interpolation = :linear)), between)
+    @test isapprox(chords.CM[1, 1], 1.0; atol = 1e-12)
+
+    # a covariance the contract admits slightly below zero,
+    # V - K/2 = [0 b; b 0], emits what it states to its atol: the raised
+    # pivot of its factor gave 0.511 for the stated 0.5
+    b = 9e-9
+    admitted = run(two(ScatteringParameters(zeros(2, 2); zref = Z0,
+        noise = NoiseCovariance([0.5 b; b 0.5]))))
+    @test isapprox(real(admitted.Cnoise[1, 1, 1]), 0.5; atol = 2e-8)
+    @test isapprox(real(admitted.Cnoise[2, 2, 1]), 0.5; atol = 2e-8)
 end

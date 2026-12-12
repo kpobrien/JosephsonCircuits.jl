@@ -4,7 +4,7 @@ Build an impedance-engineered JPA from nested snake and SQUID subcircuits. The s
 
 The plotting code requires `Plots` in addition to `JosephsonCircuits`.
 
-Circuit parameters of the lumped-element snake amplifier (LESA) from [Naaman et al. (2024)](https://arxiv.org/abs/2408.07861). The device is built from hierarchical subcircuits -- a snake stage, a snake, and the four-snake flux-biased SQUID -- and its matching network ends in an ideal [`TransmissionLine`](@ref) rather than a discretized LC ladder.
+The circuit of the lumped-element snake amplifier (LESA) is that of [Naaman et al. (2024)](https://arxiv.org/abs/2408.07861), Figs. 13 and 14, every value included: each of the two bias transformers has a mutual inductance of 25 pH, half their `M_pH`, which is `K*Lb` here, and `L3` is their 5 pH end inductor. The bias and the pump are tuned in this model, near Naaman et al.'s 13.5 Φ0 (0.558 mA) and -35.5 dBm (0.106 mA) at 9.8 GHz, for 20 dB of gain with the least ripple, as [Kaufman et al. (2023)](https://doi.org/10.1103/PhysRevApplied.20.054058) tuned their devices: the bias places the nonlinear resonator in the band, and the pump, at twice the band's center and about -36 dBm available at port 2, gives 20 dB of gain below the amplifier's parametric threshold. At Naaman et al.'s point the model gives 22.1 dB with 1.4 dB of ripple. The device is built from hierarchical subcircuits -- a snake stage, a snake, and the four-snake flux-biased SQUID -- and its matching network ends in an ideal [`TransmissionLine`](@ref) rather than a discretized LC ladder.
 
 The snake SQUID `x1`, flux biased and pumped through its own port 2,
 shunts node 1; `c6`, the parallel `plcc` and `plcl`, `c7`, the line `tl`
@@ -139,9 +139,9 @@ circuit = Circuit(
      # a grounded two port block lists the signal node of each port
      (:tl, 3, 4, TransmissionLine(Z0, len)),
      (:l22, 4, 0, Inductor(L22)), (:p1, 4, 0, Port(1; Z0 = R))])
-wp = (2*pi*9.8001*1e9,)
-Ip = 0.247e-3
-Idc = 0.686e-3
+wp = (2*pi*9.85*1e9,)
+Ip = 0.103e-3
+Idc = 0.5375e-3
 # add the DC bias and pump to port 2
 sourcespumpon = [(mode=(0,),port=2,current=Idc),(mode=(1,),port=2,current=Ip)]
 Npumpharmonics = (8,)
@@ -156,7 +156,6 @@ using Plots
 ws = 2*pi*(4.0:0.01:5.8)*1e9
 sol = hbsolve(ws, wp, sourcespumpon, Nmodulationharmonics,
     Npumpharmonics, circuit, dc = true, threewavemixing=true,fourwavemixing=true,
-        iterations=200,
 )
 @assert sol.nonlinear.solverinfo.converged
 
@@ -245,7 +244,7 @@ The pumped solve at the same frequencies:
 ```@example lesa
 pumped = hbsolve(ws, wp, sourcespumpon, Nmodulationharmonics,
     Npumpharmonics, circuit; dc = true, threewavemixing = true,
-    fourwavemixing = true, iterations = 200)
+    fourwavemixing = true)
 @assert pumped.nonlinear.solverinfo.converged
 @assert maximum(abs.(abs.(pumped.linearized.CM) .- 1)) < 1e-8
 round.(10 .* log10.(abs2.(pumped.linearized.S((0,), 1, (0,), 1, :))); digits = 2)

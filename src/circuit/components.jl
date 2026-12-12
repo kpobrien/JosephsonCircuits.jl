@@ -35,6 +35,12 @@ A two terminal linear inductor with inductance `L` in Henries. Terminals are
 `1` and `2` with orientation from terminal 1 to terminal 2. The value may be
 a number or a symbolic variable.
 
+A complex inductance describes a loss in a frequency domain analysis
+without a zero frequency mode, which refuses one: an inductance is real at
+zero frequency. A real inductance with a [`Resistor`](@ref) holds the loss
+in every analysis, across the inductor for a superconductor and in series
+for a normal metal.
+
 `temperature` is the physical temperature in Kelvin, finite and
 nonnegative, which sets the noise a lossy instance adds; a lossless one adds
 none. `nothing`, the default, takes the temperature the analysis is run at.
@@ -181,10 +187,13 @@ struct MatchedTermination <: AbstractPortTermination
         new(checktemperature(temperature, "a port's matched termination"))
 end
 
-# the physical temperature of a port's environment, zero for a port which
-# owns none
-porttemperature(t::MatchedTermination) = t.temperature
-porttemperature(::AbstractPortTermination) = 0.0
+# The field a port's termination sends into the port, the one input the
+# noise outputs read there: the temperature of the matched load it is the
+# thermal field of, or `nothing` for a port whose termination sends none,
+# where no input enters and which the commutation relations leave out.
+# Each termination type states its own; there is no default, so a port
+# cannot take an input its termination does not have.
+portbath(t::MatchedTermination) = t.temperature
 
 """
     NoPortTermination()
@@ -194,6 +203,7 @@ remains an excitation and observation boundary with its reference impedance
 intact, but contributes no physical loading of its own.
 """
 struct NoPortTermination <: AbstractPortTermination end
+portbath(::NoPortTermination) = nothing
 
 # normalize the `termination` keyword of `Port`: `nothing` means no
 # termination
@@ -207,15 +217,15 @@ porttermination(x) = throw(ArgumentError(lazy"The port termination $(x) is not r
 # circuit/legacy.jl)
 namedtermination(::AbstractPortTermination) = nothing
 
-# A numeric port reference impedance must be finite, real and positive.
-# A symbolic one passes through here and is checked after binding.
+# A numeric port reference impedance must be finite with a positive real
+# part (see isreferenceimpedance). A name or a symbolic one passes through
+# here and is checked once bound; a frequency dependent one is checked at
+# each mode frequency, where the waves read it (see calcinputwaves!).
 checkportimpedance(Z0, number) = nothing
 function checkportimpedance(
         Z0::Union{AbstractFloat,Integer,Rational,
             Complex{<:Union{AbstractFloat,Integer,Rational}}}, number)
-    if !isreal(Z0) || !isfinite(Z0) || !(real(Z0) > 0)
-        throw(ArgumentError(lazy"Port $(number) has reference impedance $(Z0), which must be finite, real, and positive."))
-    end
+    isreferenceimpedance(Z0) || throw(ArgumentError(lazy"Port $(number) has reference impedance $(Z0), which must be finite with a positive real part."))
     return nothing
 end
 
@@ -226,7 +236,18 @@ end
 An analysis port with the port number `number` and reference impedance `Z0`
 in Ohms. A `Port` identifies an electrical port for excitation and
 observation; excitation amplitudes belong to the analysis arguments, not to
-the circuit topology.
+the circuit topology. A source at the port drives its current into the
+port's first terminal, as written, and draws it from the second, in
+harmonic balance and in the transient alike; the port voltage is that of
+the first terminal against the second.
+
+`Z0` is a number, or a [`FrequencyDependent`](@ref) value of the
+frequency, finite with a positive real part at every mode frequency a
+solve reads it at; a complex one is allowed. The solvers normalize the
+port's waves as power waves (Kurokawa) against it, so that a passive
+circuit has `I - S S'` positive semidefinite whatever the reference; at
+a real reference these are the pseudo waves the network conversions
+such as [`ZtoS`](@ref) use, which differ from them at a complex one.
 
 By default the port owns a matched external source and load environment of
 impedance `Z0` acting across its two terminals, so a port needs no resistor
@@ -244,7 +265,9 @@ source and an impedance probe: a source on it drives its whole current into
 the circuit, and since the incident wave is that of the source current with
 nothing to absorb it, the reflection reported at the port is
 `S = 2Z/Z0 - 1` with `Z` the impedance across its terminals, so the
-impedance at the node is `Z = Z0 (1 + S)/2`.
+impedance at the node is `Z = Z0 (1 + S)/2`. It has no environment, so no
+noise enters the circuit there: the resistor which terminates it is a
+dissipative element of the circuit and the only source of that noise.
 
 Any further [`Resistor`](@ref) across the same terminals is an ordinary
 device resistor: it loads the port in parallel with the environment, it
@@ -293,7 +316,7 @@ showtermination(io::IO, ::NoPortTermination) = print(io, ", termination = nothin
 A mutual inductor with the dimensionless mutual coupling coefficient `K`
 coupling the two [`Inductor`](@ref) instances with identifiers `inductor1`
 and `inductor2` in the same circuit level. A mutual inductor couples two
-named inductor branches rather than nets, so it appears in the component
+named inductors rather than nets, so it appears in the component
 list with no entries in the connections:
 
 ```julia
@@ -308,6 +331,26 @@ in: with `K > 0` currents entering the first terminal of each inductor add
 flux to both, as with the dots of a SPICE coupling statement at the first
 named nodes, and reversing the terminals of one inductor, or the sign of
 `K`, opposes them.
+
+The coupling is of the two inductors themselves, two different ones. Any
+other inductor between the two nodes of a coupled one is in parallel with
+it and carries its own current, whether it is coupled too, to that
+inductor or to others, or not.
+
+The mutual inductance is `K*sqrt(abs(L1*L2))`, so that two inductances of
+opposite signs, which an effective model can need, couple through a real
+mutual inductance with `K` relative to their magnitudes, also where a
+complex inductance elsewhere in the circuit holds every inductance as a
+complex number.
+
+A passive set of coupled inductors has a positive semidefinite inductance
+matrix, `|K| = 1` being the semidefinite limit. At that limit a loop of
+perfectly coupled inductors whose circulating current reaches no node,
+two equal inductors coupled at `K = 1` across the same two nodes, is
+refused: no equation determines that current; draw them as one inductor. An indefinite one stores
+negative energy and its steady state may be unstable, which
+[`hbstability`](@ref) shows; it is not refused, since an effective model of
+an active or biased element can need one.
 
 In the netlist form of [`Circuit`](@ref) the entry names the two inductors
 in place of nodes, and the component is written `MutualInductor(K)` alone:
@@ -332,9 +375,12 @@ MutualInductor(K) = MutualInductor(K, nothing, nothing)
 
 A current-phase relation (CPR) specified by the coefficients of its
 polynomial expansion `f(φ) = coefficients[1]*φ + coefficients[2]*φ^2 + ...`,
-where `φ` is the reduced branch phase. The linear coefficient must equal one,
+where `φ` is the reduced phase across the element, its first terminal
+against its second (see [`NonlinearInductor`](@ref)), so that the terms of
+even degree turn with the order its terminals are written in. The linear
+coefficient must equal one,
 to `atol`, so that the `L0` of the containing [`NonlinearInductor`](@ref) is
-the small signal inductance. The object is callable and its analytic
+the small signal inductance; it is held as exactly one, whatever its type. The object is callable and its analytic
 derivative is available through [`cprderivative`](@ref).
 
 This supports specifying the effective nonlinearity of a SNAIL, SQUID,
@@ -374,15 +420,18 @@ function PolynomialCPR(coefficients::AbstractVector{T}; atol::Real = 1e-12) wher
     if isempty(coefficients)
         throw(ArgumentError("PolynomialCPR requires at least the linear coefficient."))
     end
-    c1 = coefficients[1]
-    if c1 isa Real && !isapprox(c1, one(c1); atol = atol)
+    c1 = coefficients[firstindex(coefficients)]
+    if !isapprox(c1, one(c1); atol = atol)
         throw(ArgumentError(lazy"The linear coefficient of a PolynomialCPR must equal one so that L0 is the small signal inductance; got $(c1). Rescale the coefficients and absorb the scale into L0."))
     end
     a = Vector{T}(undef, length(coefficients)+1)
     a[1] = zero(T)
-    for i in eachindex(coefficients)
-        a[i+1] = coefficients[i]
+    for (k, c) in enumerate(coefficients)
+        a[k+1] = c
     end
+    # the unit slope is held exactly, so that every linearization, about
+    # a pump or about zero phase, has the inductance L0
+    a[2] = one(T)
     return PolynomialCPR{T}(a)
 end
 
@@ -394,6 +443,14 @@ end
 # the coefficient vector agrees with
 Base.:(==)(p::PolynomialCPR, q::PolynomialCPR) = isequal(p.a, q.a)
 Base.hash(p::PolynomialCPR, h::UInt) = hash(p.a, hash(:PolynomialCPR, h))
+
+# The relation of an element read across it the other way: the current
+# `f(φ)` from its first terminal to its second is `-f(-φ)` from its second
+# to its first, the terms of even degree turned. `zero(a) - a` keeps the
+# constant term a positive zero, which equality and hashing distinguish
+# from a negative one.
+reversedcpr(p::PolynomialCPR{T}) where T = PolynomialCPR{T}(
+    T[iseven(k) ? a : zero(a) - a for (k, a) in enumerate(p.a)])
 
 """
     PolynomialCPRDerivative(a)
@@ -575,22 +632,6 @@ function derivativeinto!(out, r::JunctionRelations, phi)
 end
 
 """
-    negsecondat(r::JunctionRelations, phi)
-
-The negative of the second derivative of the relation of every junction
-at the branch phases `phi`, `sin.(phi)` for the Josephson relation: the
-change of the differential inductance with the phase, which the
-derivative of a linearization with respect to the phases carries. The
-counterpart of [`derivativeat`](@ref).
-"""
-negsecondat(r::JunctionRelations, phi) = negsecondinto!(similar(phi), r, phi)
-
-function negsecondinto!(out, r::JunctionRelations, phi)
-    allsinusoidal(r) && return out .= sin.(phi)
-    return applyrelationfirst!(out, phi, r.negsecond, r, sin)
-end
-
-"""
     hostrelations(r::JunctionRelations)
     hostrelations(r::JunctionRelations, rows::AbstractVector{Int})
 
@@ -716,9 +757,12 @@ end
     NonlinearInductor(L0, cpr)
 
 A two terminal nonlinear inductive element defined by its current-phase
-relation: `I(φ) = (phi0/L0)*cpr(φ)` where `φ` is the reduced branch phase,
-`L0` is the small signal inductance in Henries, and `cpr` is a callable with
-unit slope at zero. The solvers take its derivatives analytically, those
+relation: `I(φ) = (phi0/L0)*cpr(φ)` is the current through it from its
+first terminal to its second, where `φ` is the reduced phase of its first
+terminal against its second, `L0` is the small signal inductance in
+Henries, and `cpr` is a callable with unit slope at zero. A relation with
+terms of even degree is oriented, and writing the terminals the other way
+round reverses it. The solvers take its derivatives analytically, those
 of a [`PolynomialCPR`](@ref) through [`cprderivative`](@ref).
 
 This supports specifying the effective nonlinearity of a SNAIL, SQUID, or
@@ -1038,6 +1082,19 @@ end
 edgetolerance(f1::Real, fn::Real) = 8eps(Float64)*max(abs(f1), abs(fn))
 edgetolerance(f::AbstractVector) = edgetolerance(f[1], f[end])
 
+# the frequency `w` on the end knot `f1` or `fn` it is beyond by that
+# roundoff alone, whatever the table extrapolates by; the host's
+# evaluation and the device's kernel both read a table through it
+@inline function ontoedge(w, f1, fn)
+    tol = edgetolerance(f1, fn)
+    if f1 - tol <= w < f1
+        return oftype(w, f1)
+    elseif fn < w <= fn + tol
+        return oftype(w, fn)
+    end
+    return w
+end
+
 # whether a table holds the frequency `nu`, to the roundoff its
 # evaluation admits at the edges
 function tablecovers(t::TabulatedMatrixProvider, nu::Real)
@@ -1066,14 +1123,7 @@ end
 @inline function tablevalue!(d::AbstractMatrix{T}, p::TabulatedMatrixProvider, w) where T
     f = p.frequencies
     p.extrapolation == :zero && !tablecovers(p, w) && return fill!(d, zero(T))
-    # a frequency beyond an end knot by that roundoff alone is
-    # evaluated at the knot, whatever the block extrapolates by
-    edgetol = edgetolerance(f)
-    if f[1] - edgetol <= w < f[1]
-        w = f[1]
-    elseif f[end] < w <= f[end] + edgetol
-        w = f[end]
-    end
+    w = ontoedge(w, f[1], f[end])
     if w <= f[1]
         if p.extrapolation == :constant || length(f) == 1 || w == f[1]
             d .= view(p.values,:,:,1)
@@ -1618,12 +1668,19 @@ of `nadd` photons has `V[2,2] = G*nadd` (see [`noisequanta`](@ref) for a
 noise temperature); `V[1,1]` is what it emits backward out of its input,
 `(nbar + 1/2)*K[1,1]` for an input matched at its physical temperature.
 
-The condition is checked on the eigenvalues to `atol` when the block is
-built, at the samples where both the scattering data and `V` are stored,
-and at every frequency a solver evaluates the block at. `V` is also held
-to Hermitian symmetry, to `atol` of its largest entry, or of one for a
-covariance whose entries are below one (see
-[`checkblockcontract`](@ref)). A block with this model carries no
+The condition is checked to `atol` when the block is built, at the
+samples where both the scattering data and `V` are stored, and at every
+frequency a solver evaluates the block at. `atol` is relative to each
+port's own terms, `|V[p,p]| + (1 + sum_l |S[p,l]|^2)/2` and at least one
+quantum: `V - K/2 + atol*D` and `V + K/2 + atol*D` must be positive
+semidefinite with `D` the diagonal of those scales, and `V` is held to
+Hermitian symmetry, no entry of `V - V'` above `atol` times the geometric
+mean of the scales of its two ports (see [`checkblockcontract`](@ref)).
+A port near the vacuum is held to about `atol` quanta, a port at many
+quanta to `atol` of what it carries, and neither moves the other's
+tolerance. A covariance admitted below zero within it emits as the
+matrix it was admitted on, each port with at most `atol` of its scale
+more noise than `V` states. A block with this model carries no
 temperature: its noise is `V`, whatever the analysis temperature.
 
 With `completed = true` the covariance is completed to the commutation
@@ -1697,9 +1754,15 @@ A multiport component defined by its scattering parameters. `S` may be:
 - a callable of angular frequency returning a matrix (requires `nports`);
 - a tuple `(frequencies, values)` of tabulated data with `frequencies` in
   radians per second and `values` of size (nports, nports, nfrequencies);
-- a path to a Touchstone file of S, Y or Z parameters, from which the
-  reference impedances are also read; Y and Z parameters are converted to
-  S at those impedances.
+- a path to a Touchstone file of S, Y or Z parameters, or of the H or G
+  parameters of a two port, from which the reference impedances are also
+  read; the other parameters are converted to S at those impedances, and
+  mixed-mode data to single-ended data in the file's port order
+  (Touchstone 2.0, Appendix A). Frequencies
+  which are not finite in rad/s, data or converted scattering
+  parameters which are not finite, and data whose conversion is singular
+  (a pole of the scattering parameters) are errors, and so is a file the
+  reader refuses as malformed: each an `ArgumentError` naming the file.
 
 Tabulated data is interpolated with the cubic spline through each entry's
 samples (`interpolation = :cubic`, the default; `:linear` takes the chords
@@ -1710,7 +1773,14 @@ The harmonic balance solvers evaluate a block wherever their mixing
 products fall, which can be far outside the band the data covers, so measured data meant for them is better fitted with
 [`RationalScattering`](@ref), which extrapolates as a passive rational
 function and is passive at every frequency by construction, where any
-interpolant of passive samples can stray between and beyond them.
+interpolant of passive samples can stray between and beyond them. A
+solve holds a table to what the block declares at every frequency it
+reads it, except between the knots of a linear table, whose chords
+between passive samples are passive, and of a table declared
+[`Lossless`](@ref), whose interpolant is bounded when the block is built;
+a cubic table of a nearly lossless device whose spline overshoots
+`I - S S'` by more than `atol` there is refused, with `:linear` or a
+declared `Lossless()` as the remedy.
 
 `zref` is the reference impedance in Ohms, a scalar broadcast to all ports
 or a vector with one entry per port. For a Touchstone file the reference
@@ -1891,36 +1961,27 @@ end
 end
 
 # A stated zero frequency matrix is checked like the block's own data: its
-# size against the block, and passivity to the block's tolerance, the
-# smallest eigenvalue of `I - S S'` no lower than `-atol` (see
-# checkblockcontract), unless the block declared itself active with a
+# size against the block, and passivity to the block's tolerance (see
+# passivitymet! and checkblockcontract), unless the block declared itself active with a
 # `NoiseCovariance`.
 checkdcmodel(::ScatteringLimit, n::Int, noise, atol) = nothing
 function checkdcmodel(m::AbstractDCModel, n::Int, noise, atol)
     S0 = dcscatteringmatrix(m, n)
-    if !(noise isa NoiseCovariance)
-        margin = passivitymargin(S0)
-        margin >= -atol || throw(ArgumentError(lazy"the zero frequency scattering matrix is active at direct current: the smallest eigenvalue of I - S S' is $(margin), below -atol for the block's atol of $(atol). An active block has to declare its own noise with NoiseCovariance, as it does at every other frequency."))
+    if !(noise isa NoiseCovariance) && !passivitymet(S0, atol)
+        throw(ArgumentError(lazy"the zero frequency scattering matrix is active at direct current: the smallest eigenvalue of I - S S', each row in units of its own scale, is $(passivitymargin(S0)), below -atol for the block's atol of $(atol). An active block has to declare its own noise with NoiseCovariance, as it does at every other frequency."))
     end
     return nothing
 end
 
-# the reference impedances as a vector of `n` positive finite reals
+# the reference impedances as a vector of `n` reals, each a reference
+# impedance (see isreferenceimpedance) and real, at which the block's
+# pseudo waves and power waves are one
 function zrefvector(zref, n::Int)
-    if zref isa AbstractVector
-        if length(zref) != n
-            throw(DimensionMismatch(lazy"zref has length $(length(zref)) but the block has $(n) ports."))
-        end
-        z = collect(Float64, zref)
-    else
-        z = fill(Float64(zref), n)
-    end
-    for zi in z
-        if !(zi > 0) || !isfinite(zi)
-            throw(ArgumentError(lazy"Reference impedances must be positive and finite; got $(z)."))
-        end
-    end
-    return z
+    z = zref isa AbstractVector ? zref : fill(zref, n)
+    length(z) == n || throw(DimensionMismatch(lazy"zref has length $(length(z)) but the block has $(n) ports."))
+    all(zi -> zi isa Number && isreal(zi) && isreferenceimpedance(zi), z) ||
+        throw(ArgumentError(lazy"Reference impedances must be real, positive and finite; got $(z)."))
+    return collect(Float64, real.(z))
 end
 
 """
@@ -1943,43 +2004,6 @@ function preparenoise(noise::NoiseCovariance, n::Int)
 end
 preparenoise(noise, n::Int) = noise
 
-"""
-    commutationmargin(V::AbstractMatrix, K::AbstractMatrix)
-
-The smallest eigenvalue of `V - K/2` and of `V + K/2`, which is
-nonnegative when the symmetrized noise covariance `V` meets the commutation
-relations of the commutator `K`: `V + K/2` and `V - K/2` then factor into
-the channels of either kind (see [`NoiseCovariance`](@ref)).
-"""
-commutationmargin(V::AbstractMatrix, K::AbstractMatrix) =
-    min(minimum(eigvals(Hermitian(V - K/2))), minimum(eigvals(Hermitian(V + K/2))))
-
-"""
-    quantumnoisemargin(V::AbstractMatrix, S::AbstractMatrix)
-
-The [`commutationmargin`](@ref) of the noise covariance `V` against
-`K = I - S S'`, which is nonnegative when `V` is one a block with the
-scattering matrix `S` can add without violating the commutation
-relations.
-"""
-function quantumnoisemargin(V::AbstractMatrix, S::AbstractMatrix)
-    n = size(S, 1)
-    K = Matrix{Complex{Float64}}(I, n, n) - S*S'
-    return commutationmargin(Matrix{Complex{Float64}}(V), K)
-end
-
-"""
-    passivitymargin(S::AbstractMatrix)
-
-Return the minimum eigenvalue of I - S S', which is nonnegative for a
-passive scattering matrix.
-"""
-function passivitymargin(S::AbstractMatrix)
-    n = size(S,1)
-    M = Matrix{Complex{Float64}}(I, n, n) - S*S'
-    return minimum(real.(eigvals(Hermitian(M))))
-end
-
 # The largest singular value at which the dissipation `I - S'S` reaches
 # `-atol`, the passivity a block's data is held to (see
 # checkblockcontract): the level every test of a realization or a fit
@@ -1990,8 +2014,8 @@ passivelevel(atol) = sqrt(1 + atol)
     unitaritydeviation(S::AbstractMatrix)
 
 The largest absolute entry of `I - S S'`, which is zero for a lossless
-(unitary) scattering matrix. Unlike [`passivitymargin`](@ref) this sees
-gain as well as loss, so it is the quantity a lossless test compares
+(unitary) scattering matrix. Unlike passivity (see
+[`passivitymet!`](@ref)) this sees gain as well as loss, so it is the quantity a lossless test compares
 against a tolerance.
 """
 function unitaritydeviation(S::AbstractMatrix)
@@ -2022,7 +2046,8 @@ isharmonic(d, k, wp) = abs(d - k*wp) <= harmonictolerance*wp
 samefrequency(a, b, wp) = abs(a - b) <= ladderroundoff*(abs(a) + wp)
 
 """
-    checkblockcontract(block::ScatteringParameters, S, V, w; name = nothing)
+    checkblockcontract(block::ScatteringParameters, S, V, w; name = nothing,
+        remedy = "")
 
 Hold the data of `block` at the angular frequency `w` to what the block
 declares, and throw an `ArgumentError` saying where it does not. `S` is
@@ -2032,47 +2057,58 @@ known:
 
 - the data is finite;
 - a stated covariance is Hermitian, no entry of `V - V'` larger than the
-  covariance's `atol` times its largest entry, or than its `atol` for a
-  covariance of entries below one;
+  covariance's `atol` times the geometric mean of the scales of its row
+  and column (see [`hermitianskew`](@ref));
 - it is at least what the commutation relations require of the block,
-  the smallest eigenvalue of `V - K/2` and of `V + K/2` with `K = I - S S'`
-  (see [`quantumnoisemargin`](@ref)) no lower than `-atol` with the
-  covariance's `atol`, unless it is completed to them;
+  `V - K/2` and `V + K/2` with `K = I - S S'` positive semidefinite to the
+  covariance's `atol` of the scale of each row (see
+  [`commutationmet!`](@ref)), unless it is completed to them;
 - a block declared [`Lossless`](@ref) is unitary, no entry of `I - S S'`
   (see [`unitaritydeviation`](@ref)) larger than the block's `atol`;
-- any other block which does not state its noise is passive, the
-  smallest eigenvalue of `I - S S'` (see [`passivitymargin`](@ref)) no
-  lower than `-atol` with the block's `atol`.
+- any other block which does not state its noise is passive, `I - S S'`
+  positive semidefinite to the block's `atol` (see
+  [`passivitymet!`](@ref)).
+
+The scale of a row is the size of the terms its diagonal entry is formed
+from, and at least one (see [`commutationscale`](@ref)): a port at many
+quanta or behind a large gain is held to `atol` of its own terms, and
+loosens the verdict on no other port.
 
 `w` is `nothing` for data which is the same at every frequency, and
-`name` is the block's instance in a circuit; both are for the message.
+`name` is the block's instance in a circuit; both are for the message,
+which a passivity refusal ends with `remedy`, the change of the
+declaration which would admit the data, if any.
+
 The construction of a block holds every sample its data stores to this
 contract, and a solver holds the data it evaluates to it, so the same
 data is given the same verdict wherever it is read.
 """
 Base.@nospecializeinfer function checkblockcontract(@nospecialize(block::ScatteringParameters), S, V, w;
-        name = nothing)
+        name = nothing, remedy = "")
     subject = isnothing(name) ? "the scattering block" : "the scattering block at $(name)"
     at = isnothing(w) ? "" : " at $(w) rad/s"
     noise = block.noise
     if !isnothing(V)
         all(isfinite, V) || throw(ArgumentError(lazy"the noise covariance of $(subject) is not finite$(at)."))
-        skew = maximum(abs, V .- V'; init = 0.0)
-        tol = noise.atol*max(1.0, maximum(abs, V; init = 0.0))
-        skew <= tol || throw(ArgumentError(lazy"the noise covariance of $(subject) is not Hermitian$(at): the largest entry of V - V' is $(skew), against $(tol), the covariance's atol of its largest entry."))
+    end
+    isnothing(S) || all(isfinite, S) || throw(ArgumentError(lazy"the scattering matrix of $(subject) is not finite$(at)."))
+    n = block.nports
+    if !isnothing(V)
+        r = commutationscales!(Vector{Float64}(undef, n), V, S)
+        skew = hermitianskew(V, r)
+        skew <= noise.atol || throw(ArgumentError(lazy"the noise covariance of $(subject) is not Hermitian$(at): the largest entry of V - V', relative to the scale of its two ports, is $(skew), against the covariance's atol of $(noise.atol)."))
     end
     isnothing(S) && return nothing
-    all(isfinite, S) || throw(ArgumentError(lazy"the scattering matrix of $(subject) is not finite$(at)."))
     if noise isa NoiseCovariance
         (isnothing(V) || noise.completed) && return nothing
-        margin = quantumnoisemargin(V, S)
-        margin >= -noise.atol || throw(ArgumentError(lazy"the noise covariance of $(subject) is less than the commutation relations require$(at): the smallest eigenvalue of V - K/2 or V + K/2, with K = I - S S', is $(margin), below the covariance's atol of $(noise.atol). An amplifier of power gain G has to emit at least (G - 1)/2 at its output; see NoiseCovariance."))
+        K = Matrix{Complex{Float64}}(I, n, n) - S*S'
+        commutationmet!(Vector{Complex{Float64}}(undef, n*n), V, K, r, noise.atol) && return nothing
+        throw(ArgumentError(lazy"the noise covariance of $(subject) is less than the commutation relations require$(at): the smallest eigenvalue of V - K/2 or V + K/2, with K = I - S S' and each port in units of its own scale, is $(commutationmargin(V, K, r)), below the covariance's atol of $(noise.atol). An amplifier of power gain G has to emit at least (G - 1)/2 at its output; see NoiseCovariance."))
     elseif noise isa Lossless
         deviation = unitaritydeviation(S)
         deviation <= block.atol || throw(ArgumentError(lazy"$(subject) declares noise = Lossless(), but$(at) the largest entry of I - S S' is $(deviation), above its atol of $(block.atol). A block which dissipates must carry the noise its loss requires; use the default Passive() noise model."))
     else
-        margin = passivitymargin(S)
-        margin >= -block.atol || throw(ArgumentError(lazy"$(subject) is not passive$(at): the smallest eigenvalue of I - S S' is $(margin), below its atol of $(block.atol). An active block states its noise with NoiseCovariance."))
+        passivitymet(S, block.atol) || throw(ArgumentError(lazy"$(subject) is not passive$(at): the smallest eigenvalue of I - S S', each port in units of its own scale, is $(passivitymargin(S)), below its atol of $(block.atol). An active block states its noise with NoiseCovariance.$(remedy)"))
     end
     return nothing
 end
@@ -2146,7 +2182,13 @@ end
 # a 2 by 2 block of its diagonal, so the solve multiplies real entries of
 # `T` into the complex solution. A state matrix already quasi-upper-
 # triangular, as a fitted block's block diagonal one is, is its own form,
-# `Z` the identity, and `A`, `B` and `C` are held as they are. `poles[k]`
+# `Z` the identity, and `A`, `B` and `C` are held as they are. Any other is
+# balanced first by LAPACK's gebal, a diagonal similarity `D` of powers of
+# two which scales exactly and leaves no row of `A` out of proportion to
+# its column, and the form is that of `D^-1 A D`, with `D^-1 B` and `C D`:
+# a realization whose states are scaled apart has the accuracy of its
+# balanced one, which the Schur form of the unbalanced matrix loses in
+# its eigenvalues and its solves. `poles[k]`
 # is the eigenvalue of `T` at state `k`, a 2 by 2 block's pair laid out on
 # its two states, and `first[k]` the first nonzero row of column `k` of
 # `T`, where the back substitution's update from that column starts, so
@@ -2160,7 +2202,14 @@ struct ResolventFactors
 end
 function resolventfactors(A, B, C)
     Am, Bm, Cm = convert(Matrix{Float64}, A), convert(Matrix{Float64}, B), convert(Matrix{Float64}, C)
-    T, ZtB, CZ = isquasitriangular(Am) ? (Am, Bm, Cm) : (F = schur(Am); (F.T, F.Z'*Bm, Cm*F.Z))
+    T, ZtB, CZ = if isquasitriangular(Am)
+        Am, Bm, Cm
+    else
+        Ab = copy(Am)
+        _, _, d = LAPACK.gebal!('S', Ab)
+        F = schur(Ab)
+        F.T, F.Z'*(Bm ./ d), (Cm .* transpose(d))*F.Z
+    end
     first = [something(findfirst(!iszero, view(T, 1:k, k)), k) for k in axes(T, 2)]
     return ResolventFactors(T, ZtB, CZ, schureigenvalues(T), first)
 end
@@ -2492,8 +2541,7 @@ end
 # fitsampled).
 function checkpassive(p::RationalScatteringProvider; atol = 1e-8, normtested::Bool = false)
     A, B, C, D = p.A, p.B, p.C, p.D
-    margin = passivitymargin(D)
-    margin < -atol && throw(ArgumentError(lazy"The rational scattering block is not passive at infinite frequency: the minimum eigenvalue of I - D*D' is $(margin)."))
+    passivitymet(D, atol) || throw(ArgumentError(lazy"The rational scattering block is not passive at infinite frequency: the minimum eigenvalue of I - D*D', each row in units of its own scale, is $(passivitymargin(D))."))
     (size(A, 1) == 0 || normtested) && return nothing
     (; verdict, lower, frequency) = passivityassessment(A, B, C, D; atol = atol)
     verdict === :active && throw(ArgumentError(lazy"The rational scattering block is not passive: its largest singular value over all frequencies is at least $(lower), at $(frequency) rad/s, which is above the tolerance $(atol)."))
@@ -2640,8 +2688,16 @@ enough to the axis to be taken for crossings no value between them
 reaches. The caller is told so rather than given a side. The frequency
 axis alone is assessed: the stability of `A`, which passivity needs as
 well, is the caller's to check.
+
+The matrices are those of a real realization with `nz` states and `n`
+ports, as [`RationalScattering`](@ref) takes them: `A` of size
+`(nz, nz)`, `B` `(nz, n)`, `C` `(n, nz)` and `D` `(n, n)`, `nz` zero
+for a constant block and `n` one at least. Other shapes throw a
+`DimensionMismatch`, and complex or nonfinite entries or no ports an
+`ArgumentError`.
 """
 function passivityassessment(A, B, C, D; atol::Real = 1e-8)
+    A, B, C, D = realizationmatrices(A, B, C, D)
     level = passivelevel(atol)
     An, Bn, Cn, wscale = balancedrealization(A, B, C)
     # the largest singular value at `w` in the unit of the balanced
@@ -2780,7 +2836,7 @@ A [`ScatteringParameters`](@ref) block from the real state space
 realization `S(s) = D + C (s I - A)^(-1) B` of a passive rational
 multiport, with `A` the `nz` by `nz` state matrix, `B` `nz` by `nports`,
 `C` `nports` by `nz` and `D` `nports` by `nports`, all real and finite,
-`A` stable. The block is validated as passive to `atol` over every
+`nports` one at least and `A` stable. The block is validated as passive to `atol` over every
 frequency, its dissipation `I - S'S` no lower than `-atol` as its
 samples would be, by a search for its peaks and the crossing test of
 the level `sqrt(1 + atol)` (see [`passivityassessment`](@ref)), and it
@@ -2804,17 +2860,34 @@ instead, which needs no states.
 RationalScattering(A, B, C, D; zref = 50.0, grounded::Bool = true, noise = Passive(), atol::Real = 1e-8) =
     rationalblock(A, B, C, D; zref, grounded, noise, atol)
 
+# The matrices of a real realization `(A, B, C, D)` as `Float64` matrices,
+# whose shapes are checked: A (nz, nz), B (nz, nports), C (nports, nz)
+# and D (nports, nports), each two dimensional, real and finite, with a
+# port at least; nz may be zero, a block without states.
+function realizationmatrices(A, B, C, D)
+    all(M -> M isa AbstractMatrix, (A, B, C, D)) || throw(DimensionMismatch(
+        lazy"the realization's A, B, C and D must be matrices; got arrays of $(ndims(A)), $(ndims(B)), $(ndims(C)) and $(ndims(D)) dimensions."))
+    all(M -> all(isreal, M), (A, B, C, D)) ||
+        throw(ArgumentError("the realization must be real."))
+    Am, Bm, Cm, Dm = Matrix{Float64}(real(A)), Matrix{Float64}(real(B)),
+        Matrix{Float64}(real(C)), Matrix{Float64}(real(D))
+    n, nz = size(Dm, 1), size(Am, 1)
+    size(Dm) == (n, n) && size(Am) == (nz, nz) && size(Bm) == (nz, n) && size(Cm) == (n, nz) || throw(DimensionMismatch(
+        lazy"the realization needs A of size (nz, nz), B (nz, nports), C (nports, nz) and D (nports, nports); got $(size(Am)), $(size(Bm)), $(size(Cm)), $(size(Dm))."))
+    n > 0 || throw(ArgumentError("the realization has no ports: D is 0 by 0, and a block needs a port at least."))
+    all(M -> all(isfinite, M), (Am, Bm, Cm, Dm)) ||
+        throw(ArgumentError("the realization must be finite."))
+    return Am, Bm, Cm, Dm
+end
+
 # The block of a realization, validated as the constructor above says.
 # `normtested` is for a fit whose passivity the fitter has tested on its
 # residues (see fitsampled), which the validation would repeat; its
 # feedthrough is still checked.
 function rationalblock(A, B, C, D; zref, grounded::Bool, noise, atol::Real,
         normtested::Bool = false)
-    Am, Bm, Cm, Dm = Matrix{Float64}(A), Matrix{Float64}(B), Matrix{Float64}(C), Matrix{Float64}(D)
-    n, nz = size(Dm, 1), size(Am, 1)
-    size(Dm) == (n, n) && size(Am) == (nz, nz) && size(Bm) == (nz, n) && size(Cm) == (n, nz) || throw(DimensionMismatch(
-        lazy"the realization needs A of size (nz, nz), B (nz, nports), C (nports, nz) and D (nports, nports); got $(size(Am)), $(size(Bm)), $(size(Cm)), $(size(Dm))."))
-    all(M -> all(isfinite, M), (Am, Bm, Cm, Dm)) || throw(ArgumentError("the realization must be finite."))
+    Am, Bm, Cm, Dm = realizationmatrices(A, B, C, D)
+    n = size(Dm, 1)
     provider = RationalScatteringProvider(Am, Bm, Cm, Dm)
     # the eigenvalues are the poles the provider holds, in its groups and
     # its Schur factors
@@ -3022,7 +3095,16 @@ function touchstoneprovider(path::AbstractString, zref; interpolation::Symbol,
         extrapolation::Symbol, form::Symbol)
     # a file is tabulated data, which no form calls
     checknoform(form, "a Touchstone file")
-    ts = Touchstone.touchstone_load(path)
+    # the reader refuses a malformed file with an `ErrorException`, or
+    # with the `ArgumentError` or `OverflowError` of a number it cannot
+    # parse, none of which names the file: an argument error naming it, as
+    # the constructor's other refusals are
+    ts = try
+        Touchstone.touchstone_load(path)
+    catch err
+        err isa Union{ErrorException,ArgumentError,OverflowError} || rethrow()
+        throw(ArgumentError(lazy"The Touchstone file $(path) is refused by its reader: $(err.msg)"))
+    end
     filezref = collect(Float64, ts.reference)
     # any explicit `zref` is checked against the file, an explicit 50 Ohms
     # included; only an omitted one defers to the file
@@ -3034,31 +3116,176 @@ function touchstoneprovider(path::AbstractString, zref; interpolation::Symbol,
             throw(ArgumentError(lazy"The Touchstone file $(path) declares reference impedances $(filezref) Ohms but zref = $(zref) was supplied. The intent is ambiguous between correcting a mislabeled file and requesting renormalization, so this is an error; omit zref to use the file value."))
         end
     end
-    frequencies = 2 .* pi .* collect(Float64, ts.f)
+    frequencies = touchstonefrequencies(ts, path)
     provider = TabulatedMatrixProvider(frequencies, touchstonescattering(ts, path);
         interpolation = interpolation, extrapolation = extrapolation)
     return provider, filezref
 end
 
+# The angular frequencies of a Touchstone file, in rad/s, from the file's
+# in Hz: one which is not finite in Hz, or whose angular frequency
+# overflows, is an error naming the file and the frequency's index.
+function touchstonefrequencies(ts, path)
+    hz = collect(Float64, ts.f)
+    w = 2 .* pi .* hz
+    k = findfirst(!isfinite, w)
+    isnothing(k) || throw(ArgumentError(isfinite(hz[k]) ?
+        lazy"The Touchstone file $(path) states frequency $(k) as $(hz[k]) Hz, whose angular frequency 2π f overflows double precision; check the file's frequency unit and data." :
+        lazy"The Touchstone file $(path) states frequency $(k) as $(hz[k]) Hz, which is not finite; check the file's frequency unit and data."))
+    return w
+end
+
 # The network data of a Touchstone file as scattering parameters at the
 # file's reference impedances. Y and Z parameters are converted from
-# siemens and ohms with YtoS and ZtoS. A version 2 file states them so; a
-# version 1 file states them normalized to its R, `z = Z/R` and `y = Y R`,
-# and the loader multiplies every entry of such a file by R, which gives
-# back an impedance but leaves an admittance at `Y R^2`. In dB it
-# multiplies the decibels by R instead, which leaves nothing the data can
-# be read back from, so such a file is refused. Hybrid H and G parameters
-# mix impedances, admittances and ratios and are refused.
+# siemens and ohms with YtoS and ZtoS, and the hybrid H and G parameters of
+# a two port with hybridtoS. Mixed-mode data are converted to single-ended
+# data first. The reader scales the normalized data of a version 1 file
+# by its reference resistance as the specification states. Data which are not finite as read, scattering parameters which are
+# not finite after the conversion (one which overflows), and a conversion
+# which is singular (a pole of the scattering parameters) are errors
+# naming the file and the index of the first frequency at which they
+# occur.
 function touchstonescattering(ts, path)
     parameter = lowercase(ts.parameter)
     N = Array{Complex{Float64},3}(ts.N)
-    parameter == "s" && return N
-    (parameter in ("z", "y") && ts.version < 2 && lowercase(ts.format) == "db") && throw(ArgumentError(
-        lazy"The Touchstone file $(path) holds version 1 $(uppercase(ts.parameter)) parameters in dB, which the loader scales wrongly; write the data as RI or MA, or as a version 2 file."))
+    hybrid = parameter in ("g", "h")
+    mixed = !isempty(ts.mixedmodeorder)
+    nports = size(N, 1)
+    (parameter in ("s", "z", "y") || (hybrid && nports == 2 && !mixed)) ||
+        throw(ArgumentError(lazy"The Touchstone file $(path) holds $(uppercase(parameter)) parameters of $(nports) ports (mixed modes: $(mixed)); a scattering block reads S, Y or Z parameters, or the H or G parameters of a two port, so convert the data to one of those."))
+    k = firstnonfinite(N)
+    isnothing(k) || throw(ArgumentError(lazy"The Touchstone file $(path) holds $(uppercase(parameter)) data which are not finite as read at frequency $(k) of the file; check the file's data."))
     z = collect(Float64, ts.reference)
-    parameter == "z" && return ZtoS(N; portimpedances = z)
-    parameter == "y" && return YtoS(ts.version < 2 ? N ./ ts.R^2 : N; portimpedances = z)
-    throw(ArgumentError(lazy"The Touchstone file $(path) holds $(uppercase(ts.parameter)) parameters, which mix impedances, admittances and ratios; a scattering block reads S, Y or Z parameters, so convert the data to one of those."))
+    isempty(ts.mixedmodeorder) ||
+        mixedmodetosingleended!(N, parameter, ts.mixedmodeorder, z, path)
+    modes = mixed ? " from mixed modes" : ""
+    S = parameter == "s" ? N : try
+        toscattering(N, parameter, z)
+    catch err
+        err isa SingularException || rethrow()
+        # the first frequency at which the conversion is singular
+        k = findfirst(axes(N, 3)) do k
+            try
+                toscattering(N[:, :, k:k], parameter, z)
+                false
+            catch e
+                e isa SingularException || rethrow()
+                true
+            end
+        end
+        throw(ArgumentError(lazy"The Touchstone file $(path) gives no scattering parameters at frequency $(k) of the file: the conversion of its $(uppercase(parameter)) data$(modes) at the reference impedances $(z) Ohms is singular, a pole of the scattering parameters there; check the file's data and reference impedances."))
+    end
+    k = firstnonfinite(S)
+    isnothing(k) || throw(ArgumentError(lazy"The Touchstone file $(path) gives scattering parameters which are not finite at frequency $(k) of the file: the conversion of its $(uppercase(parameter)) data$(modes) at the reference impedances $(z) Ohms overflows; check the file's data and reference impedances."))
+    return S
+end
+
+# the scattering parameters at the reference impedances `z` of the Z, Y,
+# H or G data `N`, as `parameter` names them
+toscattering(N, parameter, z) =
+    parameter == "z" ? ZtoS(N; portimpedances = z) :
+    parameter == "y" ? YtoS(N; portimpedances = z) :
+    hybridtoS(N, parameter, z)
+
+# the index of the first frequency, the third dimension, at which `N` has
+# an entry which is not finite, or nothing
+firstnonfinite(N::AbstractArray{<:Any,3}) =
+    findfirst(k -> !all(isfinite, view(N, :, :, k)), axes(N, 3))
+
+# The scattering parameters of a two port at the reference impedances z
+# from its hybrid parameters, H for `[V1; I2] = H [I1; V2]` and G for
+# `[I1; V2] = G [V1; I2]`. Each states `A V + B I = 0`, and the waves
+# `a = (V + z I)/(2√z)` and `b = (V - z I)/(2√z)` turn it into
+# `(A √z - B/√z) b = -(A √z + B/√z) a`.
+function hybridtoS(N::Array{Complex{Float64},3}, parameter::String,
+        z::Vector{Float64})
+    S = similar(N)
+    r = sqrt.(z)
+    for k in axes(N, 3)
+        x = view(N, :, :, k)
+        A, B = parameter == "h" ?
+            ([1 -x[1, 2]; 0 -x[2, 2]], [-x[1, 1] 0; -x[2, 1] 1]) :
+            ([-x[1, 1] 0; -x[2, 1] 1], [1 -x[1, 2]; 0 -x[2, 2]])
+        P = A * Diagonal(r)
+        Q = B * Diagonal(1 ./ r)
+        S[:, :, k] = -((P - Q) \ (P + Q))
+    end
+    return S
+end
+
+# Mixed-mode network data in single-ended form, in place (Touchstone 2.0,
+# "[Mixed-Mode Order]" and Appendix A). The descriptors name the rows and
+# columns of the data: `S p` port p, `D p,q` and `C p,q` the differential
+# and common modes of the pair whose second port is its reference. With
+# the rows of T the single-ended ports' coefficients of each mode,
+# `S = T' Smm T`, `Y = T' Ymm T` and `Z = T' Zmm T`: for waves the rows of
+# D and C are `(e_p - e_q)/√2` and `(e_p + e_q)/√2`, for voltages
+# `e_p - e_q` and `(e_p + e_q)/2`, for currents `(e_p - e_q)/2` and
+# `e_p + e_q`, and `e_p` for S. Each port is named once by S or by one D
+# and one C of the same pair, whose reference impedances are equal. A row
+# of T has at most two coefficients, so the product is taken in two sparse
+# passes, `W = Nmm T` by columns and `T' W` by rows, quadratic in the
+# number of ports.
+function mixedmodetosingleended!(N::Array{Complex{Float64},3},
+        parameter::String, order, z::Vector{Float64}, path)
+    n = size(N, 1)
+    invalid() = throw(ArgumentError(lazy"The Touchstone file $(path) holds mixed-mode data whose [Mixed-Mode Order] $(order) does not name each of its $(n) ports once as single-ended or once in a differential and a common mode of the same pair."))
+    length(order) == n || invalid()
+    # the coefficients of the plus and the reference port of D and C
+    d, c = parameter == "s" ? (1/sqrt(2), 1/sqrt(2)) :
+        parameter == "y" ? (1.0, 0.5) : (0.5, 1.0)
+    # row i of T: the coefficient a[i] of port p[i] and b[i] of port q[i],
+    # q[i] = 0 for a single-ended port
+    p, q = zeros(Int, n), zeros(Int, n)
+    a, b = zeros(Float64, n), zeros(Float64, n)
+    # the pair of each port in D and in C, and its single-ended use
+    dpair, cpair = zeros(Int, n), zeros(Int, n)
+    single = falses(n)
+    for (i, (mode, ports)) in enumerate(order)
+        all(port -> 1 <= port <= n, ports) || invalid()
+        if mode == 'S' && length(ports) == 1
+            p[i] = ports[1]
+            (single[p[i]] || dpair[p[i]] != 0 || cpair[p[i]] != 0) && invalid()
+            single[p[i]] = true
+            a[i] = 1
+        elseif mode in ('D', 'C') && length(ports) == 2 && ports[1] != ports[2]
+            p[i], q[i] = ports
+            pair = mode == 'D' ? dpair : cpair
+            (single[p[i]] || single[q[i]] || pair[p[i]] != 0 || pair[q[i]] != 0) && invalid()
+            pair[p[i]], pair[q[i]] = q[i], p[i]
+            z[p[i]] == z[q[i]] || throw(ArgumentError(lazy"The Touchstone file $(path) holds mixed-mode data of the ports $(p[i]) and $(q[i]), whose reference impedances $(z[p[i]]) and $(z[q[i]]) differ; a differential and a common mode take one impedance for both ports."))
+            a[i] = mode == 'D' ? d : c
+            b[i] = mode == 'D' ? -d : c
+        else
+            invalid()
+        end
+    end
+    all(port -> single[port] || (dpair[port] != 0 && dpair[port] == cpair[port]), 1:n) || invalid()
+    W = Matrix{Complex{Float64}}(undef, n, n)
+    for k in axes(N, 3)
+        x = view(N, :, :, k)
+        fill!(W, 0)
+        for j in 1:n
+            for r in 1:n
+                W[r, p[j]] += a[j] * x[r, j]
+            end
+            if q[j] != 0
+                for r in 1:n
+                    W[r, q[j]] += b[j] * x[r, j]
+                end
+            end
+        end
+        fill!(x, 0)
+        for col in 1:n
+            for i in 1:n
+                x[p[i], col] += a[i] * W[i, col]
+                if q[i] != 0
+                    x[q[i], col] += b[i] * W[i, col]
+                end
+            end
+        end
+    end
+    return N
 end
 
 """
@@ -3168,7 +3395,8 @@ by default all of them, and `zref` gives their reference impedances. A
 port left out takes its termination into the block, so a stated
 covariance gains the noise that termination sends in, scattered to the
 ports the block keeps, at the temperature the solve records for it
-(`porttemperatures`).
+(`porttemperatures`); one without a termination (`portterminated`) sends
+none.
 `phase` rotates `H_k` by `exp(im*k*phase)`, the phase of the block's
 pump relative to the one the data was computed with, which matters when
 other elements of the circuit share the pump.
@@ -3209,11 +3437,15 @@ does (see [`NoiseCovariance`](@ref)), so it adds the noise its solve
 found, correlated across the modes, and its output obeys the
 commutation relations. Given by its harmonic transfer functions, the
 stated noise is one covariance provider per harmonic. `atol` is the
-tolerance of the block's data, relative to the square of the largest
-entry of the multi-mode scattering matrix: the consistency of the data
-of one periodic steady state, the losslessness declared or the
-commutation relations a stated covariance must satisfy, which the
-block is checked for on its stored data when it is built, a table at
+tolerance of the block's data: of the consistency of the data of one
+periodic steady state, relative to the square of the largest entry of
+the multi-mode scattering matrix, and of the losslessness declared or
+the commutation relations a stated covariance must satisfy, at each row,
+a port at a mode, relative to the terms of that row,
+`|V[p,p]| + (1 + sum_l |S[p,l]|^2)/2` and at least one (see
+[`checkpumpedblock`](@ref)), so that a high gain path does not loosen
+the verdict at a quiet port, which is held as an ordinary block's port
+is. The block is checked for these on its stored data when it is built, a table at
 its knots and a block of constants which does not convert at any one
 frequency, and over the modes of every solve, whatever outputs the
 solve is asked for, a callable and constants which convert being
@@ -3260,11 +3492,12 @@ struct LinearizedScattering{N,DM<:AbstractDCModel} <: AbstractComponent
     # seconds multiplying every harmonic but the zeroth, or nothing for
     # a block whose conversion is always on
     envelope::Any
-    # the tolerance of the block's data, relative to the square of the
-    # largest entry of its multi-mode scattering matrix: the consistency
-    # of the data, the declaration it must meet, with a covariance's own
-    # tolerance, when it is built and at every frequency a solve
-    # evaluates it at, and the entries taken as zero where the pump solve
+    # the tolerance of the block's data: the consistency of the data,
+    # relative to the square of the largest entry of its multi-mode
+    # scattering matrix, and the declaration it must meet, with a
+    # covariance's own tolerance, relative to the terms of each row (see
+    # checkpumpedblock), when it is built and at every frequency a solve
+    # evaluates it at; and the entries taken as zero where the pump solve
     # asks whether the block converts the conjugate of a mode
     atol::Float64
 end
@@ -3320,8 +3553,8 @@ function LinearizedScattering(H::AbstractVector, wp::Real; harmonics::AbstractVe
     declared = declaredtolerance(built)
     for nu in unique!(sort!(nus))
         rows, cols, K = pumpedfamily(built, (nu,))
-        v = pumpedviolation(built, rows, cols, K)
-        v <= declared || throw(ArgumentError(lazy"the block's data does not meet what it declares: over the modes its harmonics reach from $(nu) rad/s the violation of its losslessness or of the commutation relations of its stated covariance is $(v) of the square of its largest entry, against the $(declared) of atol and its noise model's. A device with loss or gain states its noise with NoiseCovariance; raise atol to admit a discrepancy of the data."))
+        v = pumpedviolation(built, rows, cols, K, declared)
+        isnothing(v) || throw(ArgumentError(lazy"the block's data does not meet what it declares: over the modes its harmonics reach from $(nu) rad/s the violation of its losslessness or of the commutation relations of its stated covariance is $(v) in units of the scale of each row, against the $(declared) of atol and its noise model's. A device with loss or gain states its noise with NoiseCovariance; raise atol to admit a discrepancy of the data."))
     end
     return built
 end
@@ -3442,7 +3675,8 @@ function LinearizedScattering(lin, wp::Real; ports = nothing, zref = 50.0,
         # temperature of that termination (the vacuum where the solve
         # records none)
         temps = hasproperty(lin, :porttemperatures) ? lin.porttemperatures : zeros(length(inports))
-        dropped = [(r, Float64(temps[r])) for r in eachindex(inports) if !(inports[r] in selected)]
+        terminated = hasproperty(lin, :portterminated) ? lin.portterminated : trues(length(inports))
+        dropped = [(r, Float64(temps[r])) for r in eachindex(inports) if !(inports[r] in selected) && terminated[r]]
         vsamples = Dict{Int,Vector{Tuple{Float64,Matrix{Complex{Float64}}}}}()
         for (a, mo) in enumerate(modes), (b, mi) in enumerate(modes), i in eachindex(wv)
             k = mo - mi
@@ -3487,8 +3721,8 @@ function LinearizedScattering(lin, wp::Real; ports = nothing, zref = 50.0,
     sq = Vector{Float64}(undef, nm)
     for i in eachindex(wv)
         sq .= wv[i] .+ modes .* wp
-        v = pumpedviolation(built, sq, pumpedharmonics(built, sq))
-        v <= declared || throw(ArgumentError(lazy"the block does not meet what it declares: at the frequency index $(i), over the modes of the solve, the violation of its losslessness or of the commutation relations of its stated covariance is $(v) of the square of its largest entry, against the $(declared) of atol and its noise model's. Declare its noise with noise = NoiseCovariance(linearized.Cnoise) from a solve with returnCnoise = true, leave a pump port out with the ports keyword, or raise atol to admit the discrepancy between the solves the tables hold at one frequency."))
+        v = pumpedviolation(built, sq, pumpedharmonics(built, sq), declared)
+        isnothing(v) || throw(ArgumentError(lazy"the block does not meet what it declares: at the frequency index $(i), over the modes of the solve, the violation of its losslessness or of the commutation relations of its stated covariance is $(v) in units of the scale of each row, against the $(declared) of atol and its noise model's. Declare its noise with noise = NoiseCovariance(linearized.Cnoise) from a solve with returnCnoise = true, leave a pump port out with the ports keyword, or raise atol to admit the discrepancy between the solves the tables hold at one frequency."))
     end
     return built
 end

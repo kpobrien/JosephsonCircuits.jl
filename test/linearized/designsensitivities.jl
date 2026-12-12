@@ -18,13 +18,19 @@ bytesallocated(f) = @allocated f()
     ws = 2*pi*(4.5:0.1:5.0)*1e9
     # the definitions at the parameters `p` as a dictionary, and finite
     # differences of the scattering parameters with the parameter `k`
-    # moved by a relative step
+    # moved by a relative step, of pump solves with double precision
+    # factors, which reach a residual far below the tolerance the
+    # difference divides
     defsat(values, p) = Dict{Any,Any}(pairs(values(p)))
+    exact = NewtonKrylov(preconditioner = JosephsonCircuits.FullJacobian(
+        StructuredFactorization(precision = Float64)))
     function fdS(circuit, values, p, k; h = 1e-6, kw...)
         x = p[k]
         at(y) = defsat(values, merge(p, NamedTuple{(k,)}((y,))))
-        Sp = hbsolve(ws, wp, src, (2,), (8,), circuit, at(x*(1 + h)); kw...).linearized.S
-        Sm = hbsolve(ws, wp, src, (2,), (8,), circuit, at(x*(1 - h)); kw...).linearized.S
+        Sp = hbsolve(ws, wp, src, (2,), (8,), circuit, at(x*(1 + h));
+            method = exact, kw...).linearized.S
+        Sm = hbsolve(ws, wp, src, (2,), (8,), circuit, at(x*(1 - h));
+            method = exact, kw...).linearized.S
         return vec((Array(Sp) .- Array(Sm))./(2*h*x))
     end
 
@@ -213,6 +219,28 @@ bytesallocated(f) = @allocated f()
         end
     end
 
+    @testset "a complex resistor carrying direct current" begin
+        # two branches of 30(1 + x) ± 30i Ohm in parallel have the real
+        # admittance 2 real(1/r), whose derivative in x at zero is zero
+        # while each branch's resistance moves; moving their imaginary
+        # parts instead equals the one real resistor |r|^2/(2 real(r))
+        rest = Any[(:p, 1, 0, Port(1)), (:j, 2, 0, JosephsonJunction(500e-12)), (:c, 2, 0, Capacitor(0.8e-12))]
+        pair = Circuit(vcat(rest, [(:r1, 1, 2, Resistor(:r1)), (:r2, 1, 2, Resistor(:r2))]))
+        single = Circuit(vcat(rest, [(:r, 1, 2, Resistor(:r))]))
+        Ic = JosephsonCircuits.LjtoIc(500e-12)
+        args = ([2pi*3e9], (2pi*5.75e9,), [(mode = (0,), port = 1, current = 0.85Ic),
+            (mode = (1,), port = 1, current = 0.005Ic)], (0,), (2,))
+        kw = (; dc = true, returnCM = false, returnQE = false, keyedarrays = false, rtol = 1e-12, method = Newton())
+        branch(x, real) = real ? 30.0*(1 + x) + 30.0im : 30.0 + 30.0im*(1 + x)
+        moved(real) = designsensitivities(pair, p -> (r1 = branch(p.x, real), r2 = conj(branch(p.x, real))),
+            (x = 0.0,), args...; jacobian = p -> reshape(real ? [30.0, 30.0] : [30.0im, -30.0im], 2, 1), kw...)
+        @test abs(only(moved(true).dSdp)) < 1e-9
+        r(x) = branch(x, false)
+        equivalent = designsensitivities(single, p -> (r = abs2(r(p.x))/(2real(r(p.x))),), (x = 0.0,), args...;
+            jacobian = p -> fill(30.0, 1, 1), kw...)
+        @test only(moved(false).dSdp) ≈ only(equivalent.dSdp) rtol = 1e-8
+    end
+
     @testset "rotating directions and shared parameters are exact" begin
         # a design parameter which ROTATES a complex component value (a
         # loss tangent) has a direction which is not parallel to the value,
@@ -388,6 +416,32 @@ bytesallocated(f) = @allocated f()
         fdl = vec((Array(Sp) .- Array(Sm))./(2h))
         @test norm(vec(Array(rl.dSdp(parameter = :theta))) .- fdl)/norm(fdl) < 1e-4
 
+        # a one port block beside the two ports, each with its own
+        # parameter: their derivative stamps differ in shape. The one port
+        # is a shunt resistance `R` to ground, constant, and its derivative
+        # `dS/dR = 2 Z0/(R + Z0)^2`
+        function makemixed(theta, R)
+            comps = Any[(:p1, 1, 0, Port(1; Z0 = Z0)),
+                (:b1, 1, 2, ScatteringParameters(seriesS(theta); nports = 2,
+                    derivatives = (theta = dS(theta),))),
+                (:b2, 2, ScatteringParameters(fill(complex((R - Z0)/(R + Z0)), 1, 1);
+                    derivatives = (R = fill(complex(2*Z0/(R + Z0)^2), 1, 1),))),
+                (:jj, 2, 0, JosephsonJunction(:Lj)),
+                (:cj, 2, 0, Capacitor(1000e-15))]
+            return Circuit(comps)
+        end
+        Rs = 2e4
+        rm = designsensitivities(makemixed(theta, Rs), values,
+            (theta = theta, R = Rs), ws, wp, src, (2,), (8,);
+            sensitivitymode = :forward)
+        for (k, x, hx, mk) in ((:theta, theta, h, t -> makemixed(t, Rs)),
+                (:R, Rs, 1e-6*Rs, r -> makemixed(theta, r)))
+            Sp = hbsolve(ws, wp, src, (2,), (8,), mk(x + hx), defsat(values, ())).linearized.S
+            Sm = hbsolve(ws, wp, src, (2,), (8,), mk(x - hx), defsat(values, ())).linearized.S
+            fdm = vec((Array(Sp) .- Array(Sm))./(2hx))
+            @test norm(vec(Array(rm.dSdp(parameter = k))) .- fdm)/norm(fdm) < 1e-4
+        end
+
         # a block which states no derivative depends on no parameter and
         # costs nothing
         plain = makeblk(theta; analytic = false)
@@ -437,10 +491,9 @@ bytesallocated(f) = @allocated f()
     @testset "many block parameters take the reverse order" begin
         # a fifty ohm line of instances of one series inductance block
         # ending in a pumped junction resonator, each block its own
-        # parameter through a block pair: past eight parameters per output
-        # port and mode pair the default order is the reverse one, whose
-        # cost does not grow with the parameters, so the bytes grow in
-        # proportion to the line
+        # parameter through a block pair: with this many parameters the
+        # default order is the reverse one, whose solves do not grow with
+        # the parameters, so the bytes grow in proportion to the line
         seriesL(L) = w -> (z = im*w*L/50.0;
             [z/(z+2) 2/(z+2); 2/(z+2) z/(z+2)])
         dseriesL(L) = w -> (z = im*w*L/50.0; d = 2im*w/(50.0*(z+2)^2);

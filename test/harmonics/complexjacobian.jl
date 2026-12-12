@@ -238,8 +238,9 @@ end
                 # explicit diagonals, so this also checks the mode indexed
                 # assembly against it.
                 A2 = copy(Asparse)
-                JosephsonCircuits.assemblesystemmatrix!(A2, lsys, wmodes;
-                    conjugatepump = conjugatepump)
+                lsysuse = conjugatepump ? deepcopy(lsys) : lsys
+                conjugatepump && (lsysuse.AoLjnmnzval .= conj.(lsysuse.AoLjnmnzval))
+                JosephsonCircuits.assemblesystemmatrix!(A2, lsysuse, wmodes)
                 @test isapprox(A2, Aref, atol = 1e-14)
             end
         end
@@ -290,6 +291,20 @@ end
             end
             @test isapprox(Matrix(d.Jx), A, atol = 1e-11)
         end
+    end
+
+    @testset "the pattern keeps the storage of its entries alone" begin
+        # a ladder with a junction, a resistor, a capacitor and an
+        # inductor on each pair: the merged columns overlap, so their bound
+        # is several times the entries, which the pattern gives back
+        n = 2000
+        A = spdiagm(-1 => -ones(n-1), 0 => fill(2.0, n), 1 => -ones(n-1))
+        R = spdiagm(0 => ones(n), 1 => -ones(n-1))
+        J = SparseVector(n, collect(1:n), fill(1e-9, n))
+        X, _ = JosephsonCircuits.plancomplexjacobian(ones(Int, 1, 1), J, 1, R, 1, n, 1, A, A, A; indextype = Int)
+        rows = rowvals(X)
+        @test length(rows) == 3n - 2
+        @test length(rows.ref.mem) <= length(rows) + length(rows) ÷ 7
     end
 
 end

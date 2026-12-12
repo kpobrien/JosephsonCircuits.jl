@@ -6,24 +6,23 @@ component values, drive or tone frequencies takes over: the aliased mode
 coupling index, the padded linear term with its augmentation
 ([`PaddedLinearTerm`](@ref)), the [`HBSystem`](@ref) with its transforms
 and workspaces, and what the method solves with: under [`NewtonKrylov`](@ref) the mode coupling
-preconditioner with its structure and symbolic factorization, the
-deflation candidates of the last converged solve under a
-[`Floquet`](@ref) preconditioner, and the Krylov vectors; under
-[`Newton`](@ref) and [`QuasiNewton`](@ref) the assembled Jacobian with
-its plan and the factorization with its fill reducing ordering. A circuit
-which injects direct current is solved by `Newton` in the canonical
-coordinates of its direct current block, whose Jacobian plan, ordering and
-factorization are built at every point rather than kept. Hand one
+preconditioner with its structure and symbolic factorization, and the
+Krylov vectors; under [`Newton`](@ref) the
+assembled Jacobian with its plan and the factorization with its fill
+reducing ordering. A circuit which injects direct current is solved by
+`Newton` in the canonical coordinates of its direct current block, whose
+Jacobian plan, ordering, factorization and state buffers are kept while
+their structure stays fixed. Its DC coefficients are refreshed at every
+point; a changed DC pattern or reference rebuilds the canonical workspace
+and discards the previous factors. Hand one
 as `reuse` to the method of [`hbnlsolve`](@ref) on a mode set and circuit
 matrices already built, which is the one [`hbcache`](@ref) calls; it is
 filled by the first solve and rebound to the new values by every later
 one, so a sweep pays for its transforms, index maps, orderings and
-factorization symbolics once, and each Newton-Krylov solve starts from
-the deflation subspace the previous one harvested rather than from
-nothing. The preconditioner keeps the coupling set an escalation or a
-measurement grew it to, since the next point of a sweep generally needs
-it too; [`JosephsonCircuits.reset!`](@ref) drops it. [`hbcache`](@ref)
-carries one for its sweeps. An [`ExternalSolver`](@ref) does not read it.
+factorization symbolics once. The preconditioner keeps the coupling set
+an escalation or a measurement grew it to, since the next point of a sweep
+generally needs it too; [`JosephsonCircuits.reset!`](@ref) drops it.
+[`hbcache`](@ref) carries one for its sweeps. An [`ExternalSolver`](@ref) does not read it.
 The kept objects are mutable and belong to one solve at a time: do not
 share a reuse between concurrent solves.
 
@@ -51,26 +50,144 @@ mutable struct HBReuse
     linear::Any        # the `PaddedLinearTerm`, refilled at each point
     sys::Any
     maps::Any          # the system's `ValueMaps`, found on first rebind
-    # the assembled real and complex Jacobians (their structure and value
-    # storage), whose plans the system holds and refreshes on rebind, and
-    # the factorization of the direct methods with its fill reducing
-    # ordering, refactorized at the next point
+    # the assembled real Jacobian (its structure and value storage), whose
+    # plan the system holds and refreshes on rebind, and the factorization
+    # of the direct method with its fill reducing ordering, refactorized
+    # at the next point
     jacobian::Any
-    complexjacobian::Any
     factorization::Any
+    canonical::Union{Nothing,CanonicalNewtonWorkspace}
     preconditioner::Any
     # the preconditioner spec of the method which built `preconditioner`
     preconditionerspec::Any
-    # the `FloquetState` of the last *converged* solve, whose candidates the
-    # next solve inherits; `nothing` without a deflation
-    recycling::Any
     krylov::Base.RefValue{Any}
     krylovcanonical::Base.RefValue{Any}
+    # what the system was last built or rebound from (`BoundInputs`): a
+    # solve from the same inputs, as a staged walk's polish at the point of
+    # its last probe is, rebinds nothing
+    bound::Any
 end
 
 HBReuse() = HBReuse(nothing, nothing, nothing, nothing, nothing, nothing,
-    nothing, nothing, nothing, nothing, nothing, nothing, Ref{Any}(nothing),
-    Ref{Any}(nothing))
+    nothing, nothing, nothing, nothing, nothing, Ref{Any}(nothing),
+    Ref{Any}(nothing), nothing)
+
+# the factors a reuse holds for its next solve given back at once, for a
+# reuse no solve follows (see `releasefactors!`): the preconditioner's and
+# the direct methods'. Only the reuses a solver makes for itself (a staged
+# walk's grids) are given back by the solver; a caller's (`hbcache`, a
+# `reuse` passed in) keeps its factors until `reset!` or the collector.
+function releasefactors!(reuse::HBReuse)
+    isnothing(reuse.preconditioner) || releasefactors!(reuse.preconditioner)
+    isnothing(reuse.factorization) || releasefactors!(reuse.factorization)
+    return reuse
+end
+
+# Everything a reuse holds given up, its factors given back first, so that
+# the next solve which takes it builds afresh as from a new one: a staged
+# walk's grid which the walk has grown past, which a retreat may still
+# solve on. On a device a collection then returns the arrays it dropped to
+# the memory pool, whose free part the budgets of the next grid measure
+# ([`freememory`](@ref)); cuDSS's factors were given back with the
+# factors. The host's collector finds them as it needs the memory.
+function discard!(reuse::HBReuse, backend)
+    releasefactors!(reuse)
+    fresh = HBReuse()
+    for f in fieldnames(HBReuse)
+        setfield!(reuse, f, getfield(fresh, f))
+    end
+    backend isa CPU || GC.gc(true)
+    return reuse
+end
+
+# The factors of each of `items` given back in a `finally`, every one
+# whatever another's release throws: the first release error is thrown
+# once all are released, unless the block the `finally` closes did not
+# finish (`finished` false), whose own error a release's must not mask.
+function releaseeach!(items, finished::Bool)
+    failure = nothing
+    for item in items
+        try
+            releasefactors!(item)
+        catch e
+            isnothing(failure) && (failure = e)
+        end
+    end
+    finished && !isnothing(failure) && throw(failure)
+    return nothing
+end
+
+"""
+    BoundInputs
+
+What a system is bound from, as an [`HBReuse`](@ref) records it: the
+circuit matrices `nm` and the mode set `frequencies`, held as objects, a
+copy of the `sources`, since a caller may refill its vector, and the tone
+frequencies `w`; `valid` is cleared while a setup rebinds the system and
+set once it has ([`recordinputs!`](@ref)). The record is written in
+place at each solve, so a reuse which solves point after point, as a gain
+map does, allocates none of it after the first.
+"""
+mutable struct BoundInputs{M<:CircuitMatrices,N}
+    nm::M
+    frequencies::Frequencies{N}
+    sources::Vector{SourceTuple{N}}
+    w::NTuple{N,Float64}
+    valid::Bool
+end
+
+"""
+    sameinputs(held, nm, frequencies, sources, w)
+
+Whether the record `held` ([`BoundInputs`](@ref)) is of these inputs: the
+same circuit matrices and mode set, and equal sources and tone
+frequencies. Every number the setup derives comes from these, so a system
+bound from `held` holds the numbers of these inputs already.
+
+The matrices are compared by identity, not by their numbers, which the
+caller may change: [`hbcache`](@ref) refills the arrays of the matrices it
+holds in place at each point (`assemblematrices!`). `CircuitMatrices` is
+immutable, so `===` compares its fields, and the refill returns one which
+shares the held arrays and differs from the held one in the vector of the
+component values it was refilled from, new at each point; a refill which
+kept that vector would make a moved point the held one here. A caller who
+writes other numbers into the matrices it hands in again hands in a new
+[`HBReuse`](@ref) with them.
+"""
+sameinputs(held, nm::M, frequencies::Frequencies{N}, sources, w) where {M,N} =
+    held isa BoundInputs{M,N} && held.valid && held.nm === nm &&
+    held.frequencies === frequencies && isequal(held.sources, sources) &&
+    held.w == w
+
+"""
+    recordinputs!(reuse::HBReuse, nm, frequencies, sources, w)
+    recordinputs!(reuse::HBReuse)
+
+Record in `reuse` that its system is bound from these inputs
+([`BoundInputs`](@ref)), in place when it holds a record of their types;
+without the inputs, mark the record it holds as of no system, which a
+setup does before it binds one, so that a setup which fails leaves no
+record of inputs the system does not hold.
+"""
+function recordinputs!(reuse::HBReuse, nm::M, frequencies::Frequencies{N},
+        sources::Vector{SourceTuple{N}}, w::NTuple{N,Float64}) where {M,N}
+    held = reuse.bound
+    if held isa BoundInputs{M,N}
+        held.nm = nm
+        held.frequencies = frequencies
+        copyto!(resize!(held.sources, length(sources)), sources)
+        held.w = w
+        held.valid = true
+    else
+        reuse.bound = BoundInputs{M,N}(nm, frequencies, copy(sources), w, true)
+    end
+    return reuse
+end
+function recordinputs!(reuse::HBReuse)
+    held = reuse.bound
+    held isa BoundInputs && (held.valid = false)
+    return reuse
+end
 
 # =========================================================================
 # The nonlinear harmonic balance solve.
@@ -84,8 +201,11 @@ const _DOC_NLKWARGS = """
     variables of the modified nodal analysis formulation. `x0`, `rtol`,
     `debugJacobian`, `returnsystem` and `assemblejacobian` apply to the
     direct and Krylov methods. A `Staged` method builds and warm starts its
-    own stages: it refuses `x0`, `debugJacobian = true` and `returnsystem =
-    true`, and ignores `rtol` and `assemblejacobian`.
+    own stages: it refuses `x0`, as the primary of a `Fallback` too,
+    `debugJacobian = true` and `returnsystem = true`, and ignores `rtol`
+    and `assemblejacobian`. A `Continuation`
+    solves its walk's first point, at no drive, from `x0`, and ignores
+    `rtol`.
 - `keyedarrays = true`: return `nodeflux` and `S` as keyed arrays with named
     axes rather than plain arrays.
 - `sensitivitynames = String[]`: the components, named by their
@@ -96,6 +216,18 @@ const _DOC_NLKWARGS = """
     Jacobian at the converged solution in the `operatingpoint` field, for
     sensitivities which include the shift of the operating point.
 - `backend = CPU()`: the KernelAbstractions backend the solve runs on.
+    The node blocks of two or more tones are eliminated level by level, on
+    the host's threads in KLU's order of the circuit graph or its nested
+    dissection, whichever a model of the host's elimination makes faster
+    (on one thread KLU's order), and on a device's multiprocessors in the
+    nested dissection. A device needs CUDA.jl for the default
+    preconditioner's structured factors, and CUDSS.jl as well for cuDSS's
+    ([`CUDSSFactorization`](@ref)): the direct method's, `Clusters()` and
+    `FullJacobian()` given without a factorization, and the clusters the
+    default falls back to where its structured factors do not fit, each
+    refused without it by an `ArgumentError` naming the choices left.
+    `BlockDiagonal()` takes single precision structured factors on a
+    device.
 - `debugJacobian = false`: instead of solving, return a named tuple with
     the residual and Jacobian functions and the ingredients they are
     assembled from, for building reference implementations in tests.
@@ -106,27 +238,59 @@ const _DOC_NLKWARGS = """
 - `assemblejacobian = true`: assemble the real Jacobian for `returnsystem`
     and for an [`ExternalSolver`](@ref); `false` skips the assembly when
     the external solver is matrix free.
-- `ftol`: deprecated, read as `atol` with a warning.
+- `ftol`: deprecated, read as `rtol` with a warning.
 - `switchofflinesearchtol`, `alphamin`: deprecated and ignored with a
     warning.
-- `factorization`: deprecated; beside the default method it solves with
-    `Newton(factorization = factorization)` with a warning, and beside
-    another method it is refused: the factorization is an option of the
-    method.
+- `factorization`: deprecated and ignored with a warning: the
+    factorization is an option of the method, such as
+    `Newton(factorization = ...)`.
 
-A solve which does not converge returns the last iterate with
-`solverinfo.converged = false` and warns with the reason it stopped, which
-is also the `reason` of its [`IterationInfo`](@ref) (`:iterations`,
-`:work`, `:linesearch`, `:progress`, `:nonfinite` or `:external`;
+A solve which does not converge returns with `solverinfo.converged =
+false` and warns with the reason it stopped, which is also the `reason` of
+its [`IterationInfo`](@ref) (`:iterations`, `:work`, `:linesearch`,
+`:progress`, `:precision`, `:stagnation`, `:memory`, `:nonfinite` or
+`:external`;
 [`stallmessage`](@ref) spells each out). Check `solverinfo.converged`
-before using the result."""
+before using the result. Its `nodeflux`, and the scattering parameters,
+the operating point and the direct current voltages taken from it, are
+those of one state, the drive at which `solverinfo.finalresidual` is the
+residual's norm being always the full drive asked for:
+- [`Newton`](@ref) and [`NewtonKrylov`](@ref): the last iterate the line
+    search accepted, which is the start when it accepted none (a line
+    search which found no decrease leaves the point it searched from).
+- [`Continuation`](@ref): the walk's last accepted point, at its own drive
+    scale, which is below one when the walk stopped short, its residual
+    taken at full drive; the start's last iterate, at no drive, when the
+    start did not converge.
+- [`Staged`](@ref): its final solve's last iterate, or, when it gave up
+    before one, the point it evaluates at full drive on the finest grid
+    (its last attempt at full drive on that grid, else its last converged
+    point, carried there; see [`stagedhbnlsolve`](@ref)).
+- [`Fallback`](@ref): the last attempt's, the fallback's when it ran,
+    with the primary's warning; a primary which does not fall back returns
+    its own.
+- [`ExternalSolver`](@ref): the `u` its function returned.
+Through [`hbcache`](@ref) a point which fails warm and cold returns the
+cold attempt's state, and the stored warm start stays as it was.
+
+A solve holds every equation, the current law of a node at a mode, to
+`rtol` of the currents its own elements carry, those of its node summed
+over the modes, plus `atol`, a current in amperes: each element between
+two nodes on the difference of their fluxes, each to ground on its node's,
+the inductive, conductive and capacitive ones each in magnitude, a
+junction on the root mean square of its current over the period, and the
+source. No other equation enters, so a weak part of a circuit is
+converged relative to itself whatever a strong part beside it carries. An
+equation whose residual is within the rounding of its own terms in the
+iteration's precision cannot be evaluated closer and is met there, after
+a step."""
 
 """
     hbnlsolve(w::NTuple{N,Any}, Nharmonics::NTuple{N,Int}, sources,
         circuit, circuitdefs; iterations = 1000,
         Nevaluationharmonics = map(i -> 2i, Nharmonics),
         maxintermodorder = Inf, dc = false, odd = true, even = false,
-        atol = 1e-8, rtol = 0.0, method = NewtonKrylov(), x0 = nothing,
+        rtol = 1e-8, atol = 0.0, method = DEFAULTMETHOD, x0 = nothing,
         keyedarrays = true,
         sensitivitynames = String[], returnoperatingpoint = false,
         frequencywindow = (0, Inf), backend = CPU(), debugJacobian = false,
@@ -140,8 +304,8 @@ inductor. [`hblinsolve`](@ref) linearizes the circuit about the operating
 point found here; [`hbsolve`](@ref) runs the two in sequence.
 
 The system is solved in a modified nodal analysis (MNA) formulation in the
-node flux basis: mutually coupled inductor branches and the ports of
-scattering blocks are assigned auxiliary branch current variables with
+node flux basis: the mutually coupled inductors and the ports of
+scattering blocks are assigned auxiliary variables, their currents, with
 their constitutive relations kept as explicit equations, which is
 algebraically equivalent to the nodal formulation wherever the latter is
 well posed. Promoting the
@@ -169,7 +333,10 @@ rejected with an `ArgumentError`. See `src/circuit/mna.jl`.
     GHz and (2\\*pi\\*5.0e9,2\\*pi\\*6.0e9) for a tone at 5 GHz and a tone at
     6 GHz. The frequencies should be non-commensurate. For commensurate
     frequencies, the lowest frequency should be provided here, and the other
-    added to `sources` with a mode index equal to the ratio. A frequency is
+    added to `sources` with a mode index equal to the ratio: tones with
+    two retained modes at the same frequency, the zero frequency included,
+    are refused with an `ArgumentError`, while tones commensurate only
+    through modes which are not retained are accepted. A frequency is
     a real number, or a name, as a component value may be, which
     `circuitdefs` gives a number.
 - `Nharmonics::NTuple{N,Int}`: the largest absolute harmonic index of each
@@ -185,9 +352,10 @@ rejected with an `ArgumentError`. See `src/circuit/mna.jl`.
     specifies two pumps where the frequency of the first pump would be
     1\\*wp1 + 0\\*wp2 and the second 0\\*wp1+1\\*wp2 where wp1 is the first
     pump frequency and wp2 is the second pump frequency. Both of the pumps are
-    applied to port 1 with currents Ip1 and Ip2, respectively. A current
-    may be a name, as a component value may be, which `circuitdefs` gives
-    a number.
+    applied to port 1 with currents Ip1 and Ip2, respectively. A source
+    drives its current into the port's first terminal (see [`Port`](@ref)).
+    A current may be a name, as a component value may be, which
+    `circuitdefs` gives a number.
 - `circuit`: a typed [`Circuit`](@ref) or a [`CompiledCircuit`](@ref). A
     `Circuit` is compiled with the default node ordering; for another one,
     pass `compile(circuit; sorting = ...)`.
@@ -197,7 +365,9 @@ rejected with an `ArgumentError`. See `src/circuit/mna.jl`.
 
 # Keywords
 - `iterations = 1000`: the maximum number of nonlinear solver iterations
-    before it returns unconverged.
+    before it returns unconverged; for a [`Staged`](@ref) method, those of
+    every solve of its walk together. An [`ExternalSolver`](@ref) given
+    none is not called, and its start is held to the tolerance.
 - `Nevaluationharmonics = map(i -> 2i, Nharmonics)`: the harmonics
     of each tone on the grid where the nonlinearity is sampled, at least
     `Nharmonics`. The nonlinear products of the retained modes reach
@@ -285,10 +455,11 @@ out=hbnlsolve(
         (mode=(1,),port=1,current=Ip),
     ],
     circuit,circuitdefs;dc=true,odd=true,even=false)
-# each entry, the direct current fluxes and the much smaller pump ones
+# each entry, the direct current fluxes and the much smaller pump ones,
+# within what the residual tolerance leaves of the pump ones
 all(isapprox.(out.nodeflux[:],
     ComplexF64[15.190313925948457 + 0.0im, 3.0295193148601166e-6 - 1.8979297617655687e-8im, 6.835392097204295 + 0.0im, -2.3940362470180187e-6 + 1.4998131089887555e-8im, -6.835392097216894 + 0.0im, -5.116465430387518e-6 + 3.2053573997775784e-8im];
-    rtol = 1e-8))
+    rtol = 1e-6))
 
 # output
 true
@@ -321,17 +492,31 @@ the general method.
 """
 function hbnlsolve(w::NTuple{N,Float64}, Nharmonics::NTuple{N,Int},
     sources::Vector{SourceTuple{N}}, psc::CompiledCircuit,
-    circuitdefs::Dict{Any,Any}; rtol = 0.0,
+    circuitdefs::Dict{Any,Any};
+    method::AbstractHBNonlinearSolver = DEFAULTMETHOD, kwargs...) where {N}
+    return solvemethod(w, Nharmonics, sources, psc, circuitdefs;
+        method = withfallback(method), kwargs...)
+end
+
+# The solves of `hbnlsolve` with `method` run as given. Each public method
+# of `hbnlsolve` hands over the attempts the caller's method runs
+# (`withfallback`), once, where it enters; the attempts of a `Fallback`, the
+# stages of a `Staged` and the walk of a `Continuation` reenter here, as do
+# `hbsolve` and `hbcache`, which choose the attempts where they enter, and
+# the checks which solve a point again with a method of their own.
+function solvemethod(w::NTuple{N,Float64}, Nharmonics::NTuple{N,Int},
+    sources::Vector{SourceTuple{N}}, psc::CompiledCircuit,
+    circuitdefs::Dict{Any,Any}; rtol = 1e-8,
     symfreqvar = nothing,
     iterations = 1000,
     Nevaluationharmonics::NTuple{N,Int} = map(i -> 2i, Nharmonics),
     maxharmonics = nothing,
     frequencywindow = (0, Inf),
     maxintermodorder = Inf, dc::Bool = false, odd::Bool = true,
-    even::Bool = false, x0 = nothing, atol = 1e-8, ftol = nothing,
+    even::Bool = false, x0 = nothing, atol = 0.0, ftol = nothing,
     switchofflinesearchtol = nothing, alphamin = nothing,
     factorization = nothing,
-    method::AbstractHBNonlinearSolver = NewtonKrylov(),
+    method::AbstractHBNonlinearSolver = DEFAULTMETHOD,
     keyedarrays::Bool = true,
     sensitivitynames::AbstractVector = String[],
     returnoperatingpoint::Bool = false,
@@ -340,22 +525,47 @@ function hbnlsolve(w::NTuple{N,Float64}, Nharmonics::NTuple{N,Int},
     warnnotconverged::Bool = true,
     ) where {N}
     # the deprecated symbolic frequency variable and keywords warn
-    # together, whichever method solves, and `ftol` is read as `atol`; in
+    # together, whichever method solves, and `ftol` is read as `rtol`; in
     # circuit/legacy.jl
     deprecations = String[]
     isnothing(symfreqvar) || (psc = frequencydependentcircuit(psc,
         circuitdefs, symfreqvar, deprecations))
-    atol = deprecatedsolverkeywords(deprecations, atol; ftol,
+    rtol = deprecatedsolverkeywords(deprecations, rtol; ftol,
         switchofflinesearchtol, alphamin, maxharmonics)
-    method = deprecatedfactorization(deprecations, method, factorization)
+    deprecatedfactorization(deprecations, factorization)
     warndeprecations(deprecations, :hbnlsolve)
+
+    # a `Fallback` with a `Staged` method runs each method as a solve of
+    # its own here, the `Staged` one cold, from no drive; any other is
+    # composed by the solve of the compiled circuit below. A system handed
+    # back is the primary's
+    if method isa Fallback && hasstaged(method)
+        # a start is refused by a `Staged` primary as by `Staged` alone, and
+        # cleared for a `Staged` retry, which starts cold
+        method.primary isa Staged && !isnothing(x0) &&
+            throw(ArgumentError(STAGEDSTART))
+        if !(returnsystem || debugJacobian)
+            # bound anew, so that the closure captures no variable this
+            # function assigns twice
+            return let psc = psc, rtol = rtol
+                fallbacksolve(method, iterations) do m, n
+                    solvemethod(w, Nharmonics, sources, psc, circuitdefs;
+                        rtol, iterations = n, Nevaluationharmonics,
+                        frequencywindow, maxintermodorder, dc, odd, even,
+                        x0 = m isa Staged ? nothing : x0, atol, method = m,
+                        keyedarrays, sensitivitynames, returnoperatingpoint,
+                        backend, assemblejacobian, warnnotconverged)
+                end
+            end
+        end
+        method = method.primary
+    end
 
     if method isa Staged
         # the continuation builds and warm starts the system of each of its
         # stages itself, so a start, or the system of one solve handed
         # back, has nothing to apply to
-        isnothing(x0) || throw(ArgumentError(
-            "`method = Staged()` warm starts each stage from the last and takes no `x0`; solve with the method of its stages to start from a point."))
+        isnothing(x0) || throw(ArgumentError(STAGEDSTART))
         (returnsystem || debugJacobian) && throw(ArgumentError(
             "`returnsystem = true` and `debugJacobian = true` hand back the system of one solve, and `method = Staged()` solves a continuation of systems at its own truncations and drives; build the system with the method of its stages."))
         return stagedhbnlsolve(method, w, Nharmonics, sources, psc,
@@ -363,7 +573,7 @@ function hbnlsolve(w::NTuple{N,Float64}, Nharmonics::NTuple{N,Int},
             Nevaluationharmonics = Nevaluationharmonics,
             frequencywindow = frequencywindow,
             maxintermodorder = maxintermodorder, dc = dc, odd = odd,
-            even = even, atol = atol,
+            even = even, rtol = rtol, atol = atol,
             keyedarrays = keyedarrays,
             sensitivitynames = sensitivitynames,
             returnoperatingpoint = returnoperatingpoint, backend = backend,
@@ -375,11 +585,13 @@ function hbnlsolve(w::NTuple{N,Float64}, Nharmonics::NTuple{N,Int},
         frequencywindow = frequencywindow)
     Nmodes = length(freq.modes)
 
-    # the matrices at the mode count
+    # the matrices at the mode count, whose type depends on the values of
+    # the definitions. The solve of the compiled circuit is called through
+    # `invokelatest`, a barrier inference does not cross: a plain call is
+    # also inferred for the abstract signature (one method matches), the
+    # whole solve and each method's path of an instance which never runs
     nm = numericmatrices(psc, circuitdefs; Nmodes = Nmodes)
-
-
-    return hbnlsolve(w, sources, freq, indices, psc, nm;
+    return Base.invokelatest(solvemethod, w, sources, freq, indices, psc, nm;
         rtol = rtol,
         iterations = iterations, x0 = initialguess(x0), atol = atol,
         method = method,
@@ -392,6 +604,9 @@ function hbnlsolve(w::NTuple{N,Float64}, Nharmonics::NTuple{N,Int},
         warnnotconverged = warnnotconverged,
         )
 end
+
+# why a `Staged` method refuses a start point
+const STAGEDSTART = "`method = Staged()` warm starts each stage from the last and takes no `x0`; solve with the method of its stages to start from a point."
 
 """
     pumpmodeset(w, Nharmonics, Nevaluationharmonics; dc = false,
@@ -432,9 +647,7 @@ end
 
 The nonlinear harmonic balance solve on an already compiled circuit `psc`
 with its matrices `nm`, at the mode set `frequencies` with
-its Fourier indices `indices`. This is what the other methods call after
-building those, with the inputs in their canonical forms
-([`tonefrequencies`](@ref), [`sourcetable`](@ref)); it takes every keyword
+its Fourier indices `indices`. It takes every keyword
 of the general method except the ones which describe the mode set
 (`Nharmonics`, `Nevaluationharmonics`, `maxintermodorder`,
 `frequencywindow`, `dc`, `odd`, `even`) and the deprecated ones (`ftol`,
@@ -496,10 +709,11 @@ out=hbnlsolve(
         (mode=(1,),port=1,current=Ip),
     ],
     frequencies, fi, psc, nm)
-# each entry, the direct current fluxes and the much smaller pump ones
+# each entry, the direct current fluxes and the much smaller pump ones,
+# within what the residual tolerance leaves of the pump ones
 all(isapprox.(out.nodeflux[:],
     ComplexF64[15.190313925948457 + 0.0im, 3.029519314860909e-6 - 1.8979297619056064e-8im, 6.835392097204296 + 0.0im, -2.394036246881364e-6 + 1.4998130573195207e-8im, -6.835392097216894 + 0.0im, -5.116465430251802e-6 + 3.2053573482853094e-8im];
-    rtol = 1e-8))
+    rtol = 1e-6))
 
 # output
 true
@@ -518,20 +732,57 @@ end
 function hbnlsolve(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     frequencies::Frequencies{N}, indices::FourierIndices{N},
     psc::CompiledCircuit, nm::CircuitMatrices;
+    method::AbstractHBNonlinearSolver = DEFAULTMETHOD, kwargs...) where {N}
+    return solvemethod(w, sources, frequencies, indices, psc, nm;
+        method = withfallback(method), kwargs...)
+end
+
+function solvemethod(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
+    frequencies::Frequencies{N}, indices::FourierIndices{N},
+    psc::CompiledCircuit, nm::CircuitMatrices;
     iterations = 1000, x0::Vector{ComplexF64} = ComplexF64[],
-    atol = 1e-8, rtol = 0.0,
-    method::AbstractHBNonlinearSolver = NewtonKrylov(),
+    rtol = 1e-8, atol = 0.0,
+    method::AbstractHBNonlinearSolver = DEFAULTMETHOD,
     keyedarrays::Bool = true,
     sensitivitynames::AbstractVector = String[],
     returnoperatingpoint::Bool = false,
     backend = CPU(), debugJacobian = false,
     returnsystem::Bool = false, assemblejacobian::Bool = true,
     reuse::Union{Nothing,HBReuse} = nothing,
-    warnnotconverged::Bool = true,
+    warnnotconverged::Bool = true, driver = nothing,
     ) where {N}
 
     method isa Staged && throw(ArgumentError(
         "a `Staged` method is solved by the general `hbnlsolve` method, which builds each stage's system."))
+    method isa Fallback && hasstaged(method) && throw(ArgumentError(
+        "a `Fallback` with a `Staged` method is solved by the general `hbnlsolve` method or `hbsolve`, which build each stage's system."))
+    # a `Fallback` runs each of its methods as a solve of its own from the
+    # start point `x0`, and a system handed back is the primary's. A retry which cannot solve with what the primary's
+    # reuse holds (`sharesreuse`) builds its own, so that the reuse stays
+    # the primary's for the next point
+    if method isa Fallback
+        (returnsystem || debugJacobian) || return let primary = method.primary
+            fallbacksolve(method, iterations) do m, n
+                solvemethod(w, sources, frequencies, indices, psc, nm;
+                    iterations = n, x0, atol, rtol, method = m, keyedarrays,
+                    sensitivitynames, returnoperatingpoint, backend,
+                    assemblejacobian, warnnotconverged,
+                    reuse = sharesreuse(primary, m, backend) ? reuse : nothing)
+            end
+        end
+        method = method.primary
+    end
+    # a `Continuation` walks the drive on the system of its inner
+    # Newton-Krylov method, which this function solves with the walk as its
+    # driver. The walk's solve is handed over through `invokelatest`, a
+    # barrier inference does not cross, so that a solve of another method
+    # inferred with its method unknown does not compile the walk
+    method isa Continuation && return Base.invokelatest(solvemethod, w, sources,
+        frequencies, indices, psc, nm; iterations, x0, atol, rtol,
+        method = method.inner,
+        keyedarrays, sensitivitynames, returnoperatingpoint, backend,
+        debugJacobian, returnsystem, assemblejacobian, reuse,
+        warnnotconverged, driver = ContinuationRun(method.path, 0.0, 1.0))
     # the problem object an external solver is handed lives on the host
     method isa ExternalSolver && !(backend isa CPU) && throw(ArgumentError(
         lazy"an `ExternalSolver` is handed the problem on the host, and `backend` = $(backend) is not; solve it with the default `backend = CPU()`."))
@@ -540,24 +791,28 @@ function hbnlsolve(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     !isnothing(reuse) && (returnsystem || debugJacobian) && throw(ArgumentError(
         "`returnsystem = true` and `debugJacobian = true` hand the system back, which a reuse would rebind at its next solve; build it without `reuse`."))
     precision = solverprecision(method)
-    # the sparse factorization of the direct methods, chosen for where the
+    # the sparse factorization of the direct method, chosen for where the
     # solve runs when none is given
     directfactorization = something(
-        method isa Newton || method isa QuasiNewton ? method.factorization : nothing,
+        method isa Newton ? method.factorization : nothing,
         defaultfactorization(backend))
+    method isa Newton && !(backend isa CPU) &&
+        directfactorization isa CUDSSFactorization && !cudssloaded() &&
+        throw(ArgumentError(
+            "`Newton()` on a device factorizes with cuDSS (CUDSSFactorization), which needs CUDSS.jl, which is not loaded: load it (`using CUDSS`), solve with the default `method`, Newton-Krylov (`Fallback(NewtonKrylov(), NewtonKrylov(linesearch = Backtracking(model = :merit)))`), whose structured factors need CUDA.jl alone, or solve on the host (`backend = CPU()`)."))
 
-    # what the method asks of the setup: which Jacobians are assembled,
-    # which representation of the linear term is built, and whether a
-    # previous solve's objects are taken over; see `nonlinearsetup`
+    # what the method asks of the setup: which Jacobians are assembled and
+    # whether a previous solve's objects are taken over; see
+    # `nonlinearsetup`
     reusing = !isnothing(reuse) && !(method isa ExternalSolver)
-    needjx = method isa QuasiNewton || debugJacobian
-    devicex = method isa QuasiNewton && !(backend isa CPU)
-    needjr = method isa Newton || debugJacobian ||
-        ((returnsystem || method isa ExternalSolver) && assemblejacobian) ||
-        returnoperatingpoint
-    realrepresentation = method isa Newton || method isa NewtonKrylov ||
-        method isa ExternalSolver || debugJacobian || returnoperatingpoint ||
-        returnsystem
+    # A problem returned to the caller never enters the nonlinear solver.
+    needjx = !returnsystem && debugJacobian
+    needjr = returnsystem ? assemblejacobian :
+        (method isa Newton || debugJacobian || returnoperatingpoint ||
+        (method isa ExternalSolver && assemblejacobian))
+    atol >= 0 || throw(ArgumentError(lazy"`atol` = $(atol) must be nonnegative."))
+    0 <= rtol < Inf || throw(ArgumentError(
+        lazy"`rtol` = $(rtol) must be finite and nonnegative."))
     # fail immediately, with the actual cause, if any component value
     # still depends on a parameter which was not assigned a numerical
     # value in circuitdefs (a frequency dependent value carries a closure
@@ -568,14 +823,18 @@ function hbnlsolve(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     foreach(n -> componentindex(psc, n), sensitivitynames)
     m = nonlinearmatrices(nm, w, psc.componenttypes,
         calcmodefreqs(w, frequencies.modes))
+    # a reused system bound from these inputs keeps its numbers; the
+    # record holds none while the setup binds, and these once it has
+    samebound = reusing && sameinputs(reuse.bound, nm, frequencies, sources, w)
+    reusing && recordinputs!(reuse)
     s = nonlinearsetup(w, sources, frequencies, indices, psc, m, x0,
         backend, precision, reusing ? reuse : nothing;
-        needjx = needjx, needjr = needjr, devicex = devicex,
-        realrepresentation = realrepresentation)
-    (; sys, x, F, xr, Fr, modelayout, Jxb, Jr, complexjacobianplan,
+        needjx = needjx, needjr = needjr, samebound = samebound)
+    reusing && recordinputs!(reuse, nm, frequencies, sources, w)
+    (; sys, x, F, xr, Fr, modelayout, Jx, Jr, complexjacobianplan,
         realjacobianplan, canonwork, dcplan, dcsol, dcexplicit,
         bnm, bnmsource, Lscale, gaugeindices, floatingcomponents,
-        coupledbranches, Nnodal, wmodes, wmodesm, wmodes2m, parts,
+        subnetworks, coupledbranches, Nnodal, wmodes, wmodesm, wmodes2m, parts,
         Amatrixindices, Ljb, Ljbm, Lb, Rbnmout, invLnm, Gnm, Cnm, Nmodes,
         Nbranches, phimatrix, relations, modes, portindices, portnumbers,
         portimpedances, nodeindices, componenttypes, Nnodes, fj!,
@@ -586,23 +845,17 @@ function hbnlsolve(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     if dcexplicit && method isa Newton && !(backend isa CPU)
         throw(ArgumentError("a circuit which injects direct current is solved with an assembled canonical Jacobian under `Newton()`, and that assembly is host only. Use `NewtonKrylov()` on this backend, which is matrix free, or run `Newton()` on the CPU."))
     end
-    if dcexplicit && method isa QuasiNewton
-        throw(ArgumentError("a circuit which injects direct current is solved with the average voltages as unknowns, which needs the real system; `QuasiNewton()` solves the complex holomorphic one. Use `NewtonKrylov()`, `Newton()` or an `ExternalSolver`."))
-    end
 
-    # The residual is a sum of terms whose size is set by the applied
-    # source, so no iteration can push it below the rounding error of that
-    # sum. The scale (see `calcsolverscale`) comes from the port impedances,
-    # and a circuit whose interior sits at a very different impedance is
-    # left with a scaled source many orders above one and a rounding floor
-    # above the default `atol`. Asking for less than the floor is asking the
-    # iteration to converge on noise, so the tolerance is raised to the
-    # floor when the floor is larger. The floor is a `sqrt(n)*eps`
-    # accumulation over the terms with room to spare, in the precision the
-    # iteration evaluates the residual in; for a circuit driven near its
-    # characteristic impedance and solved in double precision it is far
-    # below `atol`.
-    atol = max(atol, roundingfloor(length(xr), precision, bnmsource))
+    # Each equation is held to `rtol` of the currents its own elements
+    # carry, those of its node over the modes, plus `atol`, a current in
+    # amperes, in the units of the equations, and to the rounding of its
+    # own terms in the precision the iteration evaluates the residual in
+    # (`HBResidualScale`): no other equation, no norm of the source and no
+    # scale of the system enters its verdict. A continuation holds each of
+    # its points to the scale at that point's drive.
+    scale = HBResidualScale(sys, Nnodal, Nmodes, subnetworks; rtol,
+        atol = atol*currentscale(Lscale))
+    isnothing(canonwork) || (scale = CanonicalResidualScale(scale, canonwork))
 
     # use this for debugging purposes to return the residual and Jacobian
     # functions along with the ingredients from which the Jacobians are
@@ -622,11 +875,13 @@ function hbnlsolve(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
             # the structure the preconditioner of the problem reads
             parts..., Ljb=Ljb, Lscale=Lscale, invLnm=invLnm, Gnm=Gnm,
             Cnm=Cnm,
-            # the tolerances a solve would hold its root to
-            atol=atol, rtol=rtol)
+            # the scale a solve would hold its root to, and the norm of
+            # the residual it asks for at the start point
+            scale=scale,
+            atol=starttolerance(scale, fjreal!, canonwork, xr, backend, precision))
     end
     if debugJacobian
-        return (F=F, x=x, Fr=Fr, xr=xr, Jx=Jxb, Jr=Jr, fj=fj!, fjreal=fjreal!,
+        return (F=F, x=x, Fr=Fr, xr=xr, Jx=Jx, Jr=Jr, fj=fj!, fjreal=fjreal!,
             canonicalwork=canonwork, dcexplicit=dcexplicit,
             sys=sys, Nnodal=Nnodal,
             gaugeindices=gaugeindices, floatingcomponents=floatingcomponents,
@@ -640,37 +895,48 @@ function hbnlsolve(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
             wmodes2m=wmodes2m)
     end
 
-    # Solve the nonlinear system. The canonical layout is supported by the
-    # matrix-free path; the assembled Jacobian methods would additionally
-    # need the permuted Jacobian `P J P'`, which is not implemented, so the
-    # request is refused rather than ignored.
-    # The direct methods factorize into a cache which a reuse carries to
+    # The direct method factorizes into a cache which a reuse carries to
     # the next point, with the fill reducing ordering chosen for the
     # Jacobian's pattern and the last factorization's symbolic analysis
-    factorizationcache = if !reusing || !(method isa Newton ||
-            method isa QuasiNewton)
-        FactorizationCache()
+    # with the node blocks of the Jacobian, whose graph the ordering takes:
+    # every mode of a node, its real and imaginary parts and the real part
+    # alone of a self conjugate mode
+    nscalar = isnothing(canonwork) ? 0 : canonicaldim(canonwork.layout) - modelayout.rdim
+    directfactorization = factorizationlayout(directfactorization,
+        modelayout; nscalar, backend, leading = parts.leading)
+    nodeblock = !isnothing(canonwork) ? 1 : noderows(modelayout)
+    direct = method isa Newton
+    factorizationcache = if !reusing || !direct
+        FactorizationCache(; blocksize = nodeblock)
     elseif isnothing(reuse.factorization)
-        reuse.factorization = FactorizationCache()
+        reuse.factorization = FactorizationCache(; blocksize = nodeblock)
     else
         reuse.factorization
     end
-    info, dccanonical = if method isa QuasiNewton
-        solvequasinewton!(method; x, F, Jxb, fj!, backend, iterations, atol,
-            rtol, directfactorization, factorizationcache)
-    elseif method isa Newton
-        solvenewton!(method; x, F, xr, Fr, modelayout, Jr, canonwork,
-            fjreal!, backend, iterations, atol, rtol, directfactorization,
-            factorizationcache)
-    elseif method isa NewtonKrylov
-        solvenewtonkrylov!(method; sys, x, F, xr, Fr, modelayout, canonwork,
-            parts, fjreal!, backend, iterations, atol, rtol,
-            reuse = reusing ? reuse : nothing, precision)
-    elseif method isa ExternalSolver
-        solveexternal!(method; sys, x, F, xr, Fr, modelayout, Jr, canonwork,
-            parts, backend, iterations, atol, rtol)
-    else
-        throw(ArgumentError("Method $(method) is not defined."))
+    finished = false
+    info, dccanonical = try
+        solved = if method isa Newton
+            solvenewton!(method; x, F, xr, Fr, modelayout, Jr, canonwork,
+                fjreal!, backend, iterations, scale,
+                directfactorization, factorizationcache,
+                reuse = reusing ? reuse : nothing)
+        elseif method isa NewtonKrylov
+            solvenewtonkrylov!(method; sys, x, F, xr, Fr, modelayout,
+                canonwork, parts, fjreal!, backend, iterations, scale,
+                reuse = reusing ? reuse : nothing, precision,
+                recoveryshift = RECOVERYSHIFT*Float64(first(w)), driver)
+        elseif method isa ExternalSolver
+            solveexternal!(method; sys, x, F, xr, Fr, modelayout, Jr,
+                canonwork, parts, backend, iterations, scale)
+        else
+            throw(ArgumentError("Method $(method) is not defined."))
+        end
+        finished = true
+        solved
+    finally
+        # the direct method's factors, which no reuse carries to another
+        # point, given back however the solve ends (see `releasefactors!`)
+        direct && !reusing && releaseeach!((factorizationcache,), finished)
     end
     # the converged canonical state of an explicit direct current block is
     # the point the whole system is differentiated at, and its average
@@ -679,28 +945,131 @@ function hbnlsolve(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     isnothing(dccanonical) || (dcsol = dcsolutionfrom(dcplan,
         dccanonical[voltagerange(canonwork.layout)]))
 
-    # the checks of the accepted point hold it to the tolerance the solve
-    # stopped at, which a relative tolerance may have set
-    return nonlinearoutputs(; psc, info, dcsol, dccanonical, w, frequencies,
-        atol = max(atol, rtol*info.normresidual[1]), keyedarrays,
-        returnoperatingpoint, sys, x, F, modelayout,
-        warnnotconverged, Jr, canonwork, dcplan, bnm, bnmsource,
-        Lscale, gaugeindices, coupledbranches, Nnodal, wmodes, Ljb,
-        Ljbm, Lb, Rbnmout, Nmodes, Nbranches, phimatrix, relations, modes,
-        portindices, portnumbers, portimpedances, nodeindices, componenttypes,
-        Nnodes, sources, reused = reusing)
+    if !info.converged && warnnotconverged
+        @warn lazy"Solver did not converge: $(stallmessage(info))."
+    end
+    info.converged && warnnotconverged &&
+        acceptjunctions(sys, x, Ljb, wmodes, psc)
+    nodeflux, S = pumpoutputs(x, Nnodal, sources, modes, portindices,
+        portnumbers, portimpedances, nodeindices, componenttypes, wmodes,
+        psc.nodenames, keyedarrays)
+    operatingpoint = returnoperatingpoint ? solveoperatingpoint(sys, x, Jr,
+        phimatrix, reusing, Nbranches, bnm, relations, dccanonical, canonwork,
+        modelayout, Lscale, wmodes, Nmodes) : nothing
+    solverinfo = SolverInfo(AbstractStageInfo[info], info.normresidual[1],
+        info.normresidual[end], info.converged, NaN, rtol, atol, precision)
+    # the branch vectors are those of the circuit matrices handed in, which
+    # a cache refills in place at its next point, so the solution holds
+    # copies; the incidence matrix is topology and never written, nor are
+    # the tables of the compiled circuit, while the data its relations and
+    # blocks hold by reference is hashed as the solve found it
+    return NonlinearHB(w, frequencies, nodeflux, Rbnmout, copy(Ljb), copy(Lb),
+        copy(Ljbm), Nmodes, Nbranches, psc.nodenames, portnumbers, modes, S,
+        solverinfo, operatingpoint, dcvoltages(dcsol, psc.nodenames, keyedarrays),
+        copy(sources), scatteringblockcurrents(x, psc, Nmodes, Lscale), psc,
+        equationhashes(psc))
 end
 
 """
-    roundingfloor(n, precision, b; margin = 16)
+    fallbacksolve(solve, m::Fallback, iterations)
 
-The residual norm below which an iteration in `precision` over `n`
-unknowns cannot drive a residual whose terms are of the size of the source
-`b`: the `sqrt(n)*eps(precision)` accumulation of the rounding of a sum of
-terms of size `norm(b)`, times `margin` for room to spare.
+The solve of a [`Fallback`](@ref): `solve(method, n)` with the primary
+within `iterations` Newton steps, and, when it stalled after a damped step
+(`fallsback`), with the fallback from the start point within the steps
+left, a fallback which is a `Fallback` itself by this function, so that
+`solve` is handed plain methods only. The messages of each attempt are
+held until it is known which is the outcome (`HeldMessages`): the
+fallback's when it converged, otherwise the primary's, whose reason the
+solve reports; an attempt which throws is the outcome, and its messages
+are released before the error goes on. The record holds every attempt, the primary's first, and
+the residual at the start point the primary began from.
 """
-roundingfloor(n::Integer, precision::Type{<:AbstractFloat}, b; margin = 16) =
-    margin*sqrt(n)*eps(precision)*norm(b)
+function fallbacksolve(solve, m::Fallback, iterations)
+    held = HeldMessages(Base.CoreLogging.current_logger())
+    attempt = withheld(() -> solve(m.primary, iterations), held)
+    if !fallsback(attempt.solverinfo, iterations)
+        release!(held)
+        return attempt
+    end
+    heldagain = HeldMessages(Base.CoreLogging.current_logger())
+    again = withheld(heldagain) do
+        left = iterations - stepsof(attempt.solverinfo)
+        m.fallback isa Fallback ? fallbacksolve(solve, m.fallback, left) :
+            solve(m.fallback, left)
+    end
+    release!(again.solverinfo.converged ? heldagain : held)
+    si = again.solverinfo
+    prepend!(si.stages, attempt.solverinfo.stages)
+    return withsolverinfo(again, SolverInfo(si.stages,
+        attempt.solverinfo.initialresidual, si.finalresidual, si.converged,
+        si.sourcefold, si.rtol, si.atol, si.precision))
+end
+
+# the solution `out` with the record `si` in place of its own
+function withsolverinfo(out, si::SolverInfo)
+    names = fieldnames(typeof(out))
+    vals = Any[getfield(out, f) for f in names]
+    vals[findfirst(==(:solverinfo), names)] = si
+    return typeof(out)(vals...)
+end
+
+"""
+    sharesreuse(primary, m, backend)
+
+Whether the method `m` of a [`Fallback`](@ref) solves with the
+[`HBReuse`](@ref) its `primary` fills on `backend`: a system in the same
+precision, and under two [`NewtonKrylov`](@ref) methods a Krylov workspace
+of the same restart length, under two [`Newton`](@ref) methods
+factorizations of the same type. Every other retry builds what it solves
+with afresh, and the reuse keeps the primary's for the next point.
+"""
+function sharesreuse(primary::AbstractHBNonlinearSolver,
+        m::AbstractHBNonlinearSolver, backend)
+    solverprecision(primary) == solverprecision(m) || return false
+    primary isa NewtonKrylov && m isa NewtonKrylov &&
+        return restartlength(primary.linearsolver) ==
+            restartlength(m.linearsolver)
+    factorizationof(n) = something(n.factorization, defaultfactorization(backend))
+    primary isa Newton && m isa Newton &&
+        return typeof(factorizationof(primary)) == typeof(factorizationof(m))
+    return true
+end
+
+"""
+    currentscale(Lscale)
+
+The factor from a current in amperes to the units of the equations, in
+which a current `I` is `Lscale*I/phi0` (see [`calcsolverscale`](@ref)); a
+circuit with no scale to take leaves its equations as they are.
+"""
+function currentscale(Lscale)
+    L = abs(float(real(Lscale)))
+    return (isfinite(L) && L > 0 ? L : 1.0)/phi0
+end
+
+"""
+    starttolerance(scale, fjreal!, canonwork, xr, backend, precision)
+
+The norm the residual would have at the start point `xr` with its largest
+equation at its tolerance under `scale` ([`normtolerance`](@ref)): the
+tolerance of a solver which measures the norm of the residual, as the
+problem interface hands one out.
+"""
+function starttolerance(scale, fjreal!, canonwork, xr, backend, precision)
+    xb = tobackend(backend, convert(Vector{precision}, xr))
+    u, f! = if isnothing(canonwork)
+        xb, fjreal!
+    else
+        L = canonwork.layout
+        uc = fill!(similar(xb, canonicaldim(L)), 0)
+        gathercanonical!(uc, xb, L)
+        uc, canonicalresidual(fjreal!, canonwork)
+    end
+    F = similar(u)
+    f!(F, nothing, u)
+    rowverdict(scale, F, u)
+    return normtolerance(scale, norm(F), false)
+end
 
 """
     nonlinearmatrices(nm::CircuitMatrices, w, componenttypes, wmodes)
@@ -753,25 +1122,27 @@ function nonlinearmatrices(nm::CircuitMatrices, w, componenttypes, wmodes)
     rmul!(Gnm, Lscale)
     rmul!(invLnm, Lscale)
     return (; Ljb = nm.Ljb, Ljbm = nm.Ljbm, Rbnm = nm.Rbnm, Lb = nm.Lb,
-        Mb = nm.Mb, Cnm, Gnm, invLnm, Lscale, Z0, portindices = nm.portindices,
+        Lc = nm.Lc, coupledbranches = nm.coupledbranches, Cnm, Gnm,
+        invLnm, Lscale, Z0, wmodes, portindices = nm.portindices,
         portnumbers = nm.portnumbers,
         portimpedances = Vector{Any}(nm.portimpedances), vvn = nm.vvn)
 end
 
 """
     nonlinearsetup(w, sources, frequencies, indices, psc, m, x0,
-        backend, precision, reuse; needjx, needjr, devicex,
-        realrepresentation)
+        backend, precision, reuse; needjx, needjr, samebound = false)
 
 Everything the nonlinear solve of [`hbnlsolve`](@ref) needs before a
 method is applied: the mode frequencies and the checks on them, the
 scaled and frequency substituted linear term, the modified nodal analysis
 augmentation with its direct current block, the initial value in the real
 representation, the assembled Jacobians the method asked for (`needjx`
-the complex one, `needjr` the real one, `devicex` the complex one on the
-backend), the [`HBSystem`](@ref) with its residual closures `fj!` and
+the complex one on the host, `needjr` the real one), the [`HBSystem`](@ref) with its residual closures `fj!` and
 `fjreal!`, and the canonical work of an explicit direct current block.
-`reuse` is an [`HBReuse`](@ref) whose objects are taken over, or `nothing`.
+`reuse` is an [`HBReuse`](@ref) whose objects are taken over, or `nothing`;
+with `samebound`, which the caller decides from the record of the inputs
+the reused system was bound from ([`sameinputs`](@ref)), the system keeps
+its numbers rather than being rebound.
 
 Returned as a named tuple, whose fields the solve and the outputs stages
 read by name; it is the seam between them. This stage depends on the tone
@@ -783,10 +1154,12 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     frequencies::Frequencies{N}, indices::FourierIndices{N},
     psc::CompiledCircuit, m,
     x0::Vector{ComplexF64}, backend, precision::Type{<:AbstractFloat},
-    reuse::Union{Nothing,HBReuse}; needjx::Bool, needjr::Bool, devicex::Bool,
-    realrepresentation::Bool) where {N}
+    reuse::Union{Nothing,HBReuse}; needjx::Bool, needjr::Bool,
+    samebound::Bool = false) where {N}
 
-    checkisolatedsubnetworks(psc)
+    # the topology every stage below reads, built once
+    sn = subnetworks(psc, m.vvn; zerofrequency = any(iszero, m.wmodes))
+    checkisolatedsubnetworks(psc, sn)
     # Reject non-finite inputs up front: the frequency and source checks
     # below compare against bounds built from these values, and an infinite
     # or NaN value would pass or fail those comparisons silently.
@@ -810,18 +1183,20 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         if !isnothing(reuse.modes) && reuse.modes != frequencies.modes
             throwreusemodes(reuse.modes, frequencies.modes)
         elseif !isnothing(reuse.linear) && reuse.w != w
-            checkretune(reuse.w, w, frequencies.modes)
+            checkretune(reuse.w, w, frequencies.modes, m.wmodes)
             retune = true
         end
     end
     # the linear term and the branch vectors, from `nonlinearmatrices`
-    (; Ljb, Ljbm, Rbnm, Lb, Mb, Cnm, Gnm, invLnm, Lscale, Z0, portindices,
-        portnumbers, portimpedances, vvn) = m
+    (; Ljb, Ljbm, Rbnm, Lb, Lc, coupledbranches, Cnm, Gnm, invLnm, Lscale,
+        Z0, portindices, portnumbers, portimpedances, vvn) = m
     # the nonlinearity is written for real junction inductances, and every
     # method builds its structures from them below, so a complex one is
     # refused here
     isempty(Ljb.nzval) || all(isreal, Ljb.nzval) || throw(ArgumentError(
         "A Josephson junction has a complex inductance; the harmonic balance solve requires real Josephson inductances."))
+    any(iszero, m.wmodes) &&
+        checkdcinductances(psc.componenttypes, psc.componentnames, vvn)
 
     Nw = frequencies.Nw
     modes = frequencies.modes
@@ -834,24 +1209,22 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # The harmonic balance residual is computed with cyclic Fourier
     # transforms, so its exact Jacobian couples modes whose differences
     # alias back onto the sampled grid; hbmatindices with `alias = true`
-    # includes those couplings (the sum couplings of hbconjmatind always
-    # alias). The exact real Jacobian of `Newton()` is assembled from
+    # includes those couplings (the sum couplings of `hbconjmatindices`
+    # always alias). The exact real Jacobian of `Newton()` is assembled from
     # the aliased difference indices, so it is the exact derivative of the
     # residual for multi-tone problems as well, matching the matrix free
     # Jacobian-vector products of HBSystem. The complex holomorphic
-    # Jacobian of `QuasiNewton()` keeps the truncated (non-aliased)
-    # indices: it is an approximation to the exact Jacobian either way, and
-    # the aliased couplings would densify it and slow its factorization.
-    # Both place the mode differences on the untruncated grid of the
-    # transform.
-    grid = calcfreqs(frequencies.Nharmonics, frequencies.Nw, frequencies.Nt)
-    Amatrixindices = needjx ? hbmatindices(grid, Amatrixmodes) : nothing
+    # Jacobian `debugJacobian` returns keeps the truncated (non-aliased)
+    # indices. Both place the mode differences on the untruncated grid of
+    # the transform.
+    grid = fullmodeaxes(frequencies)
+    Amatrixindices = needjx ? differenceindices(grid, frequencies.Nt, Amatrixmodes, false) : nothing
     # what a previous solve of this circuit built and this one takes over;
     # see `HBReuse`
     Amatrixindicesaliased = if reusing && !isnothing(reuse.indicesaliased)
         reuse.indicesaliased
     else
-        a = hbmatindices(grid, Amatrixmodes; alias = true)
+        a = FourierPairMap(frequencies, false, Amatrixmodes.modes)
         if reusing
             reuse.indicesaliased = a
             reuse.modes = frequencies.modes
@@ -859,9 +1232,8 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         a
     end
 
-    # generate the frequencies of the modes
     Nmodes = length(modes)
-    wmodes = calcmodefreqs(w,modes)
+    wmodes = m.wmodes
 
     # Only the all-zero mode tuple may have zero frequency: it is exactly
     # 0.0 by construction, which is what the `iszero` tests of the gauge
@@ -885,6 +1257,12 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
             end
         end
     end
+    # The zero frequency is the special case of two retained modes at one
+    # frequency, which independent tones would carry as two unknowns where
+    # the periodic state of commensurate tones has one, so the pair is
+    # refused; the modes stand for their conjugates, so opposite
+    # frequencies coincide too.
+    checkcoincidentmodes(modes, w; conjugates = true)
 
     # extract the elements we need
     Nnodes = psc.Nnodes
@@ -923,9 +1301,9 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # a reused system already holds this array, its time domain twin and
     # the plans, and they are read from it below rather than allocated
     reusesys = reusing && !isnothing(reuse.sys)
-    heldphimatrix, heldcomplexplan, heldrealplan = reusesys ?
+    heldphimatrix, heldrealplan = reusesys ?
         reusedparts(reuse.sys, Nwtuple, precision, backend) :
-        (nothing, nothing, nothing)
+        (nothing, nothing)
     phimatrix, phimatrixtd, irfftplan, rfftplan = if reusesys
         heldphimatrix, nothing, nothing, nothing
     else
@@ -946,16 +1324,15 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     end
     # substitute in the mode frequencies for components which have frequency
     # defined symbolically.
-    # Inductor branches which participate in mutual coupling are promoted
-    # to auxiliary branch current variables by the modified nodal analysis
+    # The inductors which participate in mutual coupling are promoted to
+    # auxiliary current variables by the modified nodal analysis
     # formulation below, instead of being eliminated through the inverse of
-    # the branch inductance matrix: the inverse inductance entries of the
-    # nodal formulation diverge as 1/(1-k^2) as the coupling coefficient k
-    # approaches one (and do not exist at |k| = 1), while the branch
-    # inductance entries of the promoted constitutive equations remain
-    # bounded. numericmatrices already excludes the coupled branches from
-    # the inverse inductance matrix.
-    coupledbranches = mnacoupledbranches(Mb)
+    # their inductance matrix: the inverse inductance entries of the nodal
+    # formulation diverge as 1/(1-k^2) as the coupling coefficient k
+    # approaches one (and do not exist at |k| = 1), while the inductance
+    # entries of the promoted constitutive equations remain bounded.
+    # numericmatrices already leaves the coupled inductors out of the
+    # inverse inductance matrix, and gives the branch of each.
 
     # Set up the modified nodal analysis (MNA) formulation, which assigns
     # auxiliary branch current variables to the port resistors, keeping their
@@ -971,10 +1348,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # See circuit/mna.jl for details.
     Rbnmout = Rbnm
     Nnodal = (Nnodes-1)*Nmodes
-    # reject inductor and junction values for which the static
-    # classification and the matrix stamps are ill defined
-    checkstaticstiffnessvalues(componenttypes, vvn)
-    # the auxiliary unknowns: the branch currents of the mutually coupled
+    # the auxiliary unknowns: the currents of the mutually coupled
     # inductors and the port currents of the scattering blocks; resistors
     # are node conductances, which is algebraically identical to carrying
     # their currents and keeps the system smaller
@@ -988,8 +1362,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # component is zero, because otherwise no periodic solution exists and
     # the gauge equation would silently absorb the incompatible source
     # into the flux reference.
-    floatingcomponents = calcstaticfluxcomponents(componenttypes,
-        nodeindices, vvn, Nnodes)
+    floatingcomponents = sn.inductive.groups
 
     # Direct current through resistors. The zero frequency mode of a
     # periodic flux carries no voltage, so a resistor is an open circuit at
@@ -1004,8 +1377,8 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # transport rows read the drive as applied and the continuation
     # interface scales their constant term itself.
     bnmsource = copy(bnm)
-    dcplan = dcconductanceplan(floatingcomponents, Gnm, wmodes, Nmodes,
-        Nnodes, Z0/Lscale)
+    dcplan = dcconductanceplan(sn, componenttypes,
+        nodeindices, vvn, Lscale, wmodes, Nnodes, Z0/Lscale)
 
     # The direct current block exists when there is something in it: an
     # average voltage to find, or a scattering block whose zero frequency
@@ -1041,8 +1414,12 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # The coupled inductor rows are the augmentation's only value
     # dependent entries and are reassembled, small, at every point.
     linear = reusing ? reuse.linear : nothing
-    AmnaL = calcAmnaind(coupledbranches, Lb, Mb, topology.Rbn, Nmodes,
+    AmnaL = calcAmnaind(coupledbranches, Lc, topology.Rbn, Nmodes,
         Nnodal, Nnodal + Naux, Lscale)
+    # the node blocks of the promoted currents which a structured
+    # factorization eliminates first, where a zero frequency mode needs them
+    leading = any(iszero, wmodes) ? leadingcurrents(psc, vvn,
+        coupledbranches, Lc) : Int[]
     # a complex (lossy) coupled inductance is conjugated at the negative
     # frequency modes, as every other linear term is
     conjnegfreq!(AmnaL, wmodes)
@@ -1069,6 +1446,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         Sblocks = nothing
         if Nauxscattering > 0
             ssys = stampsystem()
+            checkblockdeclarations(ssys, wmodes, (0.0,); covariances = false)
             append!(stampedblocks, ssys.blocks)
             Sblocks = scatteringlinearterm(ssys, wmodes)
             Amna = spaddkeepzeros(Amna, Sblocks)
@@ -1097,6 +1475,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     else
         restamp = Nauxscattering > 0 && (retune || Lscale != linear.scale[])
         ssys = restamp ? stampsystem() : nothing
+        retune && checkblockdeclarations(ssys, wmodes, (0.0,); covariances = false)
         refill!(linear, invLnm, Gnm, Cnm,
             isempty(coupledbranches) ? nothing : AmnaL, bbm, Rbnm;
             blockterm = restamp ? scatteringlinearterm(ssys, wmodes) : nothing,
@@ -1139,7 +1518,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         x = vcat(Vector{Complex{Float64}}(vec(x)),
             zeros(Complex{Float64}, Naux))
         mnagaugenormalize!(x, floatingcomponents, wmodes, Nmodes)
-        mnainitialauxind!(x, coupledbranches, Lb, Mb, topology.Rbn, Nmodes, Nnodal,
+        mnainitialauxind!(x, coupledbranches, Lc, topology.Rbn, Nmodes, Nnodal,
             Lscale)
         # the port currents of the scattering blocks too, which a cold
         # start's zero fluxes leave at zero
@@ -1151,7 +1530,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         # the auxiliary currents with the constitutive relations.
         x = Vector{Complex{Float64}}(vec(x))
         mnagaugenormalize!(x, floatingcomponents, wmodes, Nmodes)
-        mnainitialauxind!(x, coupledbranches, Lb, Mb, topology.Rbn, Nmodes, Nnodal,
+        mnainitialauxind!(x, coupledbranches, Lc, topology.Rbn, Nmodes, Nnodal,
             Lscale)
     else
         throw(DimensionMismatch(lazy"The initial value x0 has length $(length(x)) but the solver expects $(Nnodal) node flux unknowns, optionally followed by $(Naux) auxiliary current unknowns."))
@@ -1166,50 +1545,21 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # the Fourier coefficients of cos(phi(t)) and the linear term matrices
     # straight into the nonzeros of the Jacobian, so no branch matrices,
     # incidence products or real conversions are formed while iterating.
-    # Only the chosen method's machinery is built, unless `debugJacobian`
-    # asks for both to compare them.
+    # Only the chosen method's machinery is built.
     #
-    # The complex Jacobian. On a backend the structure is stored transposed,
-    # because a device factorization is compressed by rows, with its values
-    # on the backend; the host `Jx` is built either way, because
-    # `debugJacobian` compares against it and the sensitivity calculation
-    # reads its structure. A reused system which holds a complex plan
-    # refreshes it on rebind, and the Jacobian it assembles is taken over.
-    reusejx = needjx && reusesys && !isnothing(reuse.complexjacobian) &&
-        !isnothing(heldcomplexplan)
-    Jx, complexjosephson = if needjx && !reusejx
-        plancomplexjacobian(Amatrixindices, Ljb, Lscale, Rbnm, Nmodes,
-            Nbranches, Nfreq, invLnm, Gnm, Cnm)
-    else
-        nothing, nothing
-    end
-    Jxb, complexjacobianplan = if reusejx
-        reuse.complexjacobian, heldcomplexplan
-    elseif devicex
-        Jxt = sparse(transpose(Jx))
-        # the Josephson structure on the device, in the solver's precision
-        devjunctions = junctionstructure(Float64, Amatrixindices,
-            zeros(Int, Nmodes, Nmodes), Ljb, Lscale, Rbnm, Nmodes, Nbranches,
-            Nfreq, backend)
-        cjp = planstructurecomplexjacobian(Jxt, devjunctions, invLnm, Gnm,
-            Cnm, wmodesm, wmodes2m, backend; transposed = true)
-        # the pattern goes to the backend as well, so the sparse products of
-        # the line search read it there rather than from the host
-        patt = DeviceSparsePattern(
-            tobackend(backend, SparseArrays.getcolptr(Jxt)),
-            tobackend(backend, rowvals(Jxt)), size(Jxt, 1), size(Jxt, 2))
-        DeviceValuedSparseMatrix(patt,
-            tobackend(backend, zeros(eltype(Jx), nnz(Jxt)))), cjp
-    elseif isnothing(Jx)
-        nothing, nothing
-    else
-        # the host plan is the same kind: the Josephson map just built plus
-        # the linear term gathered once at these mode frequencies
-        Jx, planstructurecomplexjacobian(Jx, complexjosephson.junctions,
-            invLnm, Gnm, Cnm, wmodesm, wmodes2m, CPU();
+    # The complex (holomorphic) Jacobian, on the host, which only
+    # `debugJacobian` asks for, to compare against: the Josephson map plus
+    # the linear term gathered once at these mode frequencies. A reuse is
+    # refused with `debugJacobian`, so none holds it.
+    Jx, complexjacobianplan = if needjx
+        Jxh, complexjosephson = plancomplexjacobian(Amatrixindices, Ljb,
+            Lscale, Rbnm, Nmodes, Nbranches, Nfreq, invLnm, Gnm, Cnm)
+        Jxh, planstructurecomplexjacobian(Jxh, complexjosephson.junctions,
+            invLnm, Gnm, Cnm, wmodesm, wmodes2m;
             josephson = complexjosephson)
+    else
+        nothing, nothing
     end
-    reusing && needjx && !reusejx && (reuse.complexjacobian = Jxb)
 
     # `NewtonKrylov()` is deliberately absent: its steps come from the
     # matrix-free Jacobian-vector product, and its preconditioner assembles
@@ -1224,20 +1574,22 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         # device factorization is compressed by rows, and the assembly writes
         # its values there too; on a host it is the matrix KLU factorizes
         devicej = !(backend isa CPU)
-        Jrs = realjacobianstructure(Amatrixindicesaliased,
-            Amatrixconjindices, Ljb, Rbnm, Nmodes, Nbranches, invLnm, Gnm,
-            Cnm, modelayout, Float64;
+        # the Jacobian couples every pair of modes, so its index matrices
+        # are built in full; a solve which assembles none reads no pair
+        ami = denseindices(Amatrixindicesaliased)
+        amc = denseindices(Amatrixconjindices)
+        Jrs = realjacobianstructure(ami, amc, Ljb, Rbnm, Nmodes, Nbranches,
+            invLnm, Gnm, Cnm, modelayout, Float64;
             transposed = devicej, backend = backend)
         # the junction structure of the exact Jacobian: the aliased mode
         # coupling, in the solver's precision, on the backend
-        junctions = junctionstructure(Float64, Amatrixindicesaliased,
-            Amatrixconjindices, Ljb, Lscale, Rbnm, Nmodes, Nbranches, Nfreq,
-            backend)
+        junctions = junctionstructure(Float64, ami, amc, Ljb, Lscale, Rbnm,
+            Nmodes, Nbranches, Nfreq, backend)
         rjp = planstructurerealjacobian(Jrs, Float64, junctions, invLnm, Gnm,
             Cnm, wmodesm, wmodes2m, modelayout, backend;
             transposed = devicej)
         (devicej ? DeviceValuedSparseMatrix(Jrs,
-            tobackend(backend, zeros(Float64, nnz(Jrs)))) : Jrs), rjp
+            backendzeros(backend, Float64, nnz(Jrs))) : Jrs), rjp
     else
         nothing, nothing
     end
@@ -1246,11 +1598,15 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # The evaluation object of the nonlinear system: the residual, the
     # matrix-free Jacobian-vector and Hessian-vector products and the
     # assembled Jacobians are all computed through it, in the complex or the
-    # equivalent real representation. The real form of the linear term is
-    # needed exactly when the solve uses the real representation: every
-    # method but `QuasiNewton()`, including an external solver and the
-    # `returnsystem` path, since the residual is not complex differentiable.
-    sys = if reusesys
+    # equivalent real representation.
+    sys = if reusesys && samebound &&
+            realjacobianplan === reuse.sys.realjacobianplan
+        # bound from these inputs, with these plans, already: its numbers
+        # are this solve's, and only what was evaluated at its point is
+        # dropped
+        invalidate!(reuse.sys)
+        reuse.sys
+    elseif reusesys
         # the same transforms, maps, kernels and workspaces at the new
         # values, written through maps found once so nothing is allocated
         isnothing(reuse.maps) && (reuse.maps = valuemaps(reuse.sys))
@@ -1268,33 +1624,17 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
             Ljb, Ljbm, Lscale, Nbranches, freqindexmap, conjsourceindices,
             conjtargetindices, phimatrix, phimatrixtd, irfftplan, rfftplan,
             modelayout, realjacobianplan, complexjacobianplan, backend;
-            realbackward = realrepresentation || reusing,
             relations = relations)
         reusing && (reuse.sys = s)
         s
     end
 
     # the residual and the complex (holomorphic) Jacobian, an approximation
-    # to the exact Jacobian, for `QuasiNewton()`
-    function fj!(F, Jx, x)
-        setpoint!(sys, x)
-        isnothing(F) || residual!(F, sys)
-        isnothing(Jx) || jacobian!(Jx, sys)
-        return nothing
-    end
-
-    # the residual and the exact Jacobian of the equivalent real system, for
-    # the methods which solve the real system
-    # `xr` is read and not rewritten: the real representation has one slot
-    # per real entry and no redundant ones, so the round trip through the
-    # complex form is a copy, and writing it back would be a pass over the
-    # state, and on a device a crossing of the bus, per residual for nothing
-    function fjreal!(Fr, Jr, xr)
-        setpoint!(sys, xr)
-        isnothing(Fr) || residual!(Fr, sys)
-        isnothing(Jr) || jacobian!(Jr, sys)
-        return nothing
-    end
+    # to the exact Jacobian, which `debugJacobian` returns, and the residual
+    # and the exact Jacobian of the equivalent real system, for the methods
+    # which solve the real system (`SystemResidual`)
+    fj! = SystemResidual(sys)
+    fjreal! = SystemResidual(sys)
 
     # The canonical layout, built once for whichever method uses it. Both
     # the matrix free path and the direct one solve the same system in the
@@ -1337,16 +1677,16 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # external solver take as one, and the system handed back holds (see
     # `ModeCouplingPreconditioner`)
     parts = (; Amatrixindicesaliased, Amatrixconjindices, Rbnm, Nmodes,
-        Nbranches, Nfreq, Amatrixmodes)
+        Nbranches, Nfreq, Amatrixmodes, leading)
 
-    return (; sys, x, F, xr, Fr, modelayout, Jxb, Jr, complexjacobianplan, realjacobianplan, canonwork, dcplan, dcsol, dcexplicit, bnm, bnmsource, Lscale, gaugeindices, floatingcomponents, coupledbranches, Nnodal, wmodes, wmodesm, wmodes2m, parts, Amatrixindices, Ljb, Ljbm, Lb, Rbnmout, invLnm, Gnm, Cnm, Nmodes, Nbranches, phimatrix, relations, modes, portindices, portnumbers, portimpedances, nodeindices, componenttypes, Nnodes, fj!, fjreal!)
+    return (; sys, x, F, xr, Fr, modelayout, Jx, Jr, complexjacobianplan, realjacobianplan, canonwork, dcplan, dcsol, dcexplicit, bnm, bnmsource, Lscale, gaugeindices, floatingcomponents, subnetworks = sn, coupledbranches, Nnodal, wmodes, wmodesm, wmodes2m, parts, Amatrixindices, Ljb, Ljbm, Lb, Rbnmout, invLnm, Gnm, Cnm, Nmodes, Nbranches, phimatrix, relations, modes, portindices, portnumbers, portimpedances, nodeindices, componenttypes, Nnodes, fj!, fjreal!)
 end
 
 # A reuse held at the tone frequencies `held` retuned to `w` on `modes`,
 # refused when a mode's frequency changes its sign, which decides whether
 # the mode is conjugated and so the structure of the linear term.
-function checkretune(held, w, modes)
-    before, after = calcmodefreqs(held, modes), calcmodefreqs(w, modes)
+function checkretune(held, w, modes, after = calcmodefreqs(w, modes))
+    before = calcmodefreqs(held, modes)
     k = findfirst(i -> sign(before[i]) != sign(after[i]), eachindex(modes))
     isnothing(k) || throw(ArgumentError(lazy"the mode $(modes[k]) has the frequency $(before[k]) rad/s at the tone frequencies $(held) the reuse was built at, and $(after[k]) rad/s at $(w), of the other sign; hand in a fresh `HBReuse`."))
     return nothing
@@ -1386,61 +1726,55 @@ function initialblockcurrents!(x::AbstractVector, Amna::SparseMatrixCSC,
 end
 
 """
-    solvequasinewton!(method; ...)
     solvenewton!(method; ...)
     solvenewtonkrylov!(method; ...)
     solveexternal!(method; ...)
 
 Solve the system [`nonlinearsetup`](@ref) built, each with the fields it
-reads passed by name: the quasi-Newton iteration on the complex holomorphic
-Jacobian, Newton's method on the equivalent real system, the Newton-Krylov
-iteration with its mode coupling preconditioner, or the caller's own solver
-through a problem object. The state `x`, `xr`, `F` and `Fr` of the setup
-is updated in place. `canonwork` is the explicit direct current block, or
-`nothing` without one, in which case the system is solved as stamped.
-Returns the [`IterationInfo`](@ref) of the solve and the converged
-canonical state on the host, `nothing` without an explicit direct current
-block.
+reads passed by name: Newton's method on the equivalent real system, the
+Newton-Krylov iteration with its mode coupling preconditioner, or the
+caller's own solver through a problem object. The state `x`, `xr`, `F` and
+`Fr` of the setup is updated in place; `scale` is the scale of the
+residual, whose verdict decides at every point ([`rowverdict`](@ref)).
+`canonwork` is the explicit direct current block, or `nothing` without
+one, in which case the system is solved as stamped. Returns the
+[`IterationInfo`](@ref) of the solve, the converged canonical state on the
+host, `nothing` without an explicit direct current block.
 """
-function solvequasinewton!(method::QuasiNewton;
-        x, F, Jxb, fj!, backend, iterations, atol, rtol,
-        directfactorization, factorizationcache)
-    info = solveonbackend!(fj!, F, Jxb, x, backend; iterations = iterations,
-        atol = atol, rtol = rtol, andersondepth = method.anderson,
-        factorization = directfactorization, cache = factorizationcache,
-        linesearch = method.linesearch)
-    return info, nothing
-end
-
 function solvenewton!(method::Newton;
         x, F, xr, Fr, modelayout, Jr, canonwork, fjreal!, backend,
-        iterations, atol, rtol, directfactorization, factorizationcache)
+        iterations, scale, directfactorization,
+        factorizationcache, reuse = nothing)
     # solve the equivalent real system with the exact real Jacobian,
     # then convert back to complex
     dccanonical = nothing
     info = if !isnothing(canonwork)
         Lc = canonwork.layout
-        nc = canonicaldim(Lc)
-        # the pattern, from one assembly at the starting point; the
-        # canonical Jacobian is built for this solve, so it is factorized
-        # into a cache of its own rather than one a reuse carries
-        fjreal!(nothing, Jr, xr)
-        jplan = canonicaljacobianplan(Jr, canonwork)
+        held = isnothing(reuse) ? nothing : reuse.canonical
+        work, changed = canonicalnewtonworkspace(held, Jr, canonwork)
+        isnothing(reuse) || (reuse.canonical = work)
+        changed && clearcanonicalfactors!(factorizationcache, 1)
+        jplan = work.plan
         Jc = jplan.J
-        uc = zeros(eltype(xr), nc)
-        Fc = zeros(eltype(Fr), nc)
+        uc, Fc = work.x, work.F
+        # A cold start must not retain the last point's explicit voltages.
+        fill!(uc, 0)
         gathercanonical!(uc, xr, Lc)
         out = solveonbackend!(
             canonicalfj(fjreal!, canonwork, Jr, jplan), Fc, Jc, uc, backend;
-            iterations = iterations, atol = atol, rtol = rtol,
-            andersondepth = 0, factorization = directfactorization,
+            iterations = iterations, scale = ErasedScale(scale),
+            factorization = directfactorization, cache = factorizationcache,
             linesearch = method.linesearch)
         dccanonical = canonicalresult!(xr, Fr, uc, Fc, canonwork)
         out
     else
+        if !isnothing(reuse) && !isnothing(reuse.canonical)
+            reuse.canonical = nothing
+            clearcanonicalfactors!(factorizationcache, noderows(modelayout))
+        end
         solveonbackend!(fjreal!, Fr, Jr, xr, backend;
-            iterations = iterations, atol = atol, rtol = rtol,
-            andersondepth = 0, factorization = directfactorization,
+            iterations = iterations, scale = ErasedScale(scale),
+            factorization = directfactorization,
             cache = factorizationcache, linesearch = method.linesearch)
     end
     real_to_complex!(x,xr,modelayout.isreal)
@@ -1448,13 +1782,53 @@ function solvenewton!(method::Newton;
     return info, dccanonical
 end
 
+# A change between canonical and harmonic coordinates, or in the canonical
+# sparsity pattern, invalidates both the factors and their ordering.
+function clearcanonicalfactors!(cache::FactorizationCache, blocksize)
+    # through `invokelatest`, as `checksolves`: the factorization is held
+    # untyped, and the CUDSS extension adds a method
+    Base.invokelatest(_cudss_release!, cache.factorization)
+    cache.factorization = nothing
+    cache.ordering = nothing
+    cache.pattern = nothing
+    cache.blocksize = blocksize
+    return cache
+end
+
+# The residual `F` and the Jacobian `J` of a system at the point `x`, either
+# `nothing` where it is not wanted, the complex or the real form by the
+# arrays they are handed. `x` is read and not rewritten: the real
+# representation has one slot per real entry and no redundant ones, so the
+# round trip through the complex form is a copy, and writing it back would
+# be a pass over the state, and on a device a crossing of the bus, per
+# residual for nothing. A residual is asked for at a point the solver has
+# just made, its start or a trial of its line search, which is set without
+# the comparison with the held one (`newpoint!`); a Jacobian alone, or
+# neither, at the point a step accepted or a rebuild left, which the system
+# mostly holds already (`setpoint!`).
+struct SystemResidual{S} <: Function
+    sys::S
+end
+function (f::SystemResidual)(F, J, x)
+    isnothing(F) ? setpoint!(f.sys, x) : newpoint!(f.sys, x)
+    isnothing(F) || residual!(F, f.sys)
+    isnothing(J) || jacobian!(J, f.sys)
+    return nothing
+end
+# the matrix free real Jacobian of a system, at its point
+struct SystemJacobianProduct{S} <: Function
+    sys::S
+end
+(f::SystemJacobianProduct)(Jv, v) = jacobianvectorproduct!(Jv, f.sys, v)
+
 function solvenewtonkrylov!(method::NewtonKrylov;
         sys, x, F, xr, Fr, modelayout, canonwork, parts, fjreal!, backend,
-        iterations, atol, rtol, reuse, precision)
+        iterations, scale, reuse, precision, recoveryshift = 0.0,
+        driver = nothing)
     reusing = !isnothing(reuse)
     dcexplicit = !isnothing(canonwork)
     # the matrix free real Jacobian
-    jvpreal!(Jvr, vr) = jacobianvectorproduct!(Jvr, sys, vr)
+    jvpreal! = SystemJacobianProduct(sys)
 
     # The right preconditioner is the Jacobian with its mode coupling
     # restricted (see `ModeCouplingPreconditioner`), so its factorization
@@ -1462,46 +1836,45 @@ function solvenewtonkrylov!(method::NewtonKrylov;
     # Jacobian-vector product and the solution are always those of the
     # requested truncation.
     #
-    # The default is `Automatic()`: the full Jacobian with the backend's
-    # sparse factorization for one tone, and the full Jacobian in single
-    # precision block factors for two or more tones when they fit in
-    # memory (see `resolveautomatic`). On a strongly pumped line a block
+    # The default is `Automatic()`: on the host the full Jacobian in
+    # single precision structured factors, for two or more tones when they
+    # fit in memory; on a device the full Jacobian in single precision
+    # block factors at every tone count when they fit; clusters of modes
+    # measured from the operator when they do not (see
+    # `resolveautomatic`). On a strongly pumped line a block
     # diagonal alone stalls; escalation rescues it, growing the base
     # only when a linear solve fails.
-    #
-    # `HarmonicBand(p)` restricts the retained coupling by harmonic
-    # *offset* (see `modebandmask`), which is the restriction the Toeplitz
-    # structure of the nonlinear term asks for.
-    # Its fill grows linearly in the mode count where the full
-    # Jacobian's grows quadratically, so it overtakes the full
-    # factorization once there are enough modes, and it escalates by
-    # one offset at a time rather than jumping to the full operator.
-    #
-    # `Floquet(...)` additionally wraps the base in a deflation
-    # subspace. It also rescues the block diagonal, and needs no sparse
-    # factorization at all, which suits a GPU; but it is a second
-    # answer to the same problem as escalation, and is off by default.
-    #
-    # the preconditioner the method asks for: a mode coupling
-    # preconditioner, possibly wrapped in a deflation below
     spec = method.preconditioner
-    inner = spec isa AbstractModeCoupling ? spec : spec.inner
-    # a preconditioner built for another spec, and the deflation candidates
-    # harvested against it, are dropped rather than rebound
+    # a preconditioner built for another spec is dropped rather than
+    # rebound, its factors released
     if reusing && !isnothing(reuse.preconditioner) &&
             reuse.preconditionerspec != spec
+        releasefactors!(reuse.preconditioner)
         reuse.preconditioner = nothing
-        reuse.recycling = nothing
     end
     base = if reusing && !isnothing(reuse.preconditioner)
         # the same structure, coupling set and symbolic factorization,
         # with the linear term and the junction coefficients refreshed
         rebind!(reuse.preconditioner, sys)
     else
+        # the system at the starting point, where an automatic choice sizes
+        # the factors it builds
+        setpoint!(sys, xr)
+        # the Krylov basis at the width it is born with, on the unknowns
+        # the iteration solves for, which the factors an automatic choice
+        # sizes leave free; nothing when a reuse holds it already. Its
+        # growth is judged against the memory at the time
+        n = dcexplicit ? canonicaldim(canonwork.layout) : length(xr)
+        kept = reusing ?
+            (dcexplicit ? reuse.krylovcanonical : reuse.krylov)[] : nothing
+        reserve = isnothing(kept) ? krylovbasisbytes(n,
+            min(restartlength(method.linearsolver) + 1, n + 1,
+                GMRESINITIALCOLUMNS), precision) : 0
         b = ModeCouplingPreconditioner(sys, parts.Amatrixindicesaliased,
             parts.Amatrixconjindices, parts.Rbnm, parts.Nmodes,
-            parts.Nbranches, parts.Nfreq, modelayout; spec = inner,
-            precision = precision, Amatrixmodes = parts.Amatrixmodes)
+            parts.Nbranches, parts.Nfreq, modelayout; spec = spec,
+            precision = precision, Amatrixmodes = parts.Amatrixmodes,
+            reserve = reserve, leading = parts.leading)
         if reusing
             reuse.preconditioner = b
             reuse.preconditionerspec = spec
@@ -1516,16 +1889,11 @@ function solvenewtonkrylov!(method::NewtonKrylov;
 
     # With direct current the iteration runs on the canonical state, the
     # internal state untouched followed by the average voltages `vdc` of
-    # the direct current block. The recycling wrapper, when there is one,
-    # goes *outside* the canonical wrapper: its candidates are then
-    # corrections of the whole canonical state, and the Arnoldi
-    # factorization it harvests is that of the operator GMRES actually
-    # ran, rather than a restriction of it.
+    # the direct current block.
     #
     # The residual, the product and the preconditioner are erased here
-    # (see `ErasedFunction`), before the deflation wraps them, so that the
-    # iteration and the deflation are compiled once per vector type rather
-    # than once per system.
+    # (see `ErasedFunction`), so that the iteration is compiled once per
+    # vector type rather than once per system.
     if dcexplicit
         work = canonwork
         L = work.layout
@@ -1536,53 +1904,42 @@ function solvenewtonkrylov!(method::NewtonKrylov;
         # flux blocks only and would leave them undefined
         fill!(ucb, zero(eltype(ucb)))
         gathercanonical!(ucb, xrb, L)
-        pcbase = ErasedPreconditioner(CanonicalPreconditioner(base, work))
+        pc = ErasedPreconditioner(CanonicalPreconditioner(base, work))
         fsolve = ErasedFunction(canonicalresidual(fjreal!, work))
         jvsolve = ErasedFunction(canonicaljvp(jvpreal!, work))
         usolve, Fsolve = ucb, Fcb
     else
-        pcbase = ErasedPreconditioner(base)
+        pc = ErasedPreconditioner(base)
         fsolve = ErasedFunction(fjreal!)
         jvsolve = ErasedFunction(jvpreal!)
         usolve, Fsolve = xrb, Frb
     end
 
-    # Built from the solve vector rather than its length, so the
-    # deflation lives where the iteration does. Across a sweep the
-    # wrapper is rebuilt, since its product closes over the system, but
-    # the candidates are inherited: the directions the block diagonal
-    # leaves are those of the circuit, which a nearby operating point
-    # shares, and the pair is rebuilt against the rebound base at the
-    # first refresh of the new solve. The inherited state is copied and
-    # committed back only after a converged solve (below), so a failed
-    # point cannot seed the next one.
-    floquet = if spec isa Floquet
-        prev = reusing ? reuse.recycling : nothing
-        # the residual-image form with physical candidates: `harvest`
-        # is the number of singular directions per harvest
-        state = if prev isa FloquetState && size(prev.X, 1) == length(usolve)
-            copy(prev)
-        else
-            FloquetState(usolve)
-        end
-        FloquetPreconditioner(spec, pcbase, jvsolve, usolve; state = state)
-    else
-        nothing
-    end
-    pc = isnothing(floquet) ? pcbase : ErasedPreconditioner(floquet)
-
     # the linear solver, the refresh policy and the escalation are read
     # off the method; see `NewtonKrylov`
     workspace = !reusing ? nothing :
         dcexplicit ? reuse.krylovcanonical : reuse.krylov
-    info = nlsolvekrylov!(fsolve, jvsolve, Fsolve, usolve, pc, method;
-        iterations = iterations, atol = atol, rtol = rtol,
-        workspace = workspace)
+    finished = false
+    info = try
+        solved = isnothing(driver) ?
+            nlsolvekrylov!(fsolve, jvsolve, Fsolve, usolve, pc, method;
+                iterations = iterations, scale = ErasedScale(scale),
+                workspace = workspace, recoveryshift) :
+            # a continuation in the drive scale in place of the one solve,
+            # on the same residual, product and preconditioner, each point
+            # held to the scale at its drive
+            runcontinuation!(driver, fsolve, jvsolve, Fsolve, usolve, pc,
+                method, DriveScaling(sys, modelayout.isreal, ErasedScale(scale));
+                iterations = iterations, workspace = workspace, recoveryshift)
+        finished = true
+        solved
+    finally
+        # the factors of a preconditioner no reuse holds are not used again,
+        # given back however the iteration ends
+        reusing || releaseeach!((base,), finished)
+    end
     dccanonical = dcexplicit ?
         canonicalresult!(xrb, Frb, usolve, Fsolve, canonwork) : nothing
-    if reusing && !isnothing(floquet) && info.converged
-        reuse.recycling = floquet.state
-    end
     # back to the host for the complex representation returned to the
     # caller; the conversion walks a BitVector serially
     copyto!(xr, tohost(xrb))
@@ -1594,7 +1951,7 @@ end
 
 function solveexternal!(method::ExternalSolver;
         sys, x, F, xr, Fr, modelayout, Jr, canonwork, parts, backend,
-        iterations, atol, rtol)
+        iterations, scale)
     # hand the caller's root finder the system as a problem object. With
     # direct current the problem carries the augmentation too, so the
     # caller solves the posed system in the canonical unknowns.
@@ -1607,21 +1964,49 @@ function solveexternal!(method::ExternalSolver;
     else
         copy(xr)
     end
-    prob = HBNonlinearProblem(sys, modelayout, u0,
+    # the caller's solver measures the norm of the residual, and is handed
+    # the norm the scale asks for at the start point
+    p = HBNonlinearProblem(sys, modelayout, u0,
         dcexplicit ? (isnothing(aug.jplan) ? nothing : aug.jplan.J) : Jr,
-        parts; augmentation = aug, atol = atol, rtol = rtol)
-    normF0 = norm(hbresidual!(similar(u0), prob, u0))
-    u, extconverged = method.f(prob, copy(u0))
+        parts; augmentation = aug, atol = 0.0)
+    F0 = hbresidual!(similar(u0), p, u0)
+    normF0 = norm(F0)
+    rowverdict(scale, F0, u0)
+    prob = HBNonlinearProblem(p.sys, p.modelayout, p.u0, p.jacobian, p.parts,
+        p.bnm0, p.tplan, p.Pwork, p.Qwork, p.betawork, p.dirtd3,
+        p.augmentation, p.pointstamp, normtolerance(scale, normF0, false))
+    # a solve with no iterations, as the evaluation a staged schedule ends
+    # with is, calls no root finder, and its start is no root
+    returned, extconverged = iterations > 0 ? method.f(prob, copy(u0)) :
+        (copy(u0), false)
+    # the state handed back, in the problem's precision, whatever element
+    # type the caller's solver returned it in, so that its residual is
+    # measured there and not in a coarser one
+    u = convert(typeof(u0), returned)
     # the root is the problem's at the drive asked for, whatever drive the
     # caller's solver left it at, and so is the system the outputs read
     setdrive!(prob, 1)
     Fc = similar(u)
     hbresidual!(Fc, prob, u)
-    # the caller's solver says whether it converged, and the root it
-    # returns is held to the tolerance of the solve too, which a norm that
-    # is not finite never meets
-    normFc = norm(Fc)
-    converged = extconverged && isfinite(normFc) && normFc <= prob.atol
+    # the caller's solver says whether it converged, and the point it
+    # returns is held to the verdict of every outcome: it meets the
+    # tolerances, and one step of the package's Newton-Krylov iteration
+    # from it, which is exact, reaches a point which is a root, its
+    # residual at its rounding or the correction there contracting
+    # (`tracecontracted!`). A norm which is not finite is refused
+    info = if extconverged && rowverdict(scale, Fc, u)[2]
+        certificate = nlsolvekrylov!(ErasedFunction(ProblemResidual(prob)),
+            ErasedFunction(ProblemProduct(prob)), Fc, u,
+            ErasedPreconditioner(preconditioner(prob, u)),
+            NewtonKrylov(); iterations = 1, scale = ErasedScale(scale))
+        IterationInfo(certificate.converged, certificate.iterations,
+            pushfirst!(certificate.normresidual, normF0), certificate.alpha,
+            certificate.backtracks, certificate.krylov,
+            certificate.converged ? certificate.reason : :external)
+    else
+        IterationInfo(false, 0, [normF0, norm(Fc)], Float64[], Int[],
+            KrylovSolveInfo[], :external)
+    end
     dccanonical = if dcexplicit
         canonicalresult!(xr, Fr, u, Fc, canonwork)
     else
@@ -1630,10 +2015,25 @@ function solveexternal!(method::ExternalSolver;
     end
     real_to_complex!(x, xr, modelayout.isreal)
     real_to_complex!(F, Fr, modelayout.isreal)
-    info = IterationInfo(converged, 0, [normF0, normFc],
-        Float64[], Int[], Bool[], [], converged ? :converged : :external)
     return info, dccanonical
 end
+
+# the residual and the Jacobian product of a problem, as the Newton-Krylov
+# iteration takes them: the residual at a point, which it sets, and the
+# product at the point set
+struct ProblemResidual{P} <: Function
+    prob::P
+end
+function (f::ProblemResidual)(F, J, u)
+    isnothing(F) ? (isaugmented(f.prob) ? _setcanonical!(f.prob, u) :
+        _movepoint!(f.prob, u)) : hbresidual!(F, f.prob, u)
+    return nothing
+end
+struct ProblemProduct{P} <: Function
+    prob::P
+end
+(f::ProblemProduct)(Jv, v) = isaugmented(f.prob) ?
+    _canonicaljvp!(Jv, f.prob, v) : jacobianvectorproduct!(Jv, f.prob.sys, v)
 
 """
     canonicalresult!(xr, Fr, u, Fc, work)
@@ -1653,224 +2053,156 @@ function canonicalresult!(xr, Fr, u, Fc, work)
     return Array(u)
 end
 
+# The stages of the outputs of a solve, after [`hbnlsolve`](@ref) accepted
+# its point. Each runs once a solve and takes its arguments unspecialized,
+# so that it compiles once for every tone count, backend and treatment of
+# the direct current; the loops it calls compile for their types.
+
 """
-    nonlinearoutputs(; psc, info, dcsol, dccanonical, w, frequencies, atol,
-        keyedarrays, returnoperatingpoint, ...)
+    acceptjunctions(sys, x, Ljb, wmodes, psc)
 
-The [`NonlinearHB`](@ref) of a solve: the checks on the accepted point
-(the ungauged Kirchhoff current law, held to `atol`, the tolerance the
-solve stopped at, and the junctions' direct current), the
-node fluxes and the scattering parameters at the pump modes, keyed when
-asked, the operating point with its assembled Jacobian when asked, and the
-direct current node voltages. The remaining keywords are the fields of
-[`nonlinearsetup`](@ref) this stage reads, `info` and `dccanonical` what
-the solve returned, and `dcsol` the direct current solution.
+The check [`checkjunctiondc`](@ref) of the junctions at the accepted point
+`x`. The static flux partition treats a junction as a short at zero
+frequency, which is a statement about the junction being in the zero
+voltage state. The direct current each junction carries is the mean of the
+sine of its branch flux
+over the reconstructed period, which is the pointwise sine the residual
+caches: setting the point is a transform and the sine a pass over the
+grid, and neither the backward transform nor the linear term is needed to
+read it. Without a zero frequency mode there is no partition and no
+direct current to carry, and nothing is checked. A solve whose outcome is
+not the caller's (a stage of a continuation) leaves the check to the
+outcome; see [`checkjunctioncurrents`](@ref).
 """
-function nonlinearoutputs(; psc,
-        info, dcsol, dccanonical, w, frequencies, atol,
-        keyedarrays, returnoperatingpoint, sys, x, F, modelayout, Jr,
-        canonwork, dcplan, bnm, bnmsource, Lscale, gaugeindices,
-        coupledbranches, Nnodal, wmodes, Ljb, Ljbm, Lb, Rbnmout,
-        Nmodes, Nbranches, phimatrix, relations, modes, portindices,
-        portnumbers, portimpedances, nodeindices, componenttypes, Nnodes,
-        sources, warnnotconverged::Bool = true, reused::Bool = false)
-    # the names the result records are the compiled circuit's own
-    nodenames = psc.nodenames
+function acceptjunctions(@nospecialize(sys), @nospecialize(x),
+        @nospecialize(Ljb), @nospecialize(wmodes), psc::CompiledCircuit)
+    (isempty(Ljb.nzind) || !any(iszero, wmodes)) && return nothing
+    setpoint!(sys, x)
+    _ensuresin!(sys)
+    checkjunctiondc(sys.sintd, Ljb.nzind, junctionbranchnames(psc),
+        allsinusoidal(sys.relations) ? nothing : sinusoidalmask(sys.relations))
+    return nothing
+end
 
-    # a source continuation probes with solves which are expected to fail
-    # and reports its own outcome, so it asks for these to stay quiet
-    if !info.converged && warnnotconverged
-        @warn lazy"Solver did not converge: $(stallmessage(info.reason))."
-    end
+"""
+    pumpoutputs(x, Nnodal, sources, modes, portindices, portnumbers,
+        portimpedances, nodeindices, componenttypes, wmodes, nodenames,
+        keyedarrays)
 
-    converged = info.converged
-
-    # validate the original, ungauged Kirchhoff current law equations
-    # directly by reconstructing their residuals from the augmented
-    # residual and the state (the gauge fixing equations add x[g] to the
-    # augmented residual of each gauge row g). the acceptance policy,
-    # including its block-relative infinity-norm tolerance and its
-    # rejection of non-finite residuals, is implemented and unit tested in
-    # mnavalidatekcl.
-    # whether the system has been set to the accepted point below, so the
-    # junction check does not set it twice
-    pointset = false
-    if converged && !isempty(gaugeindices)
-        setpoint!(sys, x)
-        pointset = true
-        # `sys` holds its state wherever the backend put it, while `F` and `x`
-        # are host vectors, so the residual is evaluated into a buffer like the
-        # system's own state and copied back for the host side validation.
-        # Evaluating straight into `F` launches the backward term kernel with a
-        # host array argument, which does not compile.
-        Fgauge = similar(sys.x)
-        residual!(Fgauge, sys)
-        copyto!(F, Fgauge)
-        # On the explicit path the resistor current arrives through the
-        # transport coupling outside the system. Adding it back and correcting
-        # the source the same way gives this check the pair the elimination
-        # would have produced, so it validates the physics rather than the
-        # path.
-        bnmkcl = bnm
-        if !isnothing(dccanonical)
-            for p in 2:Nnodes
-                F[(p-2)*Nmodes + dcplan.modeindex] +=
-                    dcsol.scaledcurrent[p-1]
-            end
-            bnmkcl = applydcconductance(bnmsource, dcplan, dcsol, Nmodes)
-        end
-        kclok, normkcl, kcltol = mnavalidatekcl(F, x, gaugeindices,
-            Nnodal, bnmkcl, atol)
-        if !kclok
-            warnnotconverged && @warn "The original (ungauged) Kirchhoff current law equations are violated beyond the solver resolution at the returned solution, indicating that a gauge fixing equation absorbed an incompatibility, such as a net direct current injected into a floating subnetwork, into the arbitrary flux reference. Marking the solution as not converged." normkcl kcltol
-            converged = false
-        end
-    end
-
-    # The static flux partition treats a junction as a short at zero
-    # frequency, which is a statement about the junction being in the zero
-    # voltage state. The direct current each junction carries is the mean of
-    # the sine of its branch flux over the reconstructed period, which is
-    # the pointwise sine the residual caches: setting the point is a
-    # transform and the sine a pass over the grid, and neither the backward
-    # transform nor the linear term is needed to read it. Without a zero
-    # frequency mode there is no partition and no direct current to carry,
-    # and nothing is checked. A solve whose outcome is not the caller's (a
-    # stage of a continuation) leaves the check to the outcome; see
-    # `checkjunctioncurrents`.
-    if converged && warnnotconverged && !isempty(Ljb.nzind) &&
-            any(iszero, wmodes)
-        pointset || setpoint!(sys, x)
-        _ensuresin!(sys)
-        checkjunctiondc(tohost(sys.sintd), Ljb.nzind,
-            junctionbranchnames(psc),
-            allsinusoidal(sys.relations) ? nothing :
-                sinusoidalmask(sys.relations))
-    end
-
-    # drop the auxiliary variables; the output holds only the node fluxes
+The node fluxes of the state `x`, without its auxiliary variables, and
+the scattering parameters at the pump modes, keyed by node name, mode and
+port when `keyedarrays`.
+"""
+function pumpoutputs(@nospecialize(x), @nospecialize(Nnodal), @nospecialize(sources),
+        @nospecialize(modes), @nospecialize(portindices),
+        @nospecialize(portnumbers), @nospecialize(portimpedances),
+        @nospecialize(nodeindices), @nospecialize(componenttypes),
+        @nospecialize(wmodes), @nospecialize(nodenames), keyedarrays::Bool)
     nodeflux = x[1:Nnodal]
-
-    # the diagnostics of the solution process: the solve's record and the
-    # residual norms at the initial value and at the solution; `sourcefold`
-    # is set by a staged solve alone, and a direct solve has none
-    solverinfo = SolverInfo(AbstractStageInfo[info], info.normresidual[1],
-        info.normresidual[end], converged, NaN)
-
-    # the scattering parameters at the pump modes
+    Nmodes = length(modes)
     Nports = length(portindices)
     S = zeros(Complex{Float64}, Nports*Nmodes, Nports*Nmodes)
-    inputwave = zeros(Complex{Float64}, Nports*Nmodes)
-    outputwave = zeros(Complex{Float64}, Nports*Nmodes)
     if !isempty(S)
-        sourcecurrents = pumpsourcecurrents(sources, modes, portindices,
-            portnumbers, nodeindices)
+        inputwave = zeros(Complex{Float64}, Nports*Nmodes)
+        outputwave = zeros(Complex{Float64}, Nports*Nmodes)
+        sourcecurrents = pumpsourcecurrents(sources, modes, portnumbers)
         calcinputwaves!(inputwave, sourcecurrents, portindices,
             portimpedances, componenttypes, wmodes)
         calcoutputwaves!(outputwave, nodeflux, sourcecurrents, portindices,
             portimpedances, nodeindices, componenttypes, wmodes)
         calcscatteringmatrix!(S, inputwave, outputwave)
     end
+    keyedarrays || return nodeflux, S
+    return nodevariabletokeyed(nodeflux, modes, nodenames),
+        isempty(S) ? S : Stokeyed(S, modes, portnumbers, modes, portnumbers)
+end
 
-    nodefluxout = if keyedarrays
-        nodevariabletokeyed(nodeflux, modes, nodenames)
+"""
+    solveoperatingpoint(sys, x, Jr, phimatrix, reused, Nbranches, bnm,
+        relations, dccanonical, canonwork, modelayout, Lscale, wmodes, Nmodes)
+
+The [`HBOperatingPoint`](@ref) of the accepted point `x`: the exact
+Jacobian of the equivalent real system there, with everything else needed
+to propagate a component perturbation through the operating point by the
+implicit function theorem. The Jacobian held during the iteration is from
+the last Newton step, so it is reassembled here.
+
+The augmentation the solver assembled (the coupled inductor blocks and
+the gauge fixing rows) is kept rather than rebuilt, so the operating point
+cannot drift from the system which was solved. An operating point is a
+host object in double precision whichever backend and precision solved
+for it: what differentiates it evaluates transforms one direction at a
+time, per component, and doing that across a device transfer would spread
+the cost over every caller, while its sensitivities are taken in double
+precision. So a solve on a backend or in single precision gets a host
+twin of the system in double precision, built once here from the same
+ingredients, and the Jacobian, read by sparse direct factorizations and a
+row mask, comes back to the host as well. Both are retained once per pump
+solve; the signal sweep still runs wherever it was asked to. A `reused`
+solve's system, Jacobian and augmentation are rebound in place by the next
+solve (see `HBReuse`), so its operating point gets a twin and copies too,
+which it then owns. A system which is not reused owns its values already:
+its linear term matrices are this solve's and its junction vectors copies.
+"""
+function solveoperatingpoint(@nospecialize(sys), @nospecialize(x),
+        @nospecialize(Jr), @nospecialize(phimatrix), reused::Bool,
+        @nospecialize(Nbranches), @nospecialize(bnm), @nospecialize(relations),
+        @nospecialize(dccanonical), @nospecialize(canonwork),
+        @nospecialize(modelayout), @nospecialize(Lscale),
+        @nospecialize(wmodes), @nospecialize(Nmodes))
+    opsys = if phimatrix isa Array{ComplexF64} && !reused
+        sys
     else
-        nodeflux
+        hostsystem(sys, Nbranches, bnm, relations)
     end
-
-    #
-    Sout = if !isempty(S) && keyedarrays
-        Stokeyed(S, modes, portnumbers, modes, portnumbers)
+    setpoint!(opsys, x)
+    # the Jacobian of the solver's plan, assembled on the host from the
+    # operating point's system, and on a device from the solver's
+    if Jr isa SparseMatrixCSC
+        jacobian!(Jr, sys.realjacobianplan, opsys)
     else
-        S
+        setpoint!(sys, x)
+        jacobian!(Jr, sys)
     end
-
-    # The exact Jacobian of the equivalent real system at the converged
-    # solution, with everything else needed to propagate a component
-    # perturbation through the operating point by the implicit function
-    # theorem. The Jacobian held during the iteration is from the last
-    # Newton step, so it is reassembled here.
-    operatingpoint = if returnoperatingpoint
-        # The augmentation the solver assembled above (the coupled inductor
-        # blocks and the gauge fixing rows) is kept rather than rebuilt, so
-        # the operating point cannot drift from the system which was solved.
-        #
-        # An operating point is a host object in double precision whichever
-        # backend and precision solved for it: what differentiates it
-        # evaluates transforms one direction at a time, per component, and
-        # doing that across a device transfer would spread the cost over
-        # every caller, while its sensitivities are taken in double
-        # precision. So a solve on a backend or in single precision gets a
-        # host twin of the system in double precision, built once here from
-        # the same ingredients, and the Jacobian, read by sparse direct
-        # factorizations and a row mask, comes back to the host as well. Both
-        # are retained once per pump solve; the signal sweep still runs
-        # wherever it was asked to. A reused solve's system, Jacobian and
-        # augmentation are rebound in place by the next solve (see
-        # `HBReuse`), so its operating point gets a twin and copies too,
-        # which it then owns. A system which is not reused owns its values
-        # already: its linear term matrices are this solve's and its
-        # junction vectors copies.
-        opsys = if phimatrix isa Array{ComplexF64} && !reused
-            sys
-        else
-            hostsystem(sys, Nbranches, bnm, relations)
-        end
-        setpoint!(opsys, x)
-        # the Jacobian of the solver's plan, assembled on the host from the
-        # operating point's system, and on a device from the solver's
-        if Jr isa SparseMatrixCSC
-            jacobian!(Jr, sys.realjacobianplan, opsys)
-        else
-            setpoint!(sys, x)
-            jacobian!(Jr, sys)
-        end
-        J = hostsparse(Jr)
-        reused && J === Jr && (J = copy(J))
-        # with an explicit direct current block the implicit function theorem
-        # applies to the canonical system, so the point carries its work, its
-        # state and its Jacobian too
-        dcop = if !isnothing(dccanonical)
-            jp = canonicaljacobianplan(J, canonwork)
-            canonicaljacobian!(jp, J)
-            DCOperatingPoint(canonwork, dccanonical, copy(jp.J),
-                dckeep(canonwork))
-        else
-            nothing
-        end
-        HBOperatingPoint(opsys, copy(x), J, modelayout, Lscale, wmodes,
-            coupledbranches, Nmodes, dcop)
+    J = hostsparse(Jr)
+    reused && J === Jr && (J = copy(J))
+    # with an explicit direct current block the implicit function theorem
+    # applies to the canonical system, so the point carries its work, its
+    # state and its Jacobian too
+    dcop = if !isnothing(dccanonical)
+        jp = canonicaljacobianplan(J, canonwork)
+        canonicaljacobian!(jp, J)
+        DCOperatingPoint(canonwork, dccanonical, copy(jp.J),
+            dckeep(canonwork))
     else
         nothing
     end
+    return HBOperatingPoint(opsys, copy(x), J, modelayout, Lscale, wmodes,
+        Nmodes, dcop)
+end
 
-    # ground is dropped and the values are keyed by node name, like
-    # `nodeflux`
-    dcout = if isnothing(dcsol)
-        nothing
-    else
-        v = dcsol.nodevoltage[2:end]
-        keyedarrays ? nodevariabletokeyed(v, nodenames) : v
-    end
+# the direct current node voltages of a solution, ground dropped and keyed
+# by node name like the node fluxes
+function dcvoltages(@nospecialize(dcsol), @nospecialize(nodenames),
+        keyedarrays::Bool)
+    isnothing(dcsol) && return nothing
+    v = dcsol.nodevoltage[2:end]
+    return keyedarrays ? nodevariabletokeyed(v, nodenames) : v
+end
 
-    # the port currents of the scattering blocks, the last auxiliary
-    # unknowns, port by port with the mode index fastest, in amperes
-    blockcurrents = Matrix{Complex{Float64}}[]
+# the port currents of the scattering blocks, the last auxiliary unknowns
+# of the state `x`, port by port with the mode index fastest, in amperes
+function scatteringblockcurrents(@nospecialize(x), psc::CompiledCircuit, @nospecialize(Nmodes),
+        @nospecialize(Lscale))
+    currents = Matrix{Complex{Float64}}[]
     offset = length(x) - countscatteringports(psc)*Nmodes
     for cb in psc.scatteringblocks
         n = cb.definition.nports
-        push!(blockcurrents, reshape(x[offset + 1:offset + n*Nmodes] .* (phi0/Lscale), Nmodes, n))
+        push!(currents, reshape(x[offset + 1:offset + n*Nmodes] .*
+            (phi0/Lscale), Nmodes, n))
         offset += n*Nmodes
     end
-
-    # the branch vectors are those of the circuit matrices handed in, which
-    # a cache refills in place at its next point, so the solution holds
-    # copies; the incidence matrix is topology and never written
-    return NonlinearHB(w, frequencies, nodefluxout, Rbnmout, copy(Ljb),
-        copy(Lb), copy(Ljbm), Nmodes, Nbranches, nodenames, portnumbers,
-        modes, Sout, solverinfo, operatingpoint, dcout, copy(sources),
-        blockcurrents)
-
+    return currents
 end
 
 
@@ -1920,8 +2252,7 @@ function checkjunctioncurrents(nl::NonlinearHB, psc::CompiledCircuit)
     return nothing
 end
 
-# The frequency domain array and the complex and real Jacobian plans of a
-# reused system, once it is checked to be built for the frequency domain
+# The frequency domain array and the real Jacobian plan of a reused system, once it is checked to be built for the frequency domain
 # array size `Nwtuple`, the precision and the backend of this solve. A
 # function barrier: a reuse holds its system untyped, and each field read
 # from it outside one boxes a copy of the system.
@@ -1930,28 +2261,30 @@ function reusedparts(sys::HBSystem, Nwtuple::Dims, precision, backend)
     (size(pm) == Nwtuple && eltype(pm) == Complex{precision} &&
      KernelAbstractions.get_backend(pm) == backend) ||
         throw(ArgumentError("the system handed in for reuse was built for a different mode grid, precision or backend; hand in a fresh `HBReuse`."))
-    return pm, sys.complexjacobianplan, sys.realjacobianplan
+    return pm, sys.realjacobianplan
 end
 
 """
     hostsystem(sys::HBSystem, Nbranches::Integer, bnm, relations)
 
 An [`HBSystem`](@ref) on the host in double precision at the values of
-`sys`, with its own transforms, workspaces and copies of the value arrays:
-the system the operating point of a solve on a device, in single
-precision, or through a reuse is differentiated on. The source `bnm` and
-the junction relations `relations` (`nothing` when every junction is
-sinusoidal) are the double precision ones the solve was set up with,
-rather than the copies `sys` holds in the precision of its iteration.
+`sys`, with its own transforms, workspaces and copies of the value arrays
+and of the mode frequency diagonals, which a reuse retuned to other tone
+frequencies rewrites: the system the operating point of a solve on a
+device, in single precision, or through a reuse is differentiated on.
+The source `bnm` and the junction relations `relations` (`nothing` when
+every junction is sinusoidal) are the double precision ones the solve was
+set up with, rather than the copies `sys` holds in the precision of its
+iteration.
 """
 function hostsystem(sys::HBSystem, Nbranches::Integer, bnm, relations)
     phimatrix = zeros(ComplexF64, size(sys.phimatrix))
     phimatrixtd, irfftplan, rfftplan = plan_applynl(phimatrix, CPU())
     return HBSystem(sys.Rbnm, copy(sys.invLnm), copy(sys.Gnm), copy(sys.Cnm),
-        sys.wmodesm, sys.wmodes2m, bnm, sys.Ljb, sys.Ljbm, sys.Lscale, Nbranches,
-        sys.freqindexmap, sys.conjsourceindices, sys.conjtargetindices,
-        phimatrix, phimatrixtd, irfftplan, rfftplan, sys.modelayout, nothing,
-        nothing, CPU(); relations = relations)
+        copy(sys.wmodesm), copy(sys.wmodes2m), bnm, sys.Ljb, sys.Ljbm,
+        sys.Lscale, Nbranches, sys.freqindexmap, sys.conjsourceindices,
+        sys.conjtargetindices, phimatrix, phimatrixtd, irfftplan, rfftplan,
+        sys.modelayout, nothing, nothing, CPU(); relations = relations)
 end
 
 """
@@ -1960,9 +2293,13 @@ end
 
 The source vector in the branch basis: for each source, the current at
 its port and mode scaled by `Lscale/phi0`, at the index of that port's
-branch and mode; zero elsewhere. A source at a port the circuit does not
-have, at a mode the truncation removed, or at the zero frequency mode with
-a complex amplitude is an `ArgumentError`.
+branch and mode; zero elsewhere. A source drives its current into the
+port's first terminal, as written, and draws it from the second, as the
+transient does: a branch runs from its lower node index to its higher
+(see [`circuittopology`](@ref)), so the current enters the branch with the
+sign of the port's orientation along it. A source at a port the circuit
+does not have, at a mode the truncation removed, or at the zero frequency
+mode with a complex amplitude is an `ArgumentError`.
 
 # Examples
 ```jldoctest
@@ -2026,10 +2363,14 @@ function calcsources(modes, sources, portindices, portnumbers, nodeindices,
 
             if haskey(modedict, mode)
                 # the current at this port's branch and this mode, scaled by
-                # the solver scale over the flux quantum
+                # the solver scale over the flux quantum, into the port's
+                # first terminal: along the branch when that is the higher
+                # node, which the branch enters
                 modeindex = modedict[mode]
-                key = (nodeindices[1, portindex], nodeindices[2, portindex])
-                bbm[(edge2indexdict[key]-1)*Nmodes+modeindex] += Lscale*current/phi0
+                n1, n2 = nodeindices[1, portindex], nodeindices[2, portindex]
+                sign = n1 > n2 ? 1 : -1
+                bbm[(edge2indexdict[(n1, n2)]-1)*Nmodes+modeindex] +=
+                    sign*Lscale*current/phi0
             else
                 throw(ArgumentError(lazy"Source mode $(mode) is not among the retained modes; the truncation (`Nharmonics`, `maxintermodorder`, `dc`, `odd`, `even`, `frequencywindow`) removed it."))
             end

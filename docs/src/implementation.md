@@ -43,32 +43,62 @@ transform plans. Device kernels assign work by output slot, reading index
 maps without scatter or atomics. The junction derivative is cached for
 multiple products at one Newton point.
 
+The Newton–Krylov iteration, its line search and GMRES take the
+residual, the product and the preconditioner erased, so they compile once
+per vector type.
+
 Exact real-Jacobian assembly reads mode-difference coefficients of the
 junction derivative. Node-block factorization groups the circuit graph
-into supernodes ordered from KLU's symbolic analysis, then assembles dense
-mode blocks directly. Its storage depends on graph fill as well as the
-number of modes; mode count alone is not a memory estimate.
+into supernodes ordered from KLU's symbolic analysis or from a nested
+dissection, whichever a model of the level by level elimination on the
+host's threads or a device's multiprocessors favors (KLU's on one host
+thread), then assembles dense
+mode blocks directly. Each diagonal block is kept as its LU with partial
+pivoting and never inverted: the panels are solved against it and the
+substitutions solve through it, so a solve with a block is backward
+stable whatever the block's condition. The elimination as a whole is not
+backward stable: its pivots stay within a diagonal block, and a small
+pivot which needs a row interchange across blocks grows the blocks after
+it, so the factors can be inaccurate in a well conditioned matrix,
+depending on the order. The linearized sweep's structured factorization
+therefore divides each row by its largest entry, as KLU does, and checks
+every solve against the assembled matrix, refining it to a backward
+stable one; with `check = false` it checks only the solves of factors
+whose matching moved a row block. Its storage
+depends on graph fill as well as the number of modes; mode count alone is
+not a memory estimate.
 
 Linearized frequency batches own their workspaces. Pump sensitivities use
 the exact real Jacobian at the converged point. Forward contractions are
-organized by parameter; reverse contractions by output functional. The
-implementation chooses between them according to their counts.
+organized by component; reverse contractions by output functional.
+`sensitivitymode = :auto` takes the order of fewer operations, counted
+from the sizes of the sweep and of the pump Jacobian's factors, and the
+reverse order wherever the forward order's stamps would exceed their
+memory budget.
 
 ## Transient steps and replay
 
 `system.jl` constructs the scaled problem and classifies constrained
-directions. `constraints.jl` projects endpoints and reads algebraic rates.
-`solve.jl` contains the Newton engine and trapezoidal/backward-Euler
-integration. `gauss.jl` defines the collocation coefficients and block
-stage algebra; `batch.jl` steps conditions and implements their responses.
+directions. `constraints.jl` projects a harmonic balance orbit's state
+onto the constraints, a consistent start, and reads its algebraic rates.
+`solve.jl` contains the scaled system, the entries of the solve and the
+Newton engine of the step. `lobatto.jl` defines the Lobatto IIIA rule, its
+endpoint, carried capacitive current and the perfect couplings' pivots,
+and `collocation.jl` the collocation coefficients and the block stage algebra; `batch.jl` steps conditions and implements their responses.
+`sensitivity.jl` holds the tangent, adjoint and component-sensitivity
+entries; `staticlu.jl`
+the batched static-pivot LU; `iq.jl` the I/Q plans. The problem is
+compiled by the harmonic balance compiler at one mode, and each step's
+Jacobian is filled by harmonic balance's real-Jacobian plan with the
+step's linear term.
 
-The Gauss–Legendre frozen operator uses one complex factorization per
+The Lobatto IIIA frozen operator uses one complex factorization per
 condition. Acceptance and refresh are per condition, not governed by the
 largest residual of the whole batch. An unsymmetric block operator needs
 transposed solves for the adjoint.
 
-Checkpoints save state, stage predictor, rational states, and line
-prehistory. The original and replayed trajectories restart factorization
+Checkpoints save state, stage predictor, carried capacitive current,
+rational states, and line prehistory. The original and replayed trajectories restart factorization
 at the same checkpoint boundaries. A replay is checked against the next
 saved state to roundoff. Source callables must be deterministic for this
 contract to hold.
@@ -85,7 +115,16 @@ A line-history ring spans the longest delay and interpolation stencil.
 The tangent reads perturbations through the same stencil; the adjoint
 scatters their cotangents into the ring. Once no future reverse step can
 touch a column, it is cleared or handed to a streaming sink. The remaining
-ring at the end represents sensitivity to the prehistory.
+ring at the end represents sensitivity to the prehistory at the solve's
+step. The start reads the history the initial state carried twice,
+resampled for the steps and on its own columns for the lines' currents
+with which it reads the perfect couplings' multipliers; the tangent maps
+a perturbation through both reads, and the adjoint carries its
+cotangents back through the transposes of both, to the coordinates the
+tangent's initial waves are given in. The multipliers move the fluxes
+of the windings and the currents they inject into their nodes, so every
+cotangent of the start, of the initial state and of the currents at the
+first time, passes through the transpose of that reading.
 
 An adjoint `sink` consumes current columns as they become final, in reverse
 time order. This is useful for contractions that do not need to retain a
@@ -109,8 +148,8 @@ Noise completion is performed on padded mode ladders against that
 commutator. Padding keeps the effective noise model consistent when a
 calculation requests fewer modes. Every requested output is completed;
 a mode beyond the stored sidebands still carries the noise required by
-its effective commutator. `noisetol` limits the completion cost separately
-from the scattering fit's `tol`.
+its effective commutator. `noisetol` bounds the noise the completion
+adds, separately from the scattering fit's `tol`.
 
 Frequency grouping avoids building one dense matrix across unrelated
 ladders. At fixed ladder width, cost scales with the number of ladders,
@@ -122,8 +161,11 @@ a large coupled problem.
 ## Noise contraction
 
 `quantum.jl` defines temporal-mode measurements; `noise.jl` constructs baths
-and contracts their responses. A block buffer of adjoint current columns
-is multiplied by sinusoidal bath quadratures on the backend. Conditions
+and contracts their responses. On the record's own Fourier bins the
+contraction is a real FFT of the adjoint's grid and stage columns; at
+given frequencies a block buffer of adjoint current columns is multiplied
+by sinusoidal bath quadratures on the backend. On a device the stationary
+operator is factorized on the host. Conditions
 and uncorrelated frequency sets can be tiled to control the accumulator
 memory described in [performance](performance.md#Noise-calculation-cost).
 
@@ -145,14 +187,15 @@ Jacobian assembly, factorization, rational operators, line histories,
 checkpoint arrays, and noise contractions. Host work includes source
 callables, time grids, line-stencil preparation, and nonlinear control.
 
-Endpoint projection is host-assisted: selected phase, forcing, and block
-information is transferred for the small constraint solves, then
-corrections return to the device. The Newton loop also reads per-condition
-norms and masks. These synchronization costs explain why batching can
+The Newton loop reads per-condition norms and masks. These synchronization costs explain why batching can
 matter more than accelerating an isolated small circuit.
 
 On the CPU, batches use KLU factors per condition. Device batches use
-uniform cuDSS solves over a shared pattern. An adjoint of an unsymmetric
+`BatchedLUFactorization`'s batched kernels by default, which factorize
+every condition together and then substitute in separate launches, or
+uniform cuDSS batches of up to 32 conditions over a shared pattern. A response factorizes the stage
+pairs of a run of steps together, which its record fixes ahead of its solves, and then substitutes
+step by step. An adjoint of an unsymmetric
 operator can require a separate transposed factorization on the device.
 
 ## Documentation workflow
@@ -183,10 +226,12 @@ deploy. Run it when editing links, equations, or executable examples.
 
 Public docstrings are grouped in `docs/src/api/`; `docs/api.jl` defines
 their groups once for both the public pages and the internal appendix.
-Add a new exported name to the appropriate group. The network library and
-the SPICE helpers are grouped by the file that documents them, every
-public name of the file, so a name declared `public` in
-`src/JosephsonCircuits.jl` appears there and the files' helpers stay in
+Add a new exported or public name to the appropriate group. The network
+library is grouped by the file that documents it, `networks/parameters.jl`,
+`networks.jl` and `connections.jl`, every public name a docstring there
+documents, so a name declared `public` in `src/JosephsonCircuits.jl`
+appears on that page and the files' helpers stay in the appendix. The
+SPICE and quantum optics helpers are not public; their docstrings are in
 the appendix. The documentation build stops on a name of a public page
 that is neither exported nor public, and on a documented public name that
 no page shows.

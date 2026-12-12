@@ -1,9 +1,8 @@
 """
     JosephsonCircuitsKrylovExt
 
-Krylov.jl as the linear solver of the Newton step of `nlsolvekrylov!`, and
-of the transient's step solved iteratively, selected with
-`linearsolver = JosephsonCircuits.KrylovJL(:gmres)` (or any other Krylov.jl
+Krylov.jl as the linear solver of the Newton step of `nlsolvekrylov!`,
+selected with `linearsolver = JosephsonCircuits.KrylovJL(:gmres)` (or any other Krylov.jl
 solver name). Only the linear solve changes: the forcing term, the line
 search, the preconditioner escalation and the stagnation handling are
 those of `nlsolvekrylov!`, and the package's preconditioner is passed to
@@ -11,10 +10,7 @@ Krylov.jl as its right preconditioner `N`. A solve is given the iteration
 budget of the package's own GMRES, and a method which can restart
 (`:gmres`, `:fgmres`, `:fom`) restarts at its restart length. The Krylov.jl
 workspace is made at the first solve of a system and kept in the
-package's workspace for the others. Deflation harvesting is
-unavailable here: it reads the package's own Arnoldi workspace, which
-Krylov.jl does not expose, so the per cycle callback `oncycle` is accepted
-and ignored.
+package's workspace for the others.
 """
 module JosephsonCircuitsKrylovExt
 
@@ -24,13 +20,7 @@ const JC = JosephsonCircuits
 
 # `nlsolvekrylov!` hands over the Jacobian as an operator supporting
 # `mul!`, which Krylov.jl accepts directly, and the preconditioner as an
-# `AbstractPreconditioner`, which Krylov.jl applies through `mul!`. The
-# transient's step hands over a bare closure `Mop!(z, r)`, which is
-# wrapped into that interface.
-struct MopWrap{F} <: JC.AbstractPreconditioner; Mop!::F; end
-JC.applypreconditioner!(z, m::MopWrap, r) = (m.Mop!(z, r); z)
-aspreconditioner(M::JC.AbstractPreconditioner) = M
-aspreconditioner(M) = MopWrap(M)
+# `AbstractPreconditioner`, which Krylov.jl applies through `mul!`.
 
 # An operator of dimension `n` applied through `mul!` and reporting the
 # element type `T` of the iteration. Krylov.jl compares the element type of
@@ -56,7 +46,7 @@ const RESTARTABLE = (:gmres, :fgmres, :fom)
 const WORKSPACEKEYWORDS = (:memory, :window)
 
 function JC.hblinearsolve!(ls::JC.KrylovJL, deltax, jvp, F, ws, Mop!;
-        rtol, atol, maxrestarts, oncycle = nothing)
+        rtol, atol, maxrestarts, maxiterations = typemax(Int))
     n = length(F)
     T = real(eltype(F))
     A = TypedOperator{T}(jvp, n)
@@ -64,7 +54,7 @@ function JC.hblinearsolve!(ls::JC.KrylovJL, deltax, jvp, F, ws, Mop!;
     # workspace's restart length, and for a method which restarts, the same
     # cycles, so its basis is that length rather than every step taken
     m = size(ws.H, 2)
-    itmax = m*maxrestarts
+    itmax = min(m*maxrestarts, maxiterations)
     restarts = ls.method in RESTARTABLE ? (; restart = true, memory = m) : (;)
     # Krylov.jl defaults `atol` to `sqrt(eps())`, which is wrong inside a
     # Newton loop: the right hand side is the residual being driven to
@@ -85,7 +75,7 @@ function JC.hblinearsolve!(ls::JC.KrylovJL, deltax, jvp, F, ws, Mop!;
         krylov_solve!(workspace, A, F; rtol = T(rtol), itmax = itmax, skw...)
     else
         krylov_solve!(workspace, A, F;
-            N = TypedOperator{T}(aspreconditioner(Mop!), n), rtol = T(rtol),
+            N = TypedOperator{T}(Mop!, n), rtol = T(rtol),
             itmax = itmax, skw...)
     end
     copyto!(deltax, Krylov.solution(workspace))

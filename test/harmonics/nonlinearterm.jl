@@ -41,6 +41,15 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
             sys.conjsourceindices, sys.conjtargetindices, sys.phimatrix,
             sys.Knm, sys.modelayout)
     end
+    @testset "a plan without junctions has no slot tables" begin
+        # its forward map has no slot, whatever the size of the grid, so
+        # its memory does not grow with the grid
+        layout = JosephsonCircuits.ModeLayout([false], 1)
+        plan(n) = JosephsonCircuits.plannonlinearterm(sparse([1], [1], [1], 1, 1), spzeros(Float64, 1),
+            1.0, 1, [1], Int[], Int[], zeros(ComplexF64, n, 0), sparse([1], [1], [1.0 + 0im], 1, 1), layout)
+        bytes(n) = (plan(n); @allocated plan(n))
+        @test bytes(10^6) < 2*bytes(10)
+    end
     @testset "the plan's kernels on the CPU backend are its host loops" begin
         # A process with one thread runs every map of the plan as a plain
         # loop; with threads, a large plan launches the same work items as
@@ -118,43 +127,6 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
         r = JosephsonCircuits.tobackend(JosephsonCircuits.CPU(), 1.0:3.0)
         @test r isa Vector{Float64}
         @test r == [1.0, 2.0, 3.0]
-    end
-
-    @testset "the real form of the linear term is optional" begin
-        d = JosephsonCircuits.hbnlsolve((2*pi*4.75001*1e9,), (8,),
-            [(mode=(1,),port=1,current=0.00565e-6)], circuitjpa,
-            circuitdefsjpa; debugJacobian=true)
-        sys = d.sys
-        Nmodes = length(sys.freqindexmap)
-        args = (sys.Rbnm, sys.Ljb, sys.Lscale, size(sys.Rbnm,1) ÷ Nmodes,
-            sys.freqindexmap, sys.conjsourceindices, sys.conjtargetindices,
-            sys.phimatrix, sys.Knm, sys.modelayout)
-        full = JosephsonCircuits.plannonlinearterm(args...)
-        lean = JosephsonCircuits.plannonlinearterm(args...; realbackward=false)
-
-        @test JosephsonCircuits.hasrealbackward(full)
-        @test !JosephsonCircuits.hasrealbackward(lean)
-        @test isempty(lean.kptr) && isempty(lean.kidx) && isempty(lean.kcoef)
-
-        # the complex representation is untouched by the omission: the two
-        # plans produce the same backward map, bit for bit
-        nc = full.ncomplex
-        xc = randn(ComplexF64, nc)
-        JosephsonCircuits.applyforwardterm!(sys.phimatrix, full, xc)
-        outfull = zeros(ComplexF64, nc)
-        outlean = zeros(ComplexF64, nc)
-        JosephsonCircuits.applybackwardterm!(outfull, full, sys.phimatrix, xc)
-        JosephsonCircuits.applybackwardterm!(outlean, lean, sys.phimatrix, xc)
-        @test outfull == outlean
-
-        # and the real representation says so rather than reading the empty
-        # arrays, with or without the linear term
-        xr = randn(sys.modelayout.rdim)
-        outr = zeros(sys.modelayout.rdim)
-        @test_throws ArgumentError JosephsonCircuits.applybackwardterm!(
-            outr, lean, sys.phimatrix, xr)
-        @test_throws ArgumentError JosephsonCircuits.applybackwardterm!(
-            outr, lean, sys.phimatrix, xr; addlinearterm = false)
     end
 
     @testset "a rebound single precision plan is one built at its values" begin

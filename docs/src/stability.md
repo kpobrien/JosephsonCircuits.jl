@@ -30,7 +30,8 @@ single pump period for this analysis.
 Without a pump, `Monodromy()` uses `DenseSpectrum()` instead of a period
 map. That fallback has a default limit of 1000 unknowns; use an explicit
 method to change the limit or search a larger problem. Unpumped exact
-delays and `LaplaceResponse` models require `ContourIntegral()`.
+delays and `LaplaceResponse` models require
+`ContourIntegral(center, radius)`.
 
 A shift `1e6 + im*2pi*f` searches near the frequency `f` in Hz, a little
 to the right of the axis so as not to sit on a marginal pole. Frequencies
@@ -44,8 +45,8 @@ Floquet representative.
 | Control | What it changes | How to check it |
 | --- | --- | --- |
 | Pump harmonics in `hbnlsolve` | The HB orbit and the linearization about it, for every method | Recompute the operating point with more harmonics, then repeat the stability analysis |
-| `Monodromy(steps=N)` | Time discretization of the orbit and period map; also sampling of profiles and line histories | Repeat the **full solve** at `2N`, and again if the rates have not settled |
-| `Nmodulationharmonics=(H,)` with `Monodromy` | The exported profile window around each mode's chosen frequency; it does not truncate the map eigenproblem | Widen the window to capture the profile; require `2H + 1 <= steps` |
+| `Monodromy(steps=N)`, 64 by default | Time discretization of the orbit and period map; also sampling of profiles and line histories | Repeat the **full solve** at `2N`, and again if the rates have not settled |
+| `Nmodulationharmonics=(H,)` with `Monodromy`, `(8,)` by default | The exported profile window around each mode's chosen frequency; it does not truncate the map eigenproblem | Widen the window to capture the profile; require `2H + 1 <= steps` |
 | `Nmodulationharmonics=(H,)` with a polynomial/contour method | The harmonic truncation of the perturbation eigenproblem | Increase `H` and compare matched poles and profiles |
 | `Monodromy(nev=k)` or `nev=:all` | How many resolved modes are returned, and among which `rateerrors` follows mode mixing | Increase it to inspect more modes and, in a crowded spectrum, to check the rate errors' sensitivity to omitted modes; it does not improve timestep accuracy or remove the dense eigensolve |
 | Method tolerances and search settings | Accuracy and coverage of the finite eigenproblem | Check `converged`, `residuals`, and `searches`; these do not replace orbit/discretization refinement |
@@ -444,9 +445,14 @@ There are three separate questions:
 
 1. **Was the finite eigenproblem solved?** `converged`, `residuals`, and
    `searches` describe numerical acceptance and search convergence. For a
-   polynomial method, `residuals` is a relative backward error. For pumped
-   Monodromy it is a condition-based estimate of multiplier roundoff,
-   relative to the multiplier. It excludes time-discretization error.
+   polynomial method, `residuals` is a relative backward error; a pole's
+   own error is that times its condition, and DenseSpectrum refines a
+   pole more than `tol/eps()` from the frequency scale, where the
+   eigensolve's error relative to that scale would dominate, to
+   roundoff. For pumped
+   Monodromy it is the first-order bound of the multiplier's error,
+   relative to the multiplier, from the measured error of the map as it
+   was formed and the eigensolve's. It excludes time-discretization error.
 2. **Does the discretization represent the operating point and its modes?**
    Increase the pump harmonics and either the perturbation harmonics or
    Monodromy's `steps`. Match modes when comparing solves. Modes far above
@@ -470,7 +476,7 @@ G = (U^* V)^{-1} U^* M_{2N} V, \qquad
 
 where `μ_2N` is the eigenvalue of `G` whose eigenvector carries most of
 the coarse mode, and `16/15` scales the change to the coarse map's error
-at the Gauss–Legendre rule's fourth order. `G` follows the mixing among
+at the Lobatto IIIA rule's fourth order. `G` follows the mixing among
 the selected modes; mixing with modes beyond `nev` is not followed. The
 implementation returns `Inf` when no eigenvector of `G` carries more than
 half of the mode. A map too coarse for its error to fall as the fourth
@@ -485,11 +491,14 @@ double. Where modes crowd, also check the result's sensitivity to `nev`:
 timestep refinement alone does not test the coupling to omitted modes.
 Cross-check another method when practical.
 
-Gauss–Legendre stepping is not L-stable. A decay much faster than one step
-can appear as a slowly decaying discrete mode. Resolve the circuit's fast
-decays as well as its high oscillation frequencies; a small reported
-`rateerrors` alone is insufficient. Transmission-line history interpolation
-also contributes discretization error.
+Lobatto IIIA stepping is A-stable without damping: a step's multiplier
+has a modulus above one exactly where the mode grows, so the map keeps
+the sign of every rate, but not its size where the step does not
+resolve it: a mode decaying much faster than one step maps near one,
+`R(z) -> 1` as `z = h s -> -∞`, and reads as a slow decay. Resolve the circuit's fast decays and growths as well
+as its high oscillation frequencies; a small reported `rateerrors` alone
+is insufficient. Transmission-line history interpolation also
+contributes discretization error.
 
 An unstable pole indicates growth of an infinitesimal perturbation of the
 chosen operating point. It does not predict the final nonlinear state or
@@ -557,6 +566,12 @@ the representative at its dominant physical harmonic and supplies its
 profile. The number of returned representatives is limited by `nev`.
 
 The implementation **forms a dense map and calls a dense eigensolver**.
+It forms the map twice, the second time from rescaled directions, and
+takes the difference of the two as the error of each entry: a
+multiplier is returned as resolved where its first-order bound from
+that error and the eigensolve's is under `multipliertol` of it, 0.03 by
+default, and is counted in `infinite` otherwise, as the zeros of the map
+which roundoff has moved are.
 On CPU it balances the map, computes its real Schur form and all
 multipliers, then forms only the selected left/right eigenvectors. With
 `Monodromy(backend=CUDABackend())`, load CUDA.jl and CUDSS.jl; propagation
@@ -608,5 +623,52 @@ inverts at a shift `σ` without forming it,
 `a = -Q(σ)^{-1}[(Q_1 + σQ_2)u + Q_2 v]` and `b = u + σa` for the input
 `[u; v]`, one factorization of `Q(σ)` a shift. [`ContourIntegral`](@ref)
 reduces the moments of `Q(s)^{-1}` around its circle (Beyn, Linear
-Algebra Appl. 436, 2012). Every pole is accepted on its backward error in
-`Q`, `‖Q(λ)q‖/((max‖Q_j‖ + |λ|‖Q_1‖ + |λ|²‖Q_2‖)‖q‖)`.
+Algebra Appl. 436, 2012), which hold a pole to the roundoff of the
+largest solve on the circle, large where a delay grows to the left of the
+poles; a pole they leave short of the tolerance is refined by Newton's
+iteration on `Q(s)` itself, and a circle whose rank cut, set by the
+solves where they are largest, nears the smallest solve on it, so that
+it could leave a pole out, is reported as not converged, its search
+`masked`. Every pole is accepted on its backward error in
+`Q`, `‖Q(λ)q‖/((max‖Q_j‖ + |λ|‖Q_1‖ + |λ|²‖Q_2‖)‖q‖)`. That error does
+not tell a large eigenvalue from an infinite one which rounding has made
+finite, so the dense spectrum computes no infinite eigenvalue. The
+number of finite poles is the degree of `det Q(λ)`, which is the sum of
+the column degrees of `Q` (two for a node with a capacitor, one for a
+node with only conductance or a block state, zero for an inductive node,
+a coupled inductor's current or a port current, one less for a common
+voltage) wherever the matrix `H` of the columns' leading coefficients is
+nonsingular (Wolovich, Linear Multivariable Systems, 1974). Where it is
+singular, as at a floating capacitor or a perfect coupling, unimodular
+column operations along its null vectors lower the degrees until it is
+not; the rank of `H` is decided on its own
+scale, its rows and columns scaled so that the entries of its
+transversal of largest product are one and no other exceeds them, a
+transversal neither the frequency scale nor the units change. A singular
+value
+within the rounding of the stored entries of `H`, half an `eps()` of
+each, is zero, a singular matrix rounded on storage reaching it, where a
+vector also cancels `H` row by row within the rounding of the terms it
+sums, a test no scaling changes; without such a vector the direction is kept and the search
+`undecided`. One between that and the worst
+case, the singular value decomposition's error, which grows with the
+size of the block, plus the rounding an entry takes in its assembly,
+scaling and equilibration, is kept, so that no finite pole of the circuit
+as given is lost, and the result is reported as not converged, its
+search `undecided`. The band is wide enough for every block, the
+smallest included, that a rounding of the coefficients, such as a change
+of the frequency scale, cannot change the degree between two converged
+results. A capacitance within a rounding of the sum it enters is lost on
+storage, and the result is that of the circuit without it.
+The pencil of the reduced polynomial in
+the unknowns and the derivatives of those of degree two has exactly that
+many finite eigenvalues and one infinite eigenvalue of index one for each
+algebraic unknown, which are set aside as the eigenvalues nearest
+infinity, an order no frequency scale changes; the companion's other
+eigenvalues, `2n` less the finite count, are `infinite`. A simple pole
+of the dense spectrum is also held to its row-wise backward error, each
+equation's residual relative to that equation's coefficients, and refined
+by Newton's iteration where the eigensolve, whose error is relative to
+the coefficients' whole norms, leaves it above the tolerance: a pole far
+below the frequency scale is otherwise found with a small residual and a
+large error.

@@ -12,31 +12,28 @@ isdefined(Main, :testchaincircuit) || include(joinpath(@__DIR__, "..", "testcirc
     @testset verbose=true "tryfactorize! error" begin
 
         begin
-            factorization = JosephsonCircuits.KLUfactorization()
+            factorization = JosephsonCircuits.KLUFactorization()
             J1 = JosephsonCircuits.sparse([1, 1, 2, 2],[1, 2, 1, 2],[1.3, 0.5, 0.1, 1.2],2,2)
             cache = JosephsonCircuits.FactorizationCache()
             JosephsonCircuits.tryfactorize!(cache,factorization,J1)
             J2 = JosephsonCircuits.sparse([1, 1, 2, 2],[1, 2, 1, 2],[0.0, 0.0, 0.0, 0.0],2,2)
-            # as of 2023-09-17 1.9.3 and older throws the first error and
-            # 1.10.0-beta2 throws the second error
+            # A singular matrix reports a numerical factorization failure.
             @test_throws(
-                str -> isequal("SingularException(0)",str) || 
-                isequal("Unknown KLU error code: 2",str) ||
-                isequal("SingularException: matrix is singular; factorization failed. Zero pivot found at index 0",str),
+                SingularException,
                 JosephsonCircuits.tryfactorize!(cache,factorization,J2),
             )
         end
 
         begin
             cache = JosephsonCircuits.FactorizationCache()
-            factorization = JosephsonCircuits.KLUfactorization()
+            factorization = JosephsonCircuits.KLUFactorization()
             J3 = JosephsonCircuits.sparse([1, 1, 2, 2],[1, 2, 1, 2],[1.3, 0.5, 0.1, 1.2],2,3)
             @test_throws DimensionMismatch JosephsonCircuits.tryfactorize!(
                 cache, factorization, J3)
         end
 
         begin
-            factorization = JosephsonCircuits.KLUfactorization()
+            factorization = JosephsonCircuits.KLUFactorization()
             J1 = JosephsonCircuits.sparse([1, 1, 2, 2],[1, 2, 1, 2],[1.3, 0.5, 0.1, 1.2],2,2)
             cache = JosephsonCircuits.FactorizationCache()
             JosephsonCircuits.tryfactorize!(cache,factorization,J1)
@@ -51,7 +48,7 @@ isdefined(Main, :testchaincircuit) || include(joinpath(@__DIR__, "..", "testcirc
     @testset verbose=true "tryfactorize! elseif path" begin
         A = [1.0 2.0; 3.0 5.0]
         cache = JosephsonCircuits.FactorizationCache()
-        fact = JosephsonCircuits.QRfactorization()
+        fact = JosephsonCircuits.QRFactorization()
         JosephsonCircuits.tryfactorize!(cache, fact, A)
         @test cache.factorization !== nothing
         A[1,1] = 1.1
@@ -63,34 +60,45 @@ isdefined(Main, :testchaincircuit) || include(joinpath(@__DIR__, "..", "testcirc
         # Node 4 couples to two nodes of a capacitive mesh and is
         # eliminated first, on its own diagonal, which vanishes at its
         # resonance f0 while the matrix stays well conditioned. A sweep
-        # factorizes at 4 GHz and refactorizes at f0 with that pivot; its
-        # scattering matrix at f0 must be the one a solve at f0 alone,
-        # which pivots afresh, gives.
+        # factorizes at 4 GHz and refactorizes at f0 with that pivot, in
+        # one batch; its scattering matrix at f0 must be the one a solve
+        # at f0 alone, which pivots afresh, gives. Again with a weakly
+        # pumped junction at port 2, through the pumped linearization,
+        # where the pivot's growth exceeds the tolerance less widely.
         w0 = 2pi*5.0e9
         L4, Ca, Cb = 1.0e-9, 30.0e-15, 50.0e-15
-        C4 = (1 - 1e-13)/(L4*w0^2) - Ca - Cb
-        c = Any[("P1", "3", "0", Port(1; Z0 = 50.0)),
-            ("P2", "5", "0", Port(2; Z0 = 50.0))]
-        nodes = ["1", "2", "3", "5"]
-        k = 0
-        for i in 1:4, j in i+1:4
-            k += 1
-            push!(c, ("Cx$(k)", nodes[i], nodes[j], Capacitor(40.0e-15*(1 + 0.3k))))
+        function mesh(detuning, junction)
+            C4 = (1 - detuning)/(L4*w0^2) - Ca - Cb
+            c = Any[("P1", "3", "0", Port(1; Z0 = 50.0)),
+                ("P2", "5", "0", Port(2; Z0 = 50.0))]
+            nodes = ["1", "2", "3", "5"]
+            k = 0
+            for i in 1:4, j in i+1:4
+                k += 1
+                push!(c, ("Cx$(k)", nodes[i], nodes[j], Capacitor(40.0e-15*(1 + 0.3k))))
+            end
+            for (i, nd) in enumerate(nodes)
+                push!(c, ("Lg$(i)", nd, "0", Inductor(2.0e-9*(1 + 0.2i))))
+                push!(c, ("Cg$(i)", nd, "0", Capacitor(100.0e-15*(1 + 0.1i))))
+            end
+            append!(c, [("Ca", "4", "1", Capacitor(Ca)), ("Cb", "4", "2", Capacitor(Cb)),
+                ("L4", "4", "0", Inductor(L4)), ("C4", "4", "0", Capacitor(C4))])
+            junction && push!(c, ("Jx", "5", "0", JosephsonJunction(20.0e-9)))
+            return Circuit(c)
         end
-        for (i, nd) in enumerate(nodes)
-            push!(c, ("Lg$(i)", nd, "0", Inductor(2.0e-9*(1 + 0.2i))))
-            push!(c, ("Cg$(i)", nd, "0", Capacitor(100.0e-15*(1 + 0.1i))))
-        end
-        append!(c, [("Ca", "4", "1", Capacitor(Ca)), ("Cb", "4", "2", Capacitor(Cb)),
-            ("L4", "4", "0", Inductor(L4)), ("C4", "4", "0", Capacitor(C4))])
-        circuit = Circuit(c)
         kw = (keyedarrays = false, returnQE = false, returnCM = false,
-            returnnbar = false)
+            returnnbar = false, nbatches = 1, factorization = JosephsonCircuits.KLUFactorization())
         atw0(S) = selectdim(S, ndims(S), size(S, ndims(S)))
+        circuit = mesh(1e-13, false)
         sweep = hblinsolve([2pi*4.0e9, w0], circuit, Dict{Symbol,Any}(); kw...)
         alone = hblinsolve([w0], circuit, Dict{Symbol,Any}(); kw...)
         @test isapprox(atw0(sweep.S), atw0(alone.S); atol = 1e-12)
-        @test_throws ArgumentError JosephsonCircuits.KLUfactorization(pivottol = -1)
+        circuit = mesh(5e-9, true)
+        src = [(mode = (1,), port = 2, current = 1e-12)]
+        sweep = hbsolve([2pi*4.0e9, w0], (2pi*7e9,), src, (2,), (4,), circuit; kw...)
+        alone = hbsolve([w0], (2pi*7e9,), src, (2,), (4,), circuit; kw...)
+        @test isapprox(atw0(sweep.linearized.S), atw0(alone.linearized.S); atol = 1e-12)
+        @test_throws ArgumentError JosephsonCircuits.KLUFactorization(pivottol = -1)
     end
 
     @testset "trysolvetranspose!" begin
@@ -98,8 +106,8 @@ isdefined(Main, :testchaincircuit) || include(joinpath(@__DIR__, "..", "testcirc
             Complex{Float64}[2.0, 1.0, 3.0, im, 4.0, 1.0], 3, 3)
         b = Complex{Float64}[1.0, 2.0, 3.0]
         x = zeros(Complex{Float64}, 3)
-        for f in (JosephsonCircuits.KLUfactorization(),
-                JosephsonCircuits.LUfactorization())
+        for f in (JosephsonCircuits.KLUFactorization(),
+                JosephsonCircuits.LUFactorization())
             cache = JosephsonCircuits.FactorizationCache()
             JosephsonCircuits.tryfactorize!(cache, f, A)
             fill!(x, 0)
@@ -184,7 +192,7 @@ end
         bg = randn(rng, m^3)
         @test norm(G*(Fg\bg) - bg) <= 1e-10*norm(bg)
         # the factorization the package hands out is this one
-        @test JC.factorize(JC.KLUfactorization(), G) isa typeof(Fg)
+        @test JC.factorize(JC.KLUFactorization(), G) isa typeof(Fg)
     end
 
     @testset "nested dissection of a sweep's nodes" begin
@@ -203,7 +211,7 @@ end
             d = hblinsolve([2pi*5.1234e9], circuit, defs; nonlinear = pump,
                 Nmodulationharmonics = (Nmod,), keyedarrays = false, debuglsys = true)
             A, m = d.lsys.Asparse, d.lsys.Nmodes
-            ordering() = JC.fillordering(JC.KLUfactorization(), A; blocksize = m)
+            ordering() = JC.fillordering(JC.KLUFactorization(), A; blocksize = m)
             ordering()
             return @allocated(ordering())/nnz(A)
         end
@@ -224,7 +232,7 @@ end
         nodes = Vector{Int64}(undef, g^3)
         @test JC.LibSuiteSparse.cholmod_l_metis(JC.CHOLMOD.Sparse(JC._symmetricpattern(N), 1), C_NULL, 0,
             true, nodes, JC.CHOLMOD.getcommon()) == 1
-        chosen = JC.fillordering(JC.KLUfactorization(), kron(N, sparse(ones(m, m))); blocksize = m)
+        chosen = JC.fillordering(JC.KLUFactorization(), kron(N, sparse(ones(m, m))); blocksize = m)
         @test chosen.perm == vec([c*m + a for a in 1:m, c in nodes])
     end
 
@@ -260,7 +268,7 @@ end
         n = 300
         A = sprand(rng, n, n, 0.02) + 5I
         b = randn(rng, n)
-        f = JC.KLUfactorization()
+        f = JC.KLUFactorization()
         cache = JC.FactorizationCache()
         JC.tryfactorize!(cache, f, A)
         ordering = cache.ordering
@@ -300,7 +308,7 @@ end
         n = 20000
         A = spdiagm(-2 => fill(-1.0, n - 2), -1 => fill(0.5, n - 1),
             0 => fill(4.0, n), 1 => fill(0.5, n - 1), 2 => fill(-1.0, n - 2))
-        o = JC.fillordering(JC.KLUfactorization(), A)
+        o = JC.fillordering(JC.KLUFactorization(), A)
         tenfold = JC.FillOrdering(o.perm, 10*nnz(A))
         JC.kluordered(A, o); JC.kluordered(A, tenfold)
         # (measured inside a function: `@allocated` has Julia compile the

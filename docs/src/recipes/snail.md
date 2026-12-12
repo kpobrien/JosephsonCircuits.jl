@@ -11,9 +11,9 @@ loop with three large ones in series, `jj2` to `jj4`, and the loop
 inductance `ll`; port 2, of 1 kΩ, drives the bias line `ldc`, coupled to
 `ll` by `k1`. The small junction has `alpha` times the area of the large
 ones, so `alpha` times their critical current and capacitance. The
-resonator, 1.25 times that of the [flux-pumped example](flux-pump.md), and
-the bias line, `Ll`, `Ldc` and `K` of that example, are assumed, as are
-the bias and the pump, at twice the pump-off resonance of 8.019 GHz:
+resonator, `lr` and `cr`, and the bias line, `Ll`, `Ldc` and `K`, are
+assumed, as are the bias and the pump, at twice the pump-off resonance of
+8.019 GHz:
 
 ```text
  1          2          3             4                5                6
@@ -159,7 +159,7 @@ refine them for a quantitative gain prediction.
 ```@example snail
 small = hbsolve(2pi .* [7.9e9, 8.0e9, 8.1e9], wp, sourcespumpon,
     (4,), (8,), circuit; dc = true, threewavemixing = true,
-    fourwavemixing = true, atol = 1e-8)
+    fourwavemixing = true)
 @assert small.nonlinear.solverinfo.converged
 @assert all(isfinite, small.linearized.S)
 @assert maximum(abs.(abs.(small.linearized.CM) .- 1)) < 1e-5

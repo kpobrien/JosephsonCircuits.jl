@@ -4,6 +4,26 @@ using SparseArrays
 using Test
 
 isdefined(Main, :structurejacobian) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
+isdefined(Main, :sparse_complex_to_real) || include(joinpath(@__DIR__, "..", "referenceroutines.jl"))
+
+@testset "mixed precision harmonic entries" begin
+    row = (Int32(0), Int32(2), Int32(1), Int32(1))
+    ami = ones(Int, 1, 1)
+    amc = zeros(Int, 1, 1)
+    ptr, indices = [1, 2], [1]
+    for T in (Float32, Float64), S in (Float32, Float64)
+        coefficients, weights = T[1], T[0.75]
+        phases = Complex{S}[0.25 + 0.5im]
+        for present in (true, false)
+            ami[1, 1] = Int(present)
+            value = @inferred JosephsonCircuits.realjosephsonentry(T, row,
+                row, 1, ami, amc, ptr, indices, indices, coefficients,
+                weights, phases)
+            @test value === (present ? promote_type(T, S)(0.1875) :
+                zero(promote_type(T, S)))
+        end
+    end
+end
 
 # The structure aware assembly reads the circuit's structure directly rather
 # than a precomputed segmented gather. Its correctness against the physics
@@ -113,7 +133,7 @@ end
             L2, G2, C2 = moved(d.invLnm), moved(d.Gnm), moved(d.Cnm)
             K = JosephsonCircuits.linearterm(L2, G2, C2, sys.wmodesm,
                 sys.wmodes2m)
-            Kr = JosephsonCircuits.complex_to_real(K, ml, ml)
+            Kr = sparse_complex_to_real(K, ml, ml)
             # the coefficients' shape, read at the starting point: the
             # system holds no point until one is set
             zerofd = zero(d.cosphimatrix(d.xr))
@@ -143,10 +163,9 @@ end
     end
 
     @testset "the assembly kernels on the CPU backend are the host loops" begin
-        # A process with one thread assembles on the host with plain loops;
-        # with threads a large plan launches the same work as kernels on the
-        # CPU backend, and a device runs the per entry kernel, which decodes
-        # both sides of every entry. Each is launched here directly and must
+        # The host assembles with loops of the kernels' items, and a device
+        # runs the kernels, the per entry kernel decoding both sides of every
+        # entry. Each is launched here directly on the CPU backend and must
         # write exactly what the loops write.
         JC = JosephsonCircuits
         wp, Nharmonics, sources = cases[2]
@@ -172,11 +191,6 @@ end
                     plan.linv, plan.lptr, js.nmodes, js.nfreq,
                     plan.transposed; ndrange = plan.n)
                 sync(); @test isequal(k, host)
-                plan.assemble!(k, plan.colptr, plan.rowval, plan.lin, cosfd,
-                    js.pairptr, js.pairrow, js.pairjunc, js.paircoef,
-                    js.lmolj, js.ami, js.amc, plan.slots, js.nfreq;
-                    ndrange = length(plan.colptr) - 1)
-                sync(); @test isequal(k, host)
             end
             g = plan.linear; x = g.inputs
             pos = zero(g.pos)
@@ -193,17 +207,7 @@ end
             @test isequal(lin, plan.lin)
         end
         cp = sys.complexjacobianplan
-        jp = cp.josephson; js = jp.junctions
-        host = zeros(ComplexF64, jp.n); k = zeros(ComplexF64, jp.n)
-        JC.addjosephsonterm!(host, jp, cosfd)
-        JC.complexjosephsonkernel!(cpu, 64)(k, jp.colptr, jp.rowval, cosfd,
-            js.pairptr, js.pairrow, js.pairjunc, js.paircoef, js.lmolj, js.ami,
-            js.nmodes, js.nfreq, jp.transposed; ndrange = jp.n)
-        sync(); @test isequal(k, host)
-        jp.assemble!(k, jp.colptr, jp.rowval, cosfd, js.pairptr, js.pairrow,
-            js.pairjunc, js.paircoef, js.lmolj, js.ami, js.nmodes, js.nfreq;
-            ndrange = length(jp.colptr) - 1)
-        sync(); @test isequal(k, host)
+        jp = cp.josephson
         g = cp.linear; x = g.inputs
         lin = zeros(ComplexF64, jp.n)
         JC.linearkernel!(cpu, 64)(lin, g.pos, g.row, g.col, g.part, x.lcolptr,

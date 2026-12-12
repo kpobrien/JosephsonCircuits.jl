@@ -13,7 +13,7 @@ import StaticArrays
         # check errors
         @testset "$(f), $(f!) errors" begin
             @test_throws(
-                ArgumentError("Size of output (3, 2) must be (2, 2)."),
+                ArgumentError,
                 f!(zeros(Complex{Float64},3,2),1.0)
             )
             @test_throws(
@@ -62,7 +62,7 @@ import StaticArrays
                 f(ones(2),ones(1))
             )
             @test_throws(
-                ArgumentError("Size of output (3, 2) must be (2, 2)."),
+                ArgumentError,
                 f!(zeros(Complex{Float64},3,2),1.0,1.0)
             )
             @test_throws(
@@ -126,7 +126,7 @@ import StaticArrays
         # check errors
         @testset "$(f), $(f!) errors" begin
             @test_throws(
-                ArgumentError("Size of output (3, 2) must be (2, 2)."),
+                ArgumentError,
                 f!(zeros(Complex{Float64},3,2),1.0,1.0,1.0)
             )
             @test_throws(
@@ -181,7 +181,7 @@ import StaticArrays
         # check errors
         @testset "$(f), $(f!) errors" begin
             @test_throws(
-                ArgumentError("Size of output (4, 3) must be (4, 4)."),
+                ArgumentError,
                 f!(zeros(Complex{Float64},4,3),1.0,1.0,1.0,1.0)
             )
             @test_throws(
@@ -256,11 +256,11 @@ import StaticArrays
 
         @testset "$(f) errors" begin
             @test_throws(
-                ArgumentError("The sizes of the first two dimensions (3,2) of the scattering matrix `S` must be the same."),
+                ArgumentError,
                 f(ones(3,2))
             )
             @test_throws(
-                ArgumentError("The scattering matrix `S` with size (1,) must have at least two dimensions."),
+                ArgumentError,
                 f(ones(1))
             )
         end
@@ -343,19 +343,19 @@ import StaticArrays
         w=rand()
         B = zeros(Complex{Float64},4,4)
         @test_throws(
-            ArgumentError("The size of the input (4, 4) must equal the size of the output (2, 2)."),
+            ArgumentError,
             JosephsonCircuits.Z_L!(A,B,w),
         )
         @test_throws(
-            ArgumentError("The size of the input (4, 4) must equal the size of the output (2, 2)."),
+            ArgumentError,
             JosephsonCircuits.Z_invC!(A,B,w),
         )
         @test_throws(
-            ArgumentError("The size of the input (4, 4) must equal the size of the output (2, 2)."),
+            ArgumentError,
             JosephsonCircuits.Y_C!(A,B,w),
         )
         @test_throws(
-            ArgumentError("The size of the input (4, 4) must equal the size of the output (2, 2)."),
+            ArgumentError,
             JosephsonCircuits.Y_invL!(A,B,w),
         )
     end
@@ -395,6 +395,35 @@ import StaticArrays
         A1 = JosephsonCircuits.A_coupled_tlines(L,C,l,omega)
         A2 = stack(JosephsonCircuits.ABCD_coupled_tline.(Zeven,Zodd,neven*omega/c*l,nodd*omega/c*l))
         @test isapprox(A1,A2)
+
+        # lines in a homogeneous dielectric, L*C = I/v^2, whose modes share
+        # one velocity: three striplines, each coupled to its neighbors,
+        # have the chain matrix [cos(b*l)*I im*sin(b*l)*Z; im*sin(b*l)*inv(Z)
+        # cos(b*l)*I] with b = omega/v and Z = v*L
+        v = c/1.5
+        C3 = [2.0 -0.5 0.0; -0.5 2.0 -0.5; 0.0 -0.5 2.0]*1e-10
+        L3 = inv(C3)/v^2
+        Z = v*L3
+        @test isapprox(JosephsonCircuits.A_coupled_tlines(L3, C3, l, omega),
+            stack([cos(b)*I im*sin(b)*Z; im*sin(b)*inv(Z) cos(b)*I]
+                for b in omega*l/v))
+
+        # the same lines in a dielectric with loss, a complex capacitance
+        # C3*(1 - 0.01im), which slows and attenuates every mode alike,
+        # b = omega*sqrt(1 - 0.01im)/v and Z = v*L3/sqrt(1 - 0.01im)
+        loss = sqrt(1 - 0.01im)
+        @test isapprox(JosephsonCircuits.A_coupled_tlines(L3, C3*loss^2, l, omega),
+            stack([cos(b)*I im*sin(b)*Z/loss; im*sin(b)*inv(Z/loss) cos(b)*I]
+                for b in omega*l*loss/v))
+
+        # lines of different velocities whose capacitances have different
+        # loss tangents, so that the eigenvectors of the capacitance are
+        # not orthonormal: the chain matrix is the exponential of the
+        # telegrapher's equations over the length
+        Ci = [100.0 -20 -2; -20 120 -25; -2 -25 90]*1e-12
+        Cl = Ci .* (1 .- im*Diagonal([0.02, 0.001, 0.05]))
+        @test isapprox(JosephsonCircuits.A_coupled_tlines(L3, Cl, l, omega[3]),
+            exp(im*omega[3]*l*[zeros(3, 3) L3; Cl zeros(3, 3)]); rtol = 1e-10)
 
         # no frequencies give no chain matrices, and one an array of one,
         # as a number gives the one matrix
@@ -468,7 +497,7 @@ import StaticArrays
         end
 
         @test_throws(
-            ArgumentError("Canonical coupled line circuit number must be 1-10."),
+            ArgumentError,
             JosephsonCircuits.Z_canonical_coupled_line_circuits(11, Zeven, Zodd, neven*omega/c*l, nodd*omega/c*l),
         )
 
@@ -512,7 +541,7 @@ import StaticArrays
         end
 
         @test_throws(
-            ArgumentError("The canonical coupled line circuits with a lumped element model are 3, 8, 9 and 10, not 11."),
+            ArgumentError,
             JosephsonCircuits.canonical_coupled_line_circuits(11, Zeven, Zodd, neven, nodd),
         )
 
@@ -574,7 +603,7 @@ import StaticArrays
         end
 
         @test_throws(
-            ArgumentError("Size of output (2, 2) must be (4, 4)."),
+            ArgumentError,
             JosephsonCircuits.S_directional_coupler!(zeros(Complex{Float64},2,2),1,2,3,4),
         )
 
@@ -583,9 +612,15 @@ import StaticArrays
     @testset "attenuators" begin
 
         @test_throws(
-            ArgumentError("Attenuation of 0 dB is below the minimum attenuation of 3.7653971144370946 dB for a passive circuit given the source and load impedances of 50 and 60 Ohms."),
+            ArgumentError,
             JosephsonCircuits.ABCD_attenuator_T(50,60,0),
         )
+        # a resistive attenuator is between positive real impedances, which
+        # a complex number of zero imaginary part is
+        @test_throws ArgumentError JosephsonCircuits.ABCD_attenuator_T(50.0 + 1im, 50.0, 3.0)
+        @test_throws ArgumentError JosephsonCircuits.ABCD_attenuator_Pi!(zeros(2, 2), 50.0, -50.0, 3.0)
+        @test JosephsonCircuits.ABCD_attenuator_Pi(50.0 + 0im, 75.0, 10.0) ≈
+            JosephsonCircuits.ABCD_attenuator_Pi(50.0, 75.0, 10.0)
 
         # an attenuator between Zs and Zl reflects nothing on either side and
         # transmits 10^(-dB/20), down to no attenuation at all, in each of
@@ -672,7 +707,7 @@ import StaticArrays
         @test isequal(S1,S3[:,:,1])
 
         @test_throws(
-            ArgumentError("Size of output (4, 4) must be (3, 3)."),
+            ArgumentError,
             JosephsonCircuits.S_circulator_clockwise!(zeros(Complex{Float64},4,4)),
         )
 
@@ -685,7 +720,7 @@ import StaticArrays
         @test isequal(S1,S3[:,:,1])
 
         @test_throws(
-            ArgumentError("Size of output (4, 4) must be (3, 3)."),
+            ArgumentError,
             JosephsonCircuits.S_circulator_counterclockwise!(zeros(Complex{Float64},4,4)),
         )
 

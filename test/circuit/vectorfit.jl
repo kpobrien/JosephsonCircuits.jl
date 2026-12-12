@@ -245,7 +245,7 @@ using Test
     @test all(isfinite, pdc) && all(isfinite, rdc) && all(isfinite, Ddc)
     @test all(p -> real(p) < 0, pdc)
     # and a fit with no positive frequency has no band to be scaled by
-    @test_throws ArgumentError JC.vectorfit(Sdc[:, :, 1:2], [0.0, 0.0], 4, VectorFitting())
+    @test_throws ArgumentError JC.vectorfit(Sdc[:, :, 1:2], [0.0, 0.0], 1, VectorFitting())
     # Zero frequency is data, and the public fits take it: a sample
     # there is the block's value at DC, and the coordinates the fit
     # works in are normalized by the lowest positive frequency
@@ -265,9 +265,14 @@ using Test
         @test maximum(abs, Sf1 .- Sz) < 1e-12
         @test real(Sf1[1, 1, 1]) ≈ 0.5 atol=1e-12
     end
-    # a scan from minpoles needs minpoles + 1 samples, and too few
-    # are refused by name rather than reported as a scan of no orders
+    # a scan from minpoles needs the samples its first order does, and
+    # too few are refused by name rather than reported as a scan of no
+    # orders; a fit at a given order of one sample is refused by name,
+    # sampled or tabulated (see "the samples a fit needs")
     @test_throws ArgumentError RationalScattering(blkz; tol = 1e-6, minpoles = 30)
+    @test_throws ArgumentError RationalScattering(blkz, 2; frequencies = [2pi*0.5])
+    @test_throws ArgumentError RationalScattering(ScatteringParameters(([2pi*5e9],
+        fill(0.3 + 0.1im, 1, 1, 1)); nports = 1), 4)
     # The samples are checked once, by one function: duplicates are
     # refused, since two samples at one frequency make the divided
     # differences of the Loewner pencil singular and leave a seeded
@@ -522,15 +527,19 @@ using Test
         @test !isempty(kept)
         resk, Dk = JC.fitresidues(hb.S, xr, kept; dc = thru)
         reached = real.(Dk .+ sum(resk[:, :, q] ./ (0.0 - kept[q]) for q in eachindex(kept)))
-        # The value at zero is reached to the roundoff of reading it
-        # back, which is the size of the terms which cancel in the sum
-        # rather than an absolute figure: where the relocation leaves
-        # two poles close together the residues are large and opposite.
-        # The pole set depends on roundoff, so the tolerance is measured
-        # from the set in hand.
-        cancellation = maximum(abs, Dk) +
-            sum(opnorm(view(resk, :, :, q))/abs(kept[q]) for q in eachindex(kept))
-        @test reached ≈ thru atol = 1e-10 + 1e-12*cancellation
+        # The value at zero is one equality on each entry's coefficients
+        # in the real basis, c'x = t, met exactly, so it is reached to
+        # the roundoff of forming x, eps |c| |x| per term, rather than an
+        # absolute figure: where the relocation leaves two poles close
+        # together the residues are large and opposite, and a pole near
+        # zero makes c large. The pole set depends on roundoff, so the
+        # bound is taken from the set in hand.
+        c = vcat(vec(real.(JC.realbasis([0.0], kept))), 1.0)
+        upper = filter(q -> imag(kept[q]) >= 0, eachindex(kept))
+        for j in 1:2, i in 1:2
+            x = sqrt(Dk[i, j]^2 + sum(q -> abs2(resk[i, j, q]), upper))
+            @test abs(reached[i, j] - thru[i, j]) <= length(c)*eps()*norm(c)*x
+        end
     end
     # Two poles which have coalesced give the residue basis two columns
     # the samples cannot tell apart, and the solve leaves that direction
@@ -1309,7 +1318,7 @@ end
     @test_throws ArgumentError RationalScattering(below, 2; frequencies = ws)
     # A covariance stated completed carries the noise the block's own
     # scattering requires, which the fit carries as well and is not
-    # charged for (review of 2026-10-07, finding 1): a lossy one-port and
+    # charged for: a lossy one-port and
     # an amplifying one, stated as zero completed, fit as with that noise
     # written out, and in a solve both fits add at the port the least noise
     # a lossy or an amplifying one-port can, |1 - |S|^2|/2
@@ -1371,6 +1380,56 @@ end
     end
     lossy = LinearizedScattering([w -> fill(0.5*cis(-w*1e-9), 1, 1)], 2pi*20e9; harmonics = [0], nports = 1)
     @test occursin(string(ws[1]), refusal(() -> RationalScattering(lossy, 1; frequencies = ws)))
+end
+
+@testset "the samples a fit needs" begin
+    # A relocation determines, from one column's real and imaginary parts
+    # at every sample and its relaxation, the column's residues and
+    # constant beside the weight's, and its columns may be one whatever
+    # the ports: a fit with a constant at N poles takes N + 1 samples, at
+    # a given order as in the search, weighted or not, and a strictly
+    # proper fit N, or N + 1 where a sample is at zero frequency, whose
+    # imaginary part a real function leaves at zero, and two at least.
+    # Below that a fit is refused by name, with the poles, the samples it
+    # needs and those it has, rather than met exactly by an
+    # underdetermined residue fit or refused on the way.
+    JC = JosephsonCircuits
+    pair(w) = 0.2/(im*w + 0.3 - 5im) + 0.2/(im*w + 0.3 + 5im)
+    numbers(f) = try
+        f(); Int[]
+    catch e
+        e isa ArgumentError || rethrow()
+        [parse(Int, m.match) for m in eachmatch(r"\d+", sprint(showerror, e))]
+    end
+    block(ws) = ScatteringParameters((ws, reshape([0.1 + pair(w) for w in ws], 1, 1, :)); nports = 1)
+    for K in 2:4
+        ws = collect(range(3.0, 7.0; length = K))
+        weights = reshape(collect(range(1.0, 2.0; length = K)), 1, 1, K)
+        for w in (nothing, weights)
+            if K >= 3
+                @test RationalScattering(block(ws), 2; weights = w) isa ScatteringParameters
+            else
+                @test numbers(() -> RationalScattering(block(ws), 2; weights = w)) == [2, 3, K]
+            end
+            K == 4 || @test numbers(() -> RationalScattering(block(ws), 3; weights = w)) == [3, 4, K]
+        end
+        K == 4 && continue
+        if K == 3
+            @test RationalScattering(block(ws); tol = 1e-2, minpoles = 2) isa ScatteringParameters
+        else
+            @test numbers(() -> RationalScattering(block(ws); tol = 1e-2, minpoles = 2)) == [2, 3, K]
+        end
+    end
+    proper(ws, N) = JC.vectorfit(reshape(pair.(ws), 1, 1, :), ws, N, VectorFitting(); proper = true, lastpole = :keep)
+    # at the pair's two poles a proper fit from as few samples as the
+    # count allows meets them exactly; one pole takes two samples
+    # whatever the count
+    for (ws, N) in (([4.0, 6.0], 2), ([0.0, 4.0, 6.0], 2), ([4.0, 6.0], 1))
+        poles, residues, D = proper(ws, N)
+        @test iszero(D) && length(poles) == N
+        N == 2 && @test [sum(residues[1, 1, :] ./ (im*w .- poles)) for w in ws] ≈ pair.(ws) rtol = 1e-8
+        @test numbers(() -> proper(ws[1:end - 1], N)) == [N, length(ws), length(ws) - 1]
+    end
 end
 
 @testset "a nearly defective realization is evaluated accurately" begin
@@ -1732,6 +1791,24 @@ end
     wse = collect(range(0.05, 4.0; length = 160))
     S0e = real.(response(Ae, Be, Ce, zeros(2, 2), 0.0))
     @test JC.passivityassessment(Ae, Be, Ce, zeros(2, 2)).lower > 1.3
+    # the assessment takes the realizations the constructor takes and
+    # refuses the shapes it refuses: inner dimensions which disagree, an
+    # empty A or B against states, a vector, complex entries; a block
+    # without states is a realization
+    for bad in ((Ae, [1.0; 1.0;;], [1.0 1.0], zeros(3, 3)), (zeros(0, 0), Be, Ce, zeros(2, 2)),
+            (Ae, zeros(2, 0), Ce, zeros(2, 2)), (Ae[1:1, 1:1], [1.0], [1.0;;], [0.0;;]))
+        @test_throws DimensionMismatch JC.passivityassessment(bad...)
+        @test_throws DimensionMismatch RationalScattering(bad...)
+    end
+    @test_throws ArgumentError JC.passivityassessment(Ae .+ 1im, Be, Ce, zeros(2, 2))
+    # a realization with a NaN or no ports is no block's, and gets no verdict
+    for bad in (([NaN 0.0; 0.0 -1.0], Be, Ce, zeros(2, 2)),
+            (fill(-1.0, 1, 1), zeros(1, 0), zeros(0, 1), zeros(0, 0)))
+        @test_throws ArgumentError JC.passivityassessment(bad...)
+        @test_throws ArgumentError RationalScattering(bad...)
+    end
+    @test JC.passivityassessment(zeros(0, 0), zeros(0, 2), zeros(2, 0),
+        [0.5 0.0; 0.0 0.5]).verdict === :passive
     Rh, Dh, _ = JC.enforcepassivity(pe, Re, zeros(2, 2), wse; dc = S0e)
     @test densemax(realized(pe, Rh, Dh)...) <= 1 + 2e-8
     @test real.(response(realized(pe, Rh, Dh)..., 0.0)) ≈ S0e atol = 1e-12
