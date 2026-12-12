@@ -109,17 +109,18 @@ knows no rounding leaves `F` as it is.
 roundedrows!(F, scale) = F
 
 """
-    rowsresolved(scale; maxshare = MAXROUNDINGSHARE)
+    rowsresolved(scale)
 
 Whether the equations are resolved by the arithmetic at the point of the
 last verdict of `scale` ([`rowverdict`](@ref)): in every connected part of
 the circuit which a source drives, the rounding of no equation is more than
-`maxshare` of the largest current of a node of the part. A part no source
-drives may rest at a state which carries no current. An element whose own admittance
-times the flux or voltage of its nodes is larger than the currents around
-it by the digits there are, such as a resistor of `1e-12` ohms between two
-nodes, rounds those currents away, and a residual at its rounding says
-nothing of the state. A scale which knows no rounding answers true.
+`MAXROUNDINGSHARE` of the largest current of a node of the part. A part no
+source drives may rest at a state which carries no current. An element
+whose own admittance times the flux or voltage of its nodes is larger than
+the currents around it by the digits there are, such as a resistor of
+`1e-12` ohms between two nodes, rounds those currents away, and a residual
+at its rounding says nothing of the state. A scale which knows no rounding
+answers true.
 """
 rowsresolved(scale) = true
 

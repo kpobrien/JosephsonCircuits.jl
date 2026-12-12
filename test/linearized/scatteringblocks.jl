@@ -2688,4 +2688,14 @@ end
         noise = NoiseCovariance([0.5 b; b 0.5]))))
     @test isapprox(real(admitted.Cnoise[1, 1, 1]), 0.5; atol = 2e-8)
     @test isapprox(real(admitted.Cnoise[2, 2, 1]), 0.5; atol = 2e-8)
+
+    # at the edge of the relations the rounding of the factorization
+    # decides, in either order of the ports: the second port emits the
+    # 1.5 quanta it states, and not the 1.503 a raised pivot gave
+    edge, v = ComplexF64[0.01 0.05; 0 0], 5.983702243942399e-8
+    for (atol, v11) in ((1e-8, 0.4986999900000036), (0.0, 0.4987000000000036)), order in ([1, 2], [2, 1])
+        noise = NoiseCovariance([v11 v; v 1.5][order, order]; atol)
+        stated = run(two(ScatteringParameters(edge[order, order]; zref = Z0, noise)))
+        @test isapprox(real(stated.Cnoise[order[2], order[2], 1]), 1.5; atol = 2atol + 1e-12)
+    end
 end

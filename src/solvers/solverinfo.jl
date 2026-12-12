@@ -583,6 +583,16 @@ function tracerounded!(tr::NewtonTrace, F)
     return true
 end
 
+# The end of an iteration at the point its last step reached, whose
+# residual is `F`. Full steps may go on decreasing a residual of rounding
+# alone until the solve gives up, by whichever of its limits: such a point
+# is converged (`tracerounded!`).
+function traceend!(tr::NewtonTrace, F)
+    (tr.converged || tr.reason === :precision || length(tr.normresidual) < 2 ||
+        !isfinite(tr.normresidual[end])) || tracerounded!(tr, F)
+    return nothing
+end
+
 # the contraction a step which meets the tolerance must show for the point
 # it reaches to be accepted as a root (`tracecontracted!`)
 const MAXCONTRACTION = 1/4

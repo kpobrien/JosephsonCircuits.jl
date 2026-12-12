@@ -127,6 +127,16 @@ last bit, and the verdict and the factor are one computation.
     end
     return ok
 end
+"""
+    admittedshift(atol, n)
+
+The shift, relative to each row's scale, a matrix of `n` rows which a
+contract admitted at `atol` is factored with: `atol` and the rounding of
+the factorization, `n` times [`NOISEPIVOTRTOL`](@ref), by which the matrix
+formed for the factor may differ from the one the contract was judged on.
+"""
+@inline admittedshift(atol, n::Integer) = atol + n*oftype(atol, NOISEPIVOTRTOL)
+
 @inline psdcholesky!(L, off::Integer, n::Integer, atol = false) =
     psdcholesky!(L, off, n, c -> (@inbounds max(1, 1 - real(L[off + (c-1)*n + c]))), atol)
 

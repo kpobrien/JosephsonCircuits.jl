@@ -382,7 +382,7 @@ seriesblock(Z) = ScatteringParameters(
                 @test sol.solverinfo.converged
                 @test sol.dcnodevoltage[1] ≈ 1e-9*(Rg + 1) rtol = 10*Rg*eps()
             end
-            sol = island(1e14, nspect)
+            sol = @test_logs (:warn,) match_mode = :any island(1e14, nspect)
             @test !sol.solverinfo.converged
             @test sol.solverinfo.stages[end].reason === :precision
             @test_throws "not resolved" island(1e16, nspect)
@@ -691,16 +691,25 @@ seriesblock(Z) = ScatteringParameters(
         # answer is that no current crosses -- the second node has nowhere
         # to send it -- and both nodes sit at `I*R`.
         through = seriesblock(0.0)
-        bridged = Circuit(
+        bridged(R) = Circuit(
             [:p1 => Port(1; Z0 = R), :t => through,
              :c1 => Capacitor(1e-12), :c2 => Capacitor(1e-12)],
             [[(:p1,1),(:t,1),(:c1,1)], [(:t,2),(:c2,1)],
              [(:p1,2),(:c1,2),(:c2,2), Ground]])
-        a = go(bridged)
+        a = go(bridged(R))
         @test a.solverinfo.converged
         v = a.dcnodevoltage
         @test isapprox(maximum(v), Idc*R; rtol = 1e-6)
         @test isapprox(v[1], v[2]; rtol = 1e-9)   # the through ties them
+        # the through current, zero, may be left at a rounding which full
+        # steps go on decreasing, as at these drives
+        for (R, I) in ((1.0781738537313645, 1.969776545024803e-8),
+                (9.90406805417436, 1.0593559164190541e-8))
+            sol = hbnlsolve(ws, (1,), [(mode=(0,), port=1, current=I)], bridged(R),
+                Dict{Any,Any}(); keyedarrays = false, dc = true, odd = true)
+            @test sol.solverinfo.converged
+            @test all(v -> isapprox(v, I*R; rtol = 1e-12), sol.dcnodevoltage)
+        end
 
         # A circuit with no conductance at all: the port declares its
         # reference impedance and loads nothing, so `G0` is empty and the

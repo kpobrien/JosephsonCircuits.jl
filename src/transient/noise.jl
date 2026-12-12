@@ -1591,12 +1591,11 @@ end
 # a scattering block's port current is left out of
 # it: no equation reads it and a solve does not carry it, and that
 # current rests where the block's states and the rates of its nodes do.
-# A block's drift to `rtol` of its two terms and `blockatol` of its
-# state matrix on its states, the rounding of a fit whose poles span
-# decades.
+# A block's drift to `rtol` of its two terms and the rounding of its state
+# matrix on its states, whose poles may span decades.
 function transientstationary(sys::TransientSystem, x, v, t, p::TransientProblem = sys.problem, waves = zeros(2length(p.lines)),
         states = zeros(blockstates(p)); history = nothing, stop = t, rtol::Float64 = 1e-6, atol::Float64,
-        blockatol::Float64 = 1e-12, fluxrounding::Float64 = eps(Float64))
+        fluxrounding::Float64 = eps(Float64))
     G, L, RJ, lmolj = p.G, p.L, p.RJ, p.lmolj
     xh, vh = Array(x), Array(v)
     # the drive with the lines' arriving waves and the blocks' resting
@@ -1626,7 +1625,7 @@ function transientstationary(sys::TransientSystem, x, v, t, p::TransientProblem 
         a = (phi0 .* rate ./ sqrt.(bl.R) .+ sqrt.(bl.R) .* current) ./ 2
         z = Array(states)[bl.zbase + 1:bl.zbase + nz]
         drift = bl.A*z .+ bl.B*a
-        norm(drift, Inf) <= rtol*max(norm(bl.A*z, Inf), norm(bl.B*a, Inf)) + blockatol*norm(bl.A, Inf)*max(norm(z, Inf), 1.0) ||
+        norm(drift, Inf) <= rtol*max(norm(bl.A*z, Inf), norm(bl.B*a, Inf)) + RESIDUALROUNDOFF*norm(bl.A, Inf)*max(norm(z, Inf), 1.0) ||
             throw(ArgumentError(lazy"the noise needs a classical equilibrium at the start of the record: the states of the scattering block at $(bl.path) are not at rest under the incident waves there; start the solve before the drive."))
     end
     all(abs.(r) .<= scale) || throw(ArgumentError(
@@ -1809,7 +1808,7 @@ const SEMIDEFINITERTOL = 16*eps(Float64)
 # finite eigenvalues of an active part's pencil, dense, on the device
 # (`pencilmodes`), and their verdicts on the host (`stationarymodes`).
 function devicestationarychecks(sys::TransientSystem, sol::TransientBatchSolution; rtol::Float64 = 1e-6,
-        atol::Float64, blockatol::Float64 = 1e-12, fluxrounding::Float64 = eps(Float64))
+        atol::Float64, fluxrounding::Float64 = eps(Float64))
     p = sys.problem
     problems = sol.problems
     backend = sys.backend
@@ -1873,7 +1872,7 @@ function devicestationarychecks(sys::TransientSystem, sol::TransientBatchSolutio
             az = Array(vec(maximum(abs, view(Az, rows, :); dims = 1)))
             ba = Array(vec(maximum(abs, view(Ba, rows, :); dims = 1)))
             zn = Array(vec(maximum(abs, view(Z0, rows, :); dims = 1)))
-            all(drift .<= rtol .* max.(az, ba) .+ blockatol*norm(bl.A, Inf) .* max.(zn, 1.0)) ||
+            all(drift .<= rtol .* max.(az, ba) .+ RESIDUALROUNDOFF*norm(bl.A, Inf) .* max.(zn, 1.0)) ||
                 throw(ArgumentError(lazy"the noise needs a classical equilibrium at the start of the record: the states of the scattering block at $(bl.path) are not at rest under the incident waves there; start the solve before the drive."))
         end
     end

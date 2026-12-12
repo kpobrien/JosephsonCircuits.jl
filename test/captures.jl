@@ -13,7 +13,8 @@ function boxedcaptures(owners, modules)
     seen = Base.IdSet{Method}()
     boxed = String[]
     for mod in modules, n in names(mod; all = true)
-        isdefined(mod, n) || continue
+        # reading a deprecated name warns, and what it names has another
+        (isdefined(mod, n) && !Base.isdeprecated(mod, n)) || continue
         f = getglobal(mod, n)
         (f isa Function || f isa Type) || continue
         ms = try

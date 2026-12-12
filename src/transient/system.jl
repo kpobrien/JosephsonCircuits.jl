@@ -1237,11 +1237,13 @@ end
 # the nodes before it floating and those after it held (see
 # `keptparts`), so a group tied to the rest more weakly than the part `r`
 # of its own ties yields a pivot of no more than that part, whatever the
-# order. A node an auxiliary current reaches is held by that current's
-# row, and is left out as held. A subnetwork no element connects to
-# ground is not such a group: its common flux is the gauge's, so one of
-# its nodes is left out as the reference of the others, the one of the
-# smallest diagonal entry. Were it inside such a group, every node across
+# order. A node whose flux or voltage the row of an auxiliary current
+# reads is held by that row, and is left out as held, as is one at a port
+# of a block with states, which answer within the step; an ideal open,
+# whose row holds its current alone at zero, holds nothing. A subnetwork
+# no element connects to ground is not such a group: its common flux is
+# the gauge's, so one of its nodes is left out as the reference of the
+# others, the one of the smallest diagonal entry. Were it inside such a group, every node across
 # the group's ties would have a larger entry than it, so those nodes
 # would form such a group too, the reference outside them: the verdict
 # depends on the elements, not on the names of the nodes. The part it
@@ -1252,9 +1254,11 @@ function checkstage(p::TransientProblem, h::Real, alpha::Real, beta::Real;
     nn = p.Nnodal
     nn == 0 && return nothing
     held = falses(nn)
-    for A in (p.G, p.L), j in nn+1:size(A, 2), q in nzrange(A, j)
-        i = rowvals(A)[q]
-        i <= nn && !iszero(nonzeros(A)[q]) && (held[i] = true)
+    for A in (p.G, p.L), i in 1:nn, q in nzrange(A, i)
+        rowvals(A)[q] > nn && !iszero(nonzeros(A)[q]) && (held[i] = true)
+    end
+    for b in p.blocks, i in (b.signal..., b.ref...)
+        i > 0 && !isempty(b.A) && (held[i] = true)
     end
     nodal = 1:nn
     RJ = p.RJ[:, nodal]

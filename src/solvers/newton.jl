@@ -285,6 +285,7 @@ function nlsolve!(fj!::Function, F::AbstractVector{T}, J::AbstractArray{T},
         steps < iterations || break
         solved || (perturbed += factorizeat!(fj!, J, x, cache, factorization))
     end
+    traceend!(tr, F)
     # the solves the returned point was taken from
     checksolves(cache.factorization)
 

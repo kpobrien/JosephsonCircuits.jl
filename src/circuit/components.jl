@@ -264,8 +264,10 @@ the resistor that terminates the port. Such a port is an ideal current
 source and an impedance probe: a source on it drives its whole current into
 the circuit, and since the incident wave is that of the source current with
 nothing to absorb it, the reflection reported at the port is
-`S = 2Z/Z0 - 1` with `Z` the impedance across its terminals, so the
-impedance at the node is `Z = Z0 (1 + S)/2`. It has no environment, so no
+`S = 2Z/Z0 - 1` for a real `Z0`, with `Z` the impedance across its
+terminals, so the impedance at the node is `Z = Z0 (1 + S)/2`; for a
+complex one, against which the waves are power waves,
+`Z = (Z0^2 S + abs2(Z0))/(2 real(Z0))`. It has no environment, so no
 noise enters the circuit there: the resistor which terminates it is a
 dissipative element of the circuit and the only source of that noise.
 

@@ -493,9 +493,10 @@ const _DOC_RTOL = """
     between two nodes on the difference of their fluxes, each to ground on
     its node's, the inductive, conductive and capacitive ones each in
     magnitude, a junction on the root mean square of its current over the
-    period, and the source. No other equation and no scale of the system
-    enters, so a weak part of a circuit is converged relative to itself
-    whatever a strong part beside it carries. The solution is converged
+    period, and the source. No scale of the whole system enters, so a
+    weak part of a circuit is held to its own currents beside a strong
+    one, down to the rounding of the currents it is connected to. The
+    solution is converged
     when every equation is within its tolerance and the step which met it
     contracts toward a root: the Newton correction at the point reached,
     the step the iteration solves for next with the Jacobian there, is at
@@ -516,11 +517,15 @@ const _DOC_RTOL = """
     the pump cancels, is not resolved below the rounding of that part,
     and no step contracts there: a point where the residual of every
     connected part of the circuit is, in norm, within the rounding of
-    that part's terms, reached within tolerance or by a step which the
-    line search shortened, ends the iteration, converged, and one part
-    of a circuit excuses no other. A part whose rounding is more than a
-    thousandth of the currents in it is not resolved in this precision,
-    and the solve is not converged: a resistance or an inductance between
+    that part's terms, reached within tolerance, by a step which the
+    line search shortened or where the solve would otherwise give up,
+    ends the iteration, converged. Parts which no element connects excuse
+    nothing of each other; an element however small connects two, so
+    that a junction biased just past its critical current, joined by
+    `1e-15` farads to a part which carries a million times its current,
+    can be accepted although it has no solution. A part whose rounding is
+    more than a thousandth of the currents in it is not resolved in this
+    precision, and the solve is not converged: a resistance or an inductance between
     two nodes so small that its admittance rounds away the currents
     beside it, `1e-12` ohms or `1e-21` henries in a circuit of tens of
     ohms. Join such nodes instead. A `Staged` method holds its interior

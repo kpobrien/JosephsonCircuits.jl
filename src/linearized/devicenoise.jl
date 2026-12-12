@@ -469,7 +469,7 @@ end
                 L[off + (c-1)*n + p] = acc
             end
         end
-        psdcholesky!(L, off, n, pass == 1 ? zero(atol) : atol) && break
+        psdcholesky!(L, off, n, pass == 1 ? zero(atol) : admittedshift(atol, n)) && break
     end
     return nothing
 end

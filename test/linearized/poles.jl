@@ -270,8 +270,8 @@ end
     @testset "the coupled stiffness of the pole scale against a dense oracle" begin
         # the oracle: the coupled groups from the transitive closure of the
         # pattern of the dense inductance matrix, each group's 1-norm of
-        # transpose(Rc)*inv(L)*Rc by LAPACK, a group singular to working
-        # precision counting nothing, and the largest
+        # transpose(Rc)*inv(L)*Rc in extended precision, a group singular
+        # to working precision counting nothing, and the largest
         function parts(c)
             psc = compile(c)
             nm = numericmatrices(psc, Dict())
@@ -288,9 +288,9 @@ end
             for g in unique(findall(reach[:, j]) for j in axes(L, 2))
                 1/cond(L[g, g], 1) < length(g)*eps() && continue
                 nodes = findall(!iszero, vec(sum(abs, Rc[g, :]; dims = 1)))
-                best = max(best, opnorm(transpose(Rc[g, nodes])*(L[g, g]\Rc[g, nodes]), 1))
+                best = max(best, opnorm(transpose(Rc[g, nodes])*(big.(L[g, g])\Rc[g, nodes]), 1))
             end
-            return best
+            return Float64(best)
         end
         # eight inductors to ground shunted by 1 pF, pairs (1,2), (4,6) and
         # (7,8) coupled by 0.25 and (3,5) nearly perfectly, its stiff
@@ -318,16 +318,20 @@ end
             return Circuit(c)
         end
         for delta in (2.0^-20, 2.0^-40, 2.0^-52)
+            # double precision resolves the stiff pair's inverse to the
+            # rounding of its entries over `delta`; at the last `delta` the
+            # pair is singular and counts nothing
+            rtol = delta > 8eps() ? max(1e-12, 4eps()/delta) : 1e-12
             scales = map(([1, 2, 3, 4, 5, 6, 7, 8], [3, 5, 1, 2, 4, 6, 7, 8],
                     [8, 5, 7, 1, 6, 3, 2, 4])) do perm
                 c = eight(delta, perm)
                 expected = sqrt(oracle(parts(c)...)/1e-12)
-                @test hbstability(c).frequencyscale ≈ expected rtol = 1e-12
+                @test hbstability(c).frequencyscale ≈ expected rtol = rtol
                 @test hbstability(eight(delta, perm; flipped = (2, 3, 8))).frequencyscale ≈
-                    expected rtol = 1e-12
+                    expected rtol = rtol
                 expected
             end
-            @test all(isapprox.(scales, scales[1]; rtol = 1e-12))
+            @test all(isapprox.(scales, scales[1]; rtol))
         end
         # the nearly perfect pair's stiff modes at 3.3e16 rad/s, poles
         # however ill conditioned: every one of the sixteen

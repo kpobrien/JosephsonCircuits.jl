@@ -59,7 +59,7 @@ Changes relative to v0.5.4. Julia 1.11 or later is required; on Julia
 - The tuple netlist, with `import_netlist` and `export_netlist`: build a
   `Circuit`.
 - `symfreqvar`: use `FrequencyDependent`.
-- `ftol`, read as `atol`; `switchofflinesearchtol`, `alphamin`,
+- `ftol`, read as `rtol`; `switchofflinesearchtol`, `alphamin`,
   `maxharmonics` and `maxpumpharmonics`, ignored.
 - The `factorization` keyword of `hbnlsolve`, ignored: give the
   factorization to the method, `Newton(factorization = ...)`.

@@ -202,8 +202,9 @@ const _DOC_NLKWARGS = """
     `debugJacobian`, `returnsystem` and `assemblejacobian` apply to the
     direct and Krylov methods. A `Staged` method builds and warm starts its
     own stages: it refuses `x0`, as the primary of a `Fallback` too,
-    `debugJacobian = true` and `returnsystem = true`, and ignores `rtol`
-    and `assemblejacobian`. A `Continuation`
+    `debugJacobian = true` and `returnsystem = true`, ignores
+    `assemblejacobian`, and holds its last stage to `rtol` and the
+    interior ones to its own `interiorrtol`. A `Continuation`
     solves its walk's first point, at no drive, from `x0`, and ignores
     `rtol`.
 - `keyedarrays = true`: return `nodeflux` and `S` as keyed arrays with named
@@ -1981,8 +1982,10 @@ function solveexternal!(method::ExternalSolver;
         (copy(u0), false)
     # the state handed back, in the problem's precision, whatever element
     # type the caller's solver returned it in, so that its residual is
-    # measured there and not in a coarser one
+    # measured there and not in a coarser one, and a copy of it, which the
+    # step below moves: the array stays the caller's
     u = convert(typeof(u0), returned)
+    u === returned && (u = copy(u))
     # the root is the problem's at the drive asked for, whatever drive the
     # caller's solver left it at, and so is the system the outputs read
     setdrive!(prob, 1)

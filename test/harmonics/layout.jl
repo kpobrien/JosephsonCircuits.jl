@@ -232,7 +232,7 @@ end
         # formulation as the Krylov one.
         blk = ScatteringParameters(
             w -> JC.ABCDtoS(JC.ABCD_seriesZ(100.0 + 0im));
-            nports = 2, grounded = true, noise = Lossless())
+            nports = 2, grounded = true)
         c = Circuit(
             [:p1 => Port(1; Z0 = 1.0e9), :b => blk, :c1 => Capacitor(1e-12)],
             [[(:p1,1),(:b,1),(:c1,1)], [(:b,2), Ground],

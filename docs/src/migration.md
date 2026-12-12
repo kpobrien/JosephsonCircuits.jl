@@ -145,8 +145,10 @@ an `NL` entry, for which v0.5.4 applied nothing (write a
 [`NonlinearInductor`](@ref)); a complex resistor across a port, since a
 port's reference impedance is real (put the reactance in a component of
 the circuit); a complex `Lj`, since a junction's inductance is real
-(model its loss by a resistor across it); and an `L` or `R` of zero, for
-which v0.5.4 returned `NaN`.
+(model its loss by a resistor across it); a complex `L` in a solve with
+`dc = true`, since an inductance is real at zero frequency (model its loss
+by a resistor across it or in series); and an `L` or `R` of zero, for which
+v0.5.4 returned `NaN`.
 
 A node with no inductive path to ground needs no large inductor to fix
 its static flux, as v0.5.4's flux-pumped example had: a gauge fixes it,

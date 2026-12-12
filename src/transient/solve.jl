@@ -861,7 +861,8 @@ reads them at the point the iteration has reached. Every step takes at
 least one correction, however small the residual its predictor leaves,
 so that a signal weaker than `atol` is solved to the first order of the
 linearized step rather than extrapolated; only a circuit at rest takes
-none. `iterations` bounds the corrections of a
+none, which an `rtol` near the rounding of a double, 1e-14 and below,
+does not tell from a drive weaker than `atol`. `iterations` bounds the corrections of a
 step; a step that fails throws a [`TransientStepError`](@ref).
 
 By default only the port outputs and the first and last states are

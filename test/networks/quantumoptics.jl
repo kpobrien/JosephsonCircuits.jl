@@ -87,6 +87,11 @@ using Test
             @test !JosephsonCircuits.is_positive_semi_definite(M)
         end
         @test JosephsonCircuits.is_positive_semi_definite(Matrix(Diagonal([1e16, 1e-30])))
+        # entries whose sum or square leaves the range of their type
+        @test JosephsonCircuits.is_positive_semi_definite(Int8[100 100; 100 100])
+        @test !JosephsonCircuits.is_positive_semi_definite(Int8[100 127; 127 100])
+        @test !JosephsonCircuits.is_positive_semi_definite(1e-200 .* [1.0 2.0; 2.0 1.0])
+        @test !JosephsonCircuits.is_positive_semi_definite(1e-200 .* [0.0 1.0; 1.0 1.0])
 
     end
 

@@ -144,14 +144,18 @@ zeros is semi-definite.
 """
 function is_positive_semi_definite(M)
     n = size(M, 1)
-    size(M, 2) == n && isapprox(M, M') || return false
+    # in floating point, where no sum of integers wraps around
     T = complex(float(eltype(M)))
+    A = Matrix{T}(M)
+    size(M, 2) == n && isapprox(A, A') || return false
+    # on a unit diagonal, where no square of a small entry underflows
+    d = [abs(A[c, c]) for c in 1:n]
+    s = [iszero(x) ? one(x) : sqrt(x) for x in d]
     L = Vector{T}(undef, n*n)
-    d = [abs(M[c, c]) for c in 1:n]
     for c in 1:n, p in c:n
-        L[(c-1)*n + p] = (M[p, c] + conj(M[c, p]))/2
+        L[(c-1)*n + p] = (A[p, c]/s[p]/s[c] + conj(A[c, p]/s[p]/s[c]))/2
     end
-    return psdcholesky!(L, 0, n, c -> d[c], approxrtol(eltype(M), 0))
+    return psdcholesky!(L, 0, n, c -> iszero(d[c]) ? d[c] : one(d[c]), approxrtol(eltype(M), 0))
 end
 
 """

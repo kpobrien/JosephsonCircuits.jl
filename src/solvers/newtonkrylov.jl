@@ -980,6 +980,7 @@ function _nlsolvekrylov!(fj!::Function, jvp, F::AbstractVector{T},
     end
     # the residual returned is the unweighted one
     weighted && (F .*= weights)
+    traceend!(tr, F)
     # the preconditioner's solves the returned point was taken from
     checksolves(pc)
 

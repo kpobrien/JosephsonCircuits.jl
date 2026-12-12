@@ -421,8 +421,10 @@ end
     @test isapprox(s.nodeflux, ref.nodeflux; rtol=1e-8)
 
     # a caller supplied solver, using only the public substrate
+    root = Ref{Vector{Float64}}()
     ext = JC.ExternalSolver() do prob, u0
         u = copy(u0); F = similar(u)
+        root[] = u
         JC.hbresidual!(F, prob, u); r0 = norm(F)
         Jm = copy(prob.jacobian)
         for k in 1:60
@@ -437,6 +439,13 @@ end
                      keyedarrays=false, method=ext)
     @test s.solverinfo.converged
     @test isapprox(s.nodeflux, ref.nodeflux; rtol=1e-8)
+    # the array it returned is the caller's, and stays at its point
+    moved = root[] .* (1 + 1e-9)
+    kept = copy(moved)
+    s = JC.hbnlsolve(wp, (8,), src, circuit, defs; keyedarrays=false,
+                     method=JC.ExternalSolver((prob, u0) -> (moved, true)))
+    @test s.solverinfo.converged
+    @test moved == kept
 
     # the documented loop: the preconditioner built once and updated at
     # each point, to the tolerance the problem carries; with the full

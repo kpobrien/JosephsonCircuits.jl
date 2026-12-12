@@ -613,7 +613,7 @@ end
         blk = ScatteringParameters(
             w -> JosephsonCircuits.ABCDtoS(
                 JosephsonCircuits.ABCD_seriesZ(10.0 + 0im));
-            nports = 2, grounded = true, noise = Lossless())
+            nports = 2, grounded = true)
         cblk = Circuit(
             [:p1 => Port(1; Z0 = R), :x => blk, :jj => JosephsonJunction(500e-12),
              :r2 => Resistor(R), :c1 => Capacitor(1e-12), :c2 => Capacitor(1e-12)],

@@ -1760,16 +1760,17 @@ does not state its noise, by [`psdcholesky!`](@ref), into the length
 `n*n` block of `L` at `off`, from the scattering matrix in the same
 layout at `soff` in `S`. A commutator the block's `atol` admitted below
 zero (see [`passivitymet!`](@ref)) is factored as the matrix it was
-admitted on, `atol` added to each row's scale on the diagonal, so that
-the noise of a row errs by at most that and the factor does not divide
-by a raised pivot. Returns whether the commutator was semidefinite to
+admitted on, `atol` and the rounding of the factorization
+([`admittedshift`](@ref)) of each row's scale added to the diagonal, so
+that the noise of a row errs by at most that and the factor does not
+divide by a raised pivot. Returns whether the commutator was semidefinite to
 rounding.
 """
 @inline function passivenoisefactor!(L, off::Integer, n::Integer, S, soff::Integer, atol)
     noisecovariance!(L, off, n, S, soff)
     psdcholesky!(L, off, n) && return true
     noisecovariance!(L, off, n, S, soff)
-    psdcholesky!(L, off, n, atol)
+    psdcholesky!(L, off, n, admittedshift(real(eltype(L))(atol), n))
     return false
 end
 
@@ -1785,8 +1786,9 @@ Hermitian part, the matrices [`commutationmet!`](@ref) judges, by
 [`psdcholesky!`](@ref) at the scale of each port's terms,
 `|V[c,c]| + (1 + sum_l |S[c,l]|^2)/2` and at least one. `L` and `M` may
 be one array. A covariance the contract admitted below zero is factored
-as the matrices it was admitted on, `atol` of each row's scale added to
-the diagonal, so that what a port emits errs by at most that. Returns
+as the matrices it was admitted on, `atol` and the rounding of the
+factorization ([`admittedshift`](@ref)) of each row's scale added to the
+diagonal, so that what a port emits errs by at most that. Returns
 whether both were semidefinite to rounding.
 """
 @inline function statednoisefactors!(L, lo::Integer, M, mo::Integer, n::Integer, S, soff::Integer,
@@ -1810,7 +1812,7 @@ whether both were semidefinite to rounding.
             L[lo + (c-1)*n + p] = v + k/2
             M[mo + (c-1)*n + p] = v - k/2
         end
-        shift = pass == 1 ? zero(T) : T(atol)
+        shift = pass == 1 ? zero(T) : admittedshift(T(atol), n)
         ok = psdcholesky!(L, lo, n, scale, shift) & psdcholesky!(M, mo, n, scale, shift)
         ok && break
     end

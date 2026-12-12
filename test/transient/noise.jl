@@ -1274,6 +1274,21 @@ refactorbytes(op, w) = @allocated JosephsonCircuits.stationaryfactor!(op, w)
         end
         @test wound(0.0)().diagnostics.passed
         @test_throws ArgumentError wound(1e-6)()
+        # a state a solve settles to is at rest: a junction ten thousand
+        # turns on moves by the rounding of its flux a step, and a
+        # scattering block rung down to 1e-25 by that of its states
+        function atrest(elements, drive, T, flux = nothing)
+            sp = transientproblem(Circuit([(:p, 1, 0, Port(1; Z0 = 50.0)), elements...]); sources = [TransientSource(1, drive)])
+            start = isnothing(flux) ? transientstate(sp) : transientstate(sp; flux)
+            st = transientstate(transientsolve(sp, (0.0, T); dt = 1e-12, atol = 1e-12, record = :phases, initialstate = start))
+            sys = JC.transientsystem(sp, 1e-12, LobattoIIIA(), JC.CPU(), JC.KLUFactorization())
+            return (; kw...) -> isnothing(JC.transientstationary(sys, st.flux, st.rate, T, sp, zeros(0), st.blockstates; atol = 1e-12, kw...))
+        end
+        turns = atrest([(:c, 1, 0, Capacitor(10e-15)), (:j, 1, 0, JosephsonJunction(1e-9))], t -> 0.0, 4e-9, [(2pi*1e4 + 0.1)*JC.phi0])
+        @test turns()
+        @test_throws ArgumentError turns(fluxrounding = 0.0)
+        pole = RationalScattering(fill(-1e10, 1, 1), fill(1e5, 1, 1), fill(4e4, 1, 1), fill(0.1, 1, 1); zref = 50.0)
+        @test atrest([(:c, 1, 0, Capacitor(0.3e-12)), (:b, 1, pole)], t -> t < 1e-9 ? 1e-9 : 0.0, 3e-9)()
         # a junction between two nodes which only capacitors tie to ground
         # reads their difference: on a common flux of 1e6 rad and a
         # common 1 mV, which enter no equation, its phase moving at 800

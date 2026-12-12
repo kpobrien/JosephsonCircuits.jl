@@ -80,7 +80,9 @@ order:
   parity where it couples every second one, as a pump which modulates
   at its even harmonics alone does. A large one says to retain
   more harmonics in a polynomial method, and a wider profile under the
-  period map; a small one bounds no truncation error.
+  period map; a small one bounds no truncation error. The sets are the
+  whole circuit's: where parts which nothing connects are modulated at
+  different harmonics, solve each part by itself to read its own.
 - `nodevoltage`, `junctionflux`: each mode's coefficients, `(mode, node,
   pole)` in volts and `(mode, junction, pole)` in webers, normalized
   together, along `modes`, `nodes` (ground excluded) and

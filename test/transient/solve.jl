@@ -7,7 +7,7 @@ using Test
 
 # a backend which is not the host, to check that a device batch keeps the
 # one chunk its uniform batch already is, without needing a device
-struct NotTheHost <: JosephsonCircuits.KernelAbstractions.GPU end
+struct NotTheHost <: JosephsonCircuits.KernelAbstractions.Backend end
 
 # an adjoint with a sink which captures a buffer, and a weak reference to
 # the buffer, for the check that a workspace kept by a reuse holds
@@ -2563,6 +2563,15 @@ end
     @test_throws "keeps only the part" steps(Circuit(pair(1e-19)), 1e-12)
     @test_throws "keeps only the part" steps(Circuit([pair(1e-15)[1:2]; ("Ct", "2", "3", Capacitor(1e-19));
         ("C3", "3", "0", Capacitor(1e-9))]), 1e-12)
+    # an ideal open at one of the nodes holds nothing and leaves the
+    # verdict; an inductor as a block, open at infinite frequency alone,
+    # holds its node over the step as the element does
+    @test_throws "keeps only the part" steps(Circuit([pair(1e-19); ("open", "2", ScatteringParameters(ones(1, 1)))]), 1e-12)
+    behind(x...) = transientsolve(transientproblem(Circuit([(:p1, 1, 0, Port(1; termination = nothing)),
+        (:tie, 1, 2, Capacitor(1e-9)), (:cg, 1, 0, Capacitor(1e-18)), (:x, 2, x...)]);
+        sources = [TransientSource(1, t -> 1e-6*sinpi(2e10*t))]), (0.0, 2e-10); dt = 1e-12).voltage
+    inductor = RationalScattering(fill(-50/1e-9, 1, 1), fill(50/1e-9, 1, 1), fill(-2.0, 1, 1), ones(1, 1))
+    @test behind(inductor) ≈ behind(0, Inductor(1e-9)) rtol=1e-4
     # in a floating group alike, whatever the names of its nodes: a
     # group a nanofarad ties, held by a megaohm over a step of a
     # picosecond, is refused, and over one of a tenth of a nanosecond

@@ -533,9 +533,12 @@ using Test
             end
             ref = [reference(comps, k, p, q, Z0, w) for w in ws]
             S = hblinsolve(ws, c; keyedarrays = false, nbatches = 1, factorization).S[1, 1, :]
-            Sklu = hblinsolve(ws, c; keyedarrays = false,
-                factorization = JosephsonCircuits.KLUFactorization()).S[1, 1, :]
-            # a frequency KLU's sweep refused bounds nothing
+            logs, Sklu = Test.collect_test_logs(min_level = Base.CoreLogging.Warn) do
+                hblinsolve(ws, c; keyedarrays = false,
+                    factorization = JosephsonCircuits.KLUFactorization()).S[1, 1, :]
+            end
+            # a frequency KLU's sweep refused is warned of and bounds nothing
+            @test length(logs) == any(isnan, Sklu)
             bound = [isnan(s) ? 1e-12 : max(1e-12, 10*abs(s - r)) for (s, r) in zip(Sklu, ref)]
             accurate = all(abs.(S .- ref) .<= bound)
             return cache.factorization, fallbacks, accurate
