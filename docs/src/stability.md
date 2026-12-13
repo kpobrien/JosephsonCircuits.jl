@@ -471,12 +471,14 @@ left vectors, the estimate projects the refined map onto them,
 ```math
 G = (U^* V)^{-1} U^* M_{2N} V, \qquad
 \mathtt{rateerrors} = \frac{\tfrac{16}{15}\left|\log\left|\mu_{2N}/\mu_N\right|\right|
-+ \mathtt{residuals}}{T},
++ 8\,\mathtt{residuals}}{T},
 ```
 
 where `μ_2N` is the eigenvalue of `G` whose eigenvector carries most of
 the coarse mode, and `16/15` scales the change to the coarse map's error
-at the Lobatto IIIA rule's fourth order. `G` follows the mixing among
+at the Lobatto IIIA rule's fourth order, and `residuals`, the
+multiplier's first-order error, is taken eight times for the rounding.
+`G` follows the mixing among
 the selected modes; mixing with modes beyond `nev` is not followed. The
 implementation returns `Inf` when no eigenvector of `G` carries more than
 half of the mode. A map too coarse for its error to fall as the fourth

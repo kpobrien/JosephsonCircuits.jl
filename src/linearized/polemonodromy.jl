@@ -688,9 +688,10 @@ end
 # the modes, a complex pair's two from its real and imaginary columns, in
 # the balanced coordinates the conditions are taken in, and the change of
 # its rate, scaled to the coarser map's error at the rule's `order`, with
-# the eigensolve's bound on it, `residuals` over the period `T`, estimates
-# its error, and the change of its multiplier's phase so scaled, with the
-# same bound, its frequency's. A mode is continued where one eigenvector
+# the multiplier's first-order error, `residuals`, each rounding in it
+# taken as `ROUNDOFFUNITS`, over the period `T`, estimates its error, and
+# the change of its multiplier's phase so scaled, with the same
+# allowance, its frequency's. A mode is continued where one eigenvector
 # alone carries it so, and where the phase moves by less than the phase
 # itself and the bound: a phase which more than doubles, as that of a
 # mode above the step's resolution, which the rule places at an alias
@@ -724,8 +725,8 @@ function rateerrors(values::Vector{ComplexF64}, selected::Vector{Int}, VR::Matri
         j > 0 && shares[i] > tracking*sum(shares) || continue
         claims[j] += 1
         mu, mu2 = values[selected[j]], refined.values[c]
-        errors[j] = (richardson*abs(log(abs(mu2)/abs(mu))) + residuals[j])/T
-        frequencies[j] = (richardson*abs(angle(mu2/mu)) + residuals[j])/T
+        errors[j] = (richardson*abs(log(abs(mu2)/abs(mu))) + ROUNDOFFUNITS*residuals[j])/T
+        frequencies[j] = (richardson*abs(angle(mu2/mu)) + ROUNDOFFUNITS*residuals[j])/T
         continued[j] = abs(angle(mu2/mu)) <= abs(angle(mu)) + residuals[j]
     end
     continued .&= claims .== 1

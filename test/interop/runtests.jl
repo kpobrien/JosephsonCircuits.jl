@@ -109,9 +109,10 @@ end
     _, s1 = Krylov.gmres(J, -F; N = P, rtol = 1e-10, atol = 0.0, itmax = 8n)
     @test s1.niter < s0.niter
 
-    # a solve against the adjoint exercises the matrix-free vjp
+    # a solve against the adjoint exercises the matrix-free vjp, to a
+    # residual above the rounding its condition number, 5e4, leaves
     b = randn(n)
-    x, st = Krylov.gmres(J', b; rtol = 1e-12, atol = 0.0, itmax = 8n)
+    x, st = Krylov.gmres(J', b; rtol = 1e-10, atol = 0.0, itmax = 8n)
     @test st.solved
     @test ext_relerr(x, transpose(Matrix(Jr)) \ b) < 1e-6
 end

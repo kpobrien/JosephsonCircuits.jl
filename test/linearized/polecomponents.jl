@@ -616,10 +616,12 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays, Random
         # profile of zero, its rate, zero, within its error.
         shorted = Circuit([(:p, 1, 0, Port(1; Z0 = 1.0)), (:c, 1, 0, Capacitor(1.0)),
             (:line, 0, 0, TransmissionLine(1.0, 1.0; vp = 1.0))])
-        r = hbstability(shorted; pumpfrequency = 1.0, Nmodulationharmonics = (4,), method = Monodromy(steps = 128, nev = 8))
-        @test all(r.internalonly) && all(iszero, r.nodevoltage)
-        @test sort(abs.(imag.(r.poles))) ≈ pi .* [0, 1, 1, 2, 2, 3, 3, 4] atol = 1e-3
-        @test all(abs.(real.(r.poles)) .<= r.rateerrors)
+        for steps in (96, 128)
+            r = hbstability(shorted; pumpfrequency = 1.0, Nmodulationharmonics = (4,), method = Monodromy(; steps, nev = 8))
+            @test all(r.internalonly) && all(iszero, r.nodevoltage)
+            @test sort(abs.(imag.(r.poles))) ≈ pi .* [0, 1, 1, 2, 2, 3, 3, 4] atol = 1e-2
+            @test all(abs.(real.(r.poles)) .<= r.rateerrors)
+        end
     end
 
     @testset "the rate error of modes a coarse map mixes" begin

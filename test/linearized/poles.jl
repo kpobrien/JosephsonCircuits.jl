@@ -858,7 +858,7 @@ end
         # solved alone are the same map formed from different columns,
         # each within the finer map's error bound
         @test all(abs.(coarse.rateerrors .- ((16/15) .* abs.(real.(fine.poles) .- real.(coarse.poles)) .+
-            coarse.residuals .* omega ./ 2pi)) .<= 2*(16/15) .* fine.residuals .* omega ./ 2pi)
+            JC.ROUNDOFFUNITS .* coarse.residuals .* omega ./ 2pi)) .<= 2*(16/15) .* fine.residuals .* omega ./ 2pi)
         @test all(fine.rateerrors .< coarse.rateerrors ./ 12)
         dense = hbstability(c; nonlinear = pump, Nmodulationharmonics = (4,), method = DenseSpectrum())
         k = argmin(abs.(dense.poles .- fine.poles[1]))

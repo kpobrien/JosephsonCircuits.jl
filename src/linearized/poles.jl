@@ -34,8 +34,9 @@ order:
   their right and left vectors, `G = (VL' VR) \\ VL' M2 VR`, which follows
   their mixing among themselves. Each mode continues into the
   eigenvector of `G` that carries most of it, of multiplier `μ2`; the
-  estimate is `(16/15*abs(log(abs(μ2/μ))) + residuals[k])/T`, the coarse
-  map's error where it falls as the fourth power of the step. `Inf`
+  estimate is `(16/15*abs(log(abs(μ2/μ))) + 8residuals[k])/T`, the coarse
+  map's error where it falls as the fourth power of the step, and eight
+  times the multiplier's first-order error for the rounding. `Inf`
   means no refined mode continues the mode (see `frequencyerrors`), or
   the refined map is past the floating point range. Mixing with modes beyond
   `nev` is not followed, and a map too coarse for its error to fall so
@@ -65,7 +66,7 @@ order:
   judge.
 - `frequencyerrors`: for pumped [`Monodromy`](@ref), the same estimate
   of each imaginary part's timestep error, from the change of the
-  multiplier's phase, `(16/15*abs(angle(μ2/μ)) + residuals[k])/T`. A
+  multiplier's phase, `(16/15*abs(angle(μ2/μ)) + 8residuals[k])/T`. A
   mode is continued where one refined mode alone carries it and its
   phase moves by less than the phase itself and its bound: a mode above
   the step's resolution, placed by the rule at an alias that moves with
