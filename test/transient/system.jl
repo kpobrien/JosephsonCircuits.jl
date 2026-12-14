@@ -3,6 +3,7 @@ using LinearAlgebra
 using SparseArrays
 using Random
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # The scattering blocks and the transmission lines in time: constant
 # blocks, rational blocks and ideal lines with their delays, on the
@@ -12,7 +13,7 @@ using Test
 # different workers.
 @testset "scattering blocks and transmission lines in time" begin
     JC = JosephsonCircuits
-    rc = Circuit([("P1", "1", "0", Port(1; Z0 = 50.0)), ("C1", "1", "0", Capacitor(1e-12))])
+    rc = Circuit(Any[("P1", "1", "0", Port(1; Z0 = 50.0)), ("C1", "1", "0", Capacitor(1e-12))])
 
     @testset "constant scattering blocks" begin
         # a real constant block is its hybrid rows on auxiliary port
@@ -30,10 +31,10 @@ using Test
         T, dt = 1e-9, 2e-12
         run(c; kw...) = transientsolve(transientproblem(c; sources = [TransientSource(1, drive)]), (0.0, T); dt,
             rtol = 1e-12, kw...)
-        through = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)),
+        through = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)),
             (:thru, 1, 2, ScatteringParameters([0.0 1.0; 1.0 0.0]; zref = 50.0)),
             (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
-        wire = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:rw, 1, 2, Resistor(1e-3)),
+        wire = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:rw, 1, 2, Resistor(1e-3)),
             (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         pt = transientproblem(through; sources = [TransientSource(1, drive)])
         @test length(pt.blocks) == 1 && pt.Naux == 2 && pt.inertialess == [[3], [4]] && isempty(pt.algebraic)
@@ -44,28 +45,28 @@ using Test
         for (g, R) in ((0.5, [50.0, 50.0]), (0.7, [50.0, 75.0]))
             Sa = [0.0 g; g 0.0]
             r1, rs, r2 = pinetwork(Sa, R)
-            att = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:jj, 1, 0, JosephsonJunction(2e-9)),
+            att = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:jj, 1, 0, JosephsonJunction(2e-9)),
                 (:att, 1, 2, ScatteringParameters(Sa; zref = R)), (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = R[2]))])
-            res = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:jj, 1, 0, JosephsonJunction(2e-9)),
+            res = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:jj, 1, 0, JosephsonJunction(2e-9)),
                 (:r1, 1, 0, Resistor(r1)), (:rs, 1, 2, Resistor(rs)), (:r2, 2, 0, Resistor(r2)),
                 (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = R[2]))])
             @test run(att).outgoing ≈ run(res).outgoing rtol=1e-12
         end
-        short = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:l, 1, 2, Inductor(1e-9)),
+        short = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:l, 1, 2, Inductor(1e-9)),
             (:sh, 2, ScatteringParameters(fill(-1.0, 1, 1); zref = 50.0))])
-        grounded = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:l, 1, 0, Inductor(1e-9))])
+        grounded = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)), (:l, 1, 0, Inductor(1e-9))])
         @test run(short).outgoing ≈ run(grounded).outgoing rtol=1e-12
-        open = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)),
+        open = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12)),
             (:op, 1, ScatteringParameters(fill(1.0, 1, 1); zref = 50.0))])
-        alone = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12))])
+        alone = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12))])
         @test run(open).outgoing ≈ run(alone).outgoing rtol=1e-12
         # a block that depends on frequency has no realization
-        @test_throws ArgumentError transientproblem(Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+        @test_throws ArgumentError transientproblem(Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
             (:f, 1, 2, ScatteringParameters(w -> [0.0 exp(-im*w*1e-12); exp(-im*w*1e-12) 0.0]; nports = 2, zref = 50.0)),
             (:p2, 2, 0, Port(2; Z0 = 50.0))]))
         # the circulator
         Sc = [0.0 0.0 1.0; 1.0 0.0 0.0; 0.0 1.0 0.0]
-        circ = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.3e-12)),
+        circ = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.3e-12)),
             (:circ, 1, 2, 3, ScatteringParameters(Sc; zref = 50.0)),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:c2, 2, 0, Capacitor(1e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0)),
             (:c3, 3, 0, Capacitor(0.2e-12)), (:p3, 3, 0, Port(3; Z0 = 50.0))])
@@ -93,7 +94,7 @@ using Test
         @test transientadjoint(b, weights).currents[:, :, 1] ≈ ad.currents rtol=1e-9
         # the JPA behind a 3 dB pad against the linearized solver
         g = 10^(-3/20)
-        jpa = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:att, 1, 2, ScatteringParameters([0.0 g; g 0.0]; zref = 50.0)),
+        jpa = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:att, 1, 2, ScatteringParameters([0.0 g; g 0.0]; zref = 50.0)),
             (:cc, 2, 3, Capacitor(100e-15)), (:jj, 3, 0, JosephsonJunction(1000e-12)), (:cj, 3, 0, Capacitor(1000e-15))])
         fp, Ip, fs = 4.75001e9, 0.00565e-6, 4.76e9
         hb = hbsolve(2pi*[fs], (2pi*fp,), [(mode = (1,), port = 1, current = Ip)], (8,), (16,), jpa)
@@ -368,7 +369,7 @@ using Test
                 @test verdict !== :active
                 @test lower ≈ 1 rtol=1e-6
                 notch = RationalScattering(Am, Bm, Cm, Dm)
-                hbn = hblinsolve([1.0], Circuit([(:p, 1, 0, Port(1)), (:block, 1, notch)]); keyedarrays = false, returnCnoise = true)
+                hbn = hblinsolve([1.0], Circuit(Any[(:p, 1, 0, Port(1)), (:block, 1, notch)]); keyedarrays = false, returnCnoise = true)
                 @test abs(hbn.S[1, 1, 1]) < 1e-6
                 @test real(hbn.Cnoise[1, 1, 1]) ≈ 1/2 rtol=1e-8
             end
@@ -456,9 +457,9 @@ using Test
         end
         @test RationalScattering(fill(-a, 1, 1), reshape(u, 1, 2), reshape(-0.5a .* u, 2, 1), zeros(2, 2); zref = 50.0) isa ScatteringParameters
         drive(t) = t <= 0 ? 0.0 : 0.3e-6*sinpi(t/1e-9)^2*sinpi(2*3e9*t)
-        withblock = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.3e-12)), (:blk, 1, 2, block),
+        withblock = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.3e-12)), (:blk, 1, 2, block),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
-        explicit = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.3e-12)), (:l, 1, 2, Inductor(L)),
+        explicit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.3e-12)), (:l, 1, 2, Inductor(L)),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         pb = transientproblem(withblock; sources = [TransientSource(1, drive)])
         pe = transientproblem(explicit; sources = [TransientSource(1, drive)])
@@ -474,7 +475,8 @@ using Test
         # the record of checkpoints factorizes once a checkpoint, the first
         # at the initial state, where the step without them factorizes once
         @test cps.stats.factorizations == 15
-        @test hblinsolve(2pi*[3e9], withblock; keyedarrays = false).S ≈ hblinsolve(2pi*[3e9], explicit; keyedarrays = false).S rtol=1e-12
+        @test flatapprox(hblinsolve(2pi*[3e9], withblock; keyedarrays = false).S,
+            hblinsolve(2pi*[3e9], explicit; keyedarrays = false).S; rtol = 1e-12)
         # the tangent and the adjoint through the states equal the explicit
         # inductor's, the adjoint the tangent, the states' cotangent a
         # tangent of the states, and the checkpoints the record
@@ -501,15 +503,15 @@ using Test
     @testset "fitted rational blocks" begin
         # the RLC two-port fitted at its three poles equals the explicit
         # RLC around a junction to roundoff
-        rlc = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:l1, 1, 2, Inductor(1.5e-9)), (:c, 2, 0, Capacitor(0.6e-12)),
+        rlc = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:l1, 1, 2, Inductor(1.5e-9)), (:c, 2, 0, Capacitor(0.6e-12)),
             (:r, 2, 0, Resistor(120.0)), (:l2, 2, 3, Inductor(1.0e-9)), (:p2, 3, 0, Port(2; Z0 = 50.0))])
         fs = collect(range(0.2e9, 12e9; length = 240))
         hb = hblinsolve(2pi .* fs, rlc; keyedarrays = false)
         fitted = RationalScattering(ScatteringParameters((2pi .* fs, hb.S); nports = 2, zref = 50.0), 3)
         drive(t) = t <= 0 ? 0.0 : 0.3e-6*sinpi(t/1e-9)^2*sinpi(2*3e9*t)
-        withblock = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)), (:blk, 1, 2, fitted),
+        withblock = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)), (:blk, 1, 2, fitted),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:c2, 2, 0, Capacitor(0.3e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
-        explicit = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)), (:l1, 1, 4, Inductor(1.5e-9)),
+        explicit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)), (:l1, 1, 4, Inductor(1.5e-9)),
             (:c, 4, 0, Capacitor(0.6e-12)), (:r, 4, 0, Resistor(120.0)), (:l2, 4, 2, Inductor(1.0e-9)),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:c2, 2, 0, Capacitor(0.3e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         sb = transientsolve(transientproblem(withblock; sources = [TransientSource(1, drive)]), (0.0, 1.5e-9);
@@ -527,7 +529,7 @@ using Test
         # and the state overflows within tens of steps. The fitted block
         # in front of a junction is checked against the same circuit as
         # lumped elements.
-        embed = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+        embed = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
             (:le, 1, 2, Inductor(1e-9)), (:re, 2, 3, Resistor(0.5)),
             (:ce, 3, 0, Capacitor(1e-12)), (:p2, 3, 0, Port(2; Z0 = 50.0))])
         ghz = collect(range(0.5e9, 10e9; length = 80))
@@ -535,10 +537,10 @@ using Test
         fite = @test_logs match_mode = :any RationalScattering(
             ScatteringParameters((2pi .* ghz, hbe.S); nports = 2, zref = 50.0), 2)
         edrive(t) = 0.1e-6*sin(2pi*4e9*t)*(1 - exp(-t/0.5e-9))
-        eblock = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+        eblock = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
             (:cp, 1, 0, Capacitor(50e-15)), (:blk, 1, 2, fite),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:cj, 2, 0, Capacitor(1e-12))])
-        elump = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+        elump = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
             (:cp, 1, 0, Capacitor(50e-15)),
             (:le, 1, 2, Inductor(1e-9)), (:re, 2, 3, Resistor(0.5)),
             (:ce, 3, 0, Capacitor(1e-12)),
@@ -563,7 +565,7 @@ using Test
         # the rule's order through the six point history read
         tau = 0.3e-9
         line = TransmissionLine(60.0, tau*3e8; vp = 3e8)
-        loaded = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)), (:line, 1, 2, line),
+        loaded = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(0.2e-12)), (:line, 1, 2, line),
             (:c2, 2, 0, Capacitor(0.4e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         pl = transientproblem(loaded; sources = [TransientSource(1, t -> 0.0)])
         @test length(pl.lines) == 1 && isempty(pl.blocks) && pl.lines[1].delay ≈ tau
@@ -581,7 +583,7 @@ using Test
             @test transientdemodulate(sol, 2, 2pi*f; quantity = :outgoing, window)/inc ≈ hb.S[2, 1, 1] atol=1e-5
         end
         pulse(t) = 2e-6*exp(-((t - 0.1e-9)/0.02e-9)^2)
-        open = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, tau*3e8; vp = 3e8)),
+        open = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, tau*3e8; vp = 3e8)),
             (:p2, 2, 0, Port(2; Z0 = 50.0, termination = nothing))])
         po = transientproblem(open; sources = [TransientSource(1, pulse)])
         @test isempty(po.gaugeindices) && po.inertialess == [[1], [2]] && isempty(po.algebraic)
@@ -594,12 +596,12 @@ using Test
         # row, in its impedance
         wavefloor(sol, prob) = sol.stats.atol*JC.phi0/prob.Lscale*sqrt(50.0)
         @test maximum(abs.(so.outgoing[1, so.times .< 0.1e-9 + 2tau - 0.1e-9])) < wavefloor(so, po)
-        short = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 0, TransmissionLine(50.0, tau*3e8; vp = 3e8))])
+        short = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 0, TransmissionLine(50.0, tau*3e8; vp = 3e8))])
         ss = transientsolve(transientproblem(short; sources = [TransientSource(1, pulse)]), (0.0, 1.2e-9); dt = 2e-12)
         speak = argmax(abs.(ss.outgoing[1, :]))
         @test ss.times[speak] ≈ 0.1e-9 + 2tau atol=1e-12
         @test ss.outgoing[1, speak] ≈ -maximum(ss.incident[1, :]) rtol=1e-3
-        matched = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, tau*3e8; vp = 3e8)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
+        matched = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, tau*3e8; vp = 3e8)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         pm = transientproblem(matched; sources = [TransientSource(1, pulse)])
         sm = transientsolve(pm, (0.0, 1e-9); dt = 2e-12, record = :phases)
         @test sum(abs2, sm.outgoing[2, :]) ≈ sum(abs2, sm.incident[1, :]) rtol=1e-6
@@ -625,21 +627,21 @@ using Test
         line() = TransmissionLine(50.0, tau*3e8; vp = 3e8)
         pulsed(c) = transientsolve(transientproblem(c; sources = [TransientSource(1, pulse)]),
             (0.0, 1.5e-9); dt = 2e-12)
-        sw = pulsed(Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:b, 1, 2, whole),
+        sw = pulsed(Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:b, 1, 2, whole),
             (:p2, 2, 0, Port(2; Z0 = 50.0))]))
         @test maximum(abs.(sw.outgoing[2, sw.times .< 2tau])) > 0.1*maximum(abs.(sw.outgoing[2, :]))
-        sc = pulsed(Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:la, 1, 2, line()), (:b, 2, 3, core),
+        sc = pulsed(Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:la, 1, 2, line()), (:b, 2, 3, core),
             (:lb, 3, 4, line()), (:p2, 4, 0, Port(2; Z0 = 50.0))]))
         @test maximum(abs.(sc.outgoing[2, sc.times .< 2tau])) < 1e-9*maximum(abs.(sc.outgoing[2, :]))
         # and the response it carries is the cable's, arriving with the
         # wave: a fit which kept the delay would put the peak a further
         # 2 tau out
         @test 0.1e-9 + 2tau <= sc.times[argmax(abs.(sc.outgoing[2, :]))] <= 0.1e-9 + 2tau + 0.2e-9
-        @test_throws ArgumentError transientproblem(Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, 0.0)),
+        @test_throws ArgumentError transientproblem(Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, 0.0)),
             (:p2, 2, 0, Port(2; Z0 = 50.0))]))
         # the order of the transmitted pulse through a fractional delay (an
         # integer one reads samples exactly), and the batch and the checkpoints
-        fractional = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, tau*3e8)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
+        fractional = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, tau*3e8)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         smooth = transientproblem(fractional; sources = [TransientSource(1, t -> 2e-6*exp(-((t - 0.45e-9)/0.06e-9)^2))])
         ref = transientsolve(smooth, (0.0, 5tau); dt = tau/2000)
         errs = [maximum(abs.(transientsolve(smooth, (0.0, 5tau); dt = tau/m).outgoing[2, :] .-
@@ -660,7 +662,7 @@ using Test
         npre = JC.lineprehistory(pm, 2e-12)
         @test npre*10 > 501 && size(cps.checkpoints.waves, 2) == 0
         @test cps.linewaves ≈ sm.linewaves rtol=1e-12
-        shortline = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, 10e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
+        shortline = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, 10e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         psh = transientproblem(shortline; sources = [TransientSource(1, pulse)])
         ssh = transientsolve(psh, (0.0, 1e-9); dt = 2e-12, record = :phases)
         csh = transientsolve(psh, (0.0, 1e-9); dt = 2e-12, record = :checkpoints, checkpointevery = 50)
@@ -685,7 +687,7 @@ using Test
         # stencil of gain 2.4. The gain of every stencil, over delays,
         # stages, endpoints and history lengths, is at most one, and the
         # recurrence of a read through the reflection 9/11 is stable.
-        short = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(5.0, 1.2e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
+        short = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(5.0, 1.2e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         sp = transientproblem(short; sources = [TransientSource(1, t -> 0 < t < 4e-12 ? 1e-6*sinpi(t/4e-12)^2 : 0.0)])
         ss = transientsolve(sp, (0.0, 200e-12); dt = 1e-12, rtol = 1e-12, atol = 1e-13)
         early, late = maximum(abs, ss.voltage[:, ss.times .<= 10e-12]), maximum(abs, ss.voltage[:, ss.times .>= 150e-12])
@@ -719,7 +721,7 @@ using Test
         # stages is the linear circuit's forward solve under that drive:
         # the same history and stencils from the start, the prehistory
         # constant before it
-        tenhalf = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, 10.5e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
+        tenhalf = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(50.0, 10.5e-12; vp = 1.0)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         quiet = transientproblem(tenhalf; sources = [TransientSource(1, t -> 0.0)])
         sine(t) = t <= 0 ? 0.0 : 1e-6*sinpi(2*6e9*t)
         driven = transientproblem(quiet; sources = [TransientSource(1, sine)])
@@ -757,7 +759,7 @@ using Test
         # history it ends with against finite differences, the adjoint
         # against the tangent, the cotangent of the prehistory against a
         # tangent of it, checkpoints and a batch
-        cable = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(60.0, 0.09)),
+        cable = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:line, 1, 2, TransmissionLine(60.0, 0.09)),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:c2, 2, 0, Capacitor(0.4e-12)), (:p2, 2, 0, Port(2; Z0 = 50.0))])
         cdrive(t) = t <= 0 ? 0.0 : 0.2e-6*sinpi(t/1e-9)^2*sinpi(2*3e9*t)
         cprobe(t, k) = 1e-8*sinpi(2*1.1e9*t)^2*cospi(2*0.7e9*t + k)
@@ -798,9 +800,9 @@ using Test
         # inductor, which read the solve's rate there, against central
         # differences, from the states and from checkpoints, and the
         # adjoint's against the tangent's.
-        far(ll, lj) = Circuit(vcat([(:p1, 1, 0, Port(1; Z0 = 1.0)), (:p2, 2, 0, Port(2; Z0 = 1.0, termination = nothing)),
+        far(ll, lj) = Circuit(vcat(Any[(:p1, 1, 0, Port(1; Z0 = 1.0)), (:p2, 2, 0, Port(2; Z0 = 1.0, termination = nothing)),
             (:line, 1, 2, TransmissionLine(1.0, 0.2; vp = 1.0)), (:l, 2, 0, Inductor(ll)), (:r, 2, 0, Resistor(-1.0))],
-            isnothing(lj) ? [] : [(:jj, 2, 0, JosephsonJunction(lj))]))
+            isnothing(lj) ? [] : Any[(:jj, 2, 0, JosephsonJunction(lj))]))
         fwave(t) = t <= 0 ? 0.0 : JC.phi0*sin(t)^4
         fprob = transientproblem(far(1.0, nothing); sources = [TransientSource(1, fwave)])
         fsol = transientsolve(fprob, (0.0, 1.0); dt = 0.01, record = :states, rtol = 1e-10, atol = 1e-12)
@@ -825,7 +827,7 @@ using Test
             @test jsens.voltage[:, :, k] ≈ (jsolve(scaled(1 + 1e-4)...; tight...).voltage .-
                 jsolve(scaled(1 - 1e-4)...; tight...).voltage) ./ 2e-4 rtol=1e-6
         end
-        @test transientsensitivity(jcps, ["l", "jj"]).voltage ≈ jsens.voltage rtol=1e-8
+        @test flatapprox(transientsensitivity(jcps, ["l", "jj"]).voltage, jsens.voltage; rtol = 1e-8)
         jweights = [cospi(1.4*t + q) for q in 1:2, t in jsol.times]
         @test transientadjoint(jsol, jweights; quantity = :voltage, components = ["l", "jj"]).sensitivity ≈
             [sum(jweights .* jsens.voltage[:, :, k]) for k in 1:2] rtol=1e-8
@@ -849,14 +851,14 @@ end
 @testset "a pumped block realized in time" begin
     JC = JosephsonCircuits
     Z0 = 50.0
-    jpa = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:cc, 1, 2, Capacitor(100.0e-15)),
+    jpa = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)), (:cc, 1, 2, Capacitor(100.0e-15)),
         (:jj, 2, 0, JosephsonJunction(1000.0e-12)), (:cj, 2, 0, Capacitor(1000.0e-15))])
     fp, ip = 4.75e9, 0.00565e-6
     ws = 2pi*collect(range(4.0e9, 5.5e9; length = 76))
-    sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (8,), jpa; rtol = 1e-14)
+    sol = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (10,), jpa; rtol = 1e-14)
     blk = LinearizedScattering(sol.linearized, 2pi*fp)
     # an unfitted block has no realization in time
-    @test_throws ArgumentError transientproblem(Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, blk)]))
+    @test_throws ArgumentError transientproblem(Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, blk)]))
     fit = RationalScattering(blk, 10)
     @test fit.harmonics == blk.harmonics && fit.phase == 0.0
     # the fit is not lossless, and states the noise its commutator requires
@@ -875,14 +877,14 @@ end
         @test maximum(abs, Hf[1, 1, j, :] .- Ht[1, 1, j, :]) < 1e-4*max(1.0, maximum(abs, Ht[1, 1, j, :]))
     end
     # the fitted block in harmonic balance against the junctions
-    c = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, fit)])
-    hb = hbsolve(ws, (2pi*fp,), [], (4,), (8,), c)
+    c = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, fit)])
+    hb = hbsolve(ws, (2pi*fp,), [], (4,), (10,), c)
     @test maximum(abs, Array(hb.linearized.S) .- Array(sol.linearized.S)) < 1e-4
     # the stability the noise and the scattering assume: on its matched
     # port the fitted block decays, and behind a 10 ohm termination it
     # oscillates, at the rate a kick grows in time
     @test maximum(real, hbstability(c; pumpfrequency = 2pi*fp).poles) < 0
-    low = Circuit([(:p1, 1, 0, Port(1; Z0 = 10.0)), (:b, 1, fit)])
+    low = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 10.0)), (:b, 1, fit)])
     growth = maximum(real, hbstability(low; pumpfrequency = 2pi*fp).poles)
     kick = transientsolve(transientproblem(low; sources = [TransientSource(1, t -> t < 50e-12 ? 1e-9*sinpi(t/50e-12)^2 : 0.0)]),
         (0.0, 30e-9); dt = 2.5e-12)
@@ -916,9 +918,9 @@ end
     # quantum efficiency of the linearized solve, and the two methods
     # agree with each other
     ramped = RationalScattering(LinearizedScattering(sol.linearized, 2pi*fp; envelope = ramp), 10)
-    cr = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, ramped)])
+    cr = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, ramped)])
     fn = 4.7e9
-    hbn = hbsolve([2pi*fn], (2pi*fp,), [], (4,), (8,), cr)
+    hbn = hbsolve([2pi*fn], (2pi*fp,), [], (4,), (10,), cr)
     # a settling time which is not a whole number of pump periods, so
     # that the reference of the bath quadratures, the start of the
     # record, is not a zero of the pump's phase
@@ -949,13 +951,13 @@ end
     # the block's harmonic covariances say, and the quantum efficiency is
     # that of the linearized solve of the fitted block, and of the
     # junctions
-    lossy = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:cc, 1, 2, Capacitor(100.0e-15)),
+    lossy = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)), (:cc, 1, 2, Capacitor(100.0e-15)),
         (:jj, 2, 0, JosephsonJunction(1000.0e-12)), (:cj, 2, 0, Capacitor(1000.0e-15)), (:r, 2, 0, Resistor(2.0e4))])
-    soll = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (8,), lossy; rtol = 1e-14, returnCnoise = true)
+    soll = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (10,), lossy; rtol = 1e-14, returnCnoise = true)
     stated = RationalScattering(LinearizedScattering(soll.linearized, 2pi*fp; noise = NoiseCovariance(soll.linearized.Cnoise), envelope = ramp), 10)
     @test stated.noise isa NoiseCovariance && stated.noise.completed && stated.atol == 1e-6 && stated.noise.atol == 1e-8
-    cl = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, stated)])
-    hbl = hbsolve([2pi*fn], (2pi*fp,), [], (4,), (8,), cl; returnCnoise = true)
+    cl = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, stated)])
+    hbl = hbsolve([2pi*fn], (2pi*fp,), [], (4,), (10,), cl; returnCnoise = true)
     bathsl = transientnoisebaths(transientproblem(cl))
     @test length(bathsl) == 2 && length(bathsl.groups) == 1 && bathsl.channels[2].temperature == 0.0
     lsol = transientsolve(transientproblem(cl), (0.0, settle + record - dt); dt, record = :checkpoints)
@@ -965,7 +967,7 @@ end
     lmetrics = transientquantumefficiency(lnoise.gain, lnoise.covariance; rtol = 3e-3)
     @test isapprox(lmetrics.gain, abs2(hbl.linearized.S((0,), 1, (0,), 1, 1)); rtol = 1e-4)
     @test isapprox(lmetrics.QE, hbl.linearized.QE((0,), 1, (0,), 1, 1); rtol = 1e-4)
-    @test isapprox(lmetrics.QE, hbsolve([2pi*fn], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (8,), lossy;
+    @test isapprox(lmetrics.QE, hbsolve([2pi*fn], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (4,), (10,), lossy;
         rtol = 1e-14).linearized.QE((0,), 1, (0,), 1, 1); rtol = 1e-4)
 end
 
@@ -981,7 +983,7 @@ end
         pz = JC.RationalScatteringProvider(zeros(0, 0), zeros(0, 1), zeros(1, 0), zeros(1, 1))
         return LinearizedScattering([p0, JC.ModulatedRationalProvider(pc, pz)], wp; harmonics = [0, 1], nports = 1, zref = Z0, noise, envelope, phase)
     end
-    one(b, rest...) = Circuit([(:p, 1, 0, Port(1; Z0 = Z0)), (:b, 1, b), rest...])
+    one(b, rest...) = Circuit(Any[(:p, 1, 0, Port(1; Z0 = Z0)), (:b, 1, b), rest...])
     dt = 2e-11
     # the pump phase turns the converted output: the idler in time turns
     # between the phases 0 and 0.63 as harmonic balance turns the
@@ -1201,7 +1203,7 @@ end
     a = 2R0/L
     u = [1.0, -1.0]
     series = RationalScattering(fill(-a, 1, 1), reshape(u, 1, 2), reshape(-a .* u, 2, 1), Matrix(1.0I, 2, 2); zref = R0)
-    jpa = Circuit([(:p1, 1, 0, Port(1; Z0 = R0)), (:l, 1, 2, series), (:cc, 2, 3, Capacitor(100e-15)),
+    jpa = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = R0)), (:l, 1, 2, series), (:cc, 2, 3, Capacitor(100e-15)),
         (:jj, 3, 0, JosephsonJunction(1000e-12)), (:cj, 3, 0, Capacitor(1000e-15))])
     wp = 2pi*4.75001e9
     T = 2pi/wp
@@ -1231,8 +1233,8 @@ end
     # 5/2, at an unterminated port, whose voltage reads the rate, and
     # behind a current source, which no port reads; the last rate the sink
     # receives is the final rate
-    ported = Circuit([(:p, 1, 0, Port(1; Z0 = 1.0, termination = nothing)), (:l, 1, 0, Inductor(1.0))])
-    sourced = Circuit([(:is, 0, 1, CurrentSource(0.0)), (:l, 1, 0, Inductor(1.0)),
+    ported = Circuit(Any[(:p, 1, 0, Port(1; Z0 = 1.0, termination = nothing)), (:l, 1, 0, Inductor(1.0))])
+    sourced = Circuit(Any[(:is, 0, 1, CurrentSource(0.0)), (:l, 1, 0, Inductor(1.0)),
         (:p, 2, 0, Port(1; Z0 = 1.0)), (:c, 2, 0, Capacitor(1.0))])
     for (c, target) in ((ported, 1), (sourced, "is"))
         sol = transientsolve(transientproblem(c), (0.0, 3.0); dt = 1.0, record = :phases)
@@ -1265,7 +1267,7 @@ end
     wp = 2pi*4.75001e9
     T = 2pi/wp
     for (block, terminals) in ((series, (1, 0)), (shunt, (1, 0)), (series, (0, 1)))
-        jpa = Circuit([(:p1, terminals..., Port(1; Z0 = R0)), (:b, 1, 2, block), (:cc, 2, 3, Capacitor(100e-15)),
+        jpa = Circuit(Any[(:p1, terminals..., Port(1; Z0 = R0)), (:b, 1, 2, block), (:cc, 2, 3, Capacitor(100e-15)),
             (:jj, 3, 0, JosephsonJunction(1000e-12)), (:cj, 3, 0, Capacitor(1000e-15))])
         Ip = 0.00565e-6
         hb = hbnlsolve((wp,), (16,), [(mode = (1,), port = 1, current = Ip)], jpa; keyedarrays = false, rtol = 1e-12)
@@ -1305,9 +1307,9 @@ end
     pc = JC.RationalScatteringProvider([-a1 0.0; 0.0 -a2], ones(2, 1), g .* [a1/(a1 - a2) a2/(a2 - a1)], zeros(1, 1))
     ps = JC.RationalScatteringProvider([-a1 0.0; 0.0 -a2], ones(2, 1), (g*omega/(a2 - a1)) .* [1.0 -1.0], zeros(1, 1))
     pumped = LinearizedScattering([p0, JC.ModulatedRationalProvider(pc, ps)], 2omega; harmonics = [0, 1], nports = 1, zref = 1.0)
-    beside = Circuit([(:p, 1, 0, Port(1; Z0 = 20.0)), (:j, 1, 0, JosephsonJunction(1.0)), (:c, 1, 0, Capacitor(1.0)),
+    beside = Circuit(Any[(:p, 1, 0, Port(1; Z0 = 20.0)), (:j, 1, 0, JosephsonJunction(1.0)), (:c, 1, 0, Capacitor(1.0)),
         (:b, 1, pumped)])
-    behind = Circuit([(:p, 1, 0, Port(1; Z0 = 20.0)), (:line, 1, 2, TransmissionLine(10.0, 1.0; vp = 1.0)),
+    behind = Circuit(Any[(:p, 1, 0, Port(1; Z0 = 20.0)), (:line, 1, 2, TransmissionLine(10.0, 1.0; vp = 1.0)),
         (:j, 2, 0, JosephsonJunction(1.0)), (:c, 2, 0, Capacitor(1.0))])
     for (c, node) in ((beside, 1), (behind, 2))
         hb = hbnlsolve((omega,), (12,), [(mode = (1,), port = 1, current = 0.04*JC.phi0)], c;
@@ -1353,7 +1355,7 @@ end
     # free, is read at the start from that node's equation, and the
     # transient follows the orbit
     Ljq = JC.phi0/(2pi*3.17e-6)
-    squid = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:cc, 1, 2, Capacitor(16e-15)), (:lr, 2, 0, Inductor(0.4e-9)),
+    squid = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:cc, 1, 2, Capacitor(16e-15)), (:lr, 2, 0, Inductor(0.4e-9)),
         (:cr, 2, 0, Capacitor(0.3e-12)), (:la, 2, 3, Inductor(20e-12)), (:j1, 3, 0, JosephsonJunction(Ljq)),
         (:cj1, 3, 0, Capacitor(10e-15)), (:ll, 3, 4, Inductor(34e-12)), (:j2, 4, 0, JosephsonJunction(Ljq)),
         (:cj2, 4, 0, Capacitor(10e-15)), (:ldc, 5, 0, Inductor(0.74e-12)), (:k, :ll, :ldc, MutualInductor(1.0)),

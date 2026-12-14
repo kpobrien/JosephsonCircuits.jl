@@ -1131,7 +1131,7 @@ end
 # at the slopes `dphi`, assembled into the batch's values and factorized
 function stationaryfactor!(s, ds::DeviceStationary, sys::TransientSystem, dphi, ws::Vector{Float64}, wd)
     backend = sys.backend
-    stationaryvalueskernel!(backend, 64)(s.vals, ds.base, ds.cap, ds.cond, ds.dcoef, ds.ddelay, ds.jptr, ds.jjunction,
+    launch(stationaryvalueskernel!(backend, 64), s.vals, ds.base, ds.cap, ds.cond, ds.dcoef, ds.ddelay, ds.jptr, ds.jjunction,
         ds.jcoef, dphi, wd; ndrange = size(s.vals))
     if !isempty(ds.op.rmap)
         p = ds.op.problem
@@ -1141,7 +1141,7 @@ function stationaryfactor!(s, ds::DeviceStationary, sys::TransientSystem, dphi, 
             nnz(Rk) == length(ds.op.rmap) || error("the rational blocks' term changed its pattern with the frequency.")
             R[:, k] .= nonzeros(Rk)
         end
-        scatteraddkernel!(backend, 64)(s.vals, ds.rslots, tobackend(backend, R); ndrange = size(R))
+        launch(scatteraddkernel!(backend, 64), s.vals, ds.rslots, tobackend(backend, R); ndrange = size(R))
     end
     _cudss_sweeprefactorize!(s.S)
     return s
@@ -1548,136 +1548,6 @@ function forwardnoisebytes(ndir::Int, nt::Int, N::Int, workers::Int, per::Int, n
     return sizeof(Float64)*ndir*(3nt*(1 + workers) + N*(perturbation + 2m) + workers*per*work + 3)
 end
 
-# The classical equilibrium the noise starts from. The state must be a
-# fixed point of the circuit under the drive at that time: the drift
-# balances the drive, no inductive flux and no junction phase moves, the
-# drive did not change just before, the waves the lines hold over their
-# delays before the start, `history` as `(port, column)`, which arrive
-# during the record, up to its last time `stop`, force what the latest
-# does, each line port's at its own arrival, and the linearization
-# there, whose stationary response is the prehistory, is stable (see
-# `stationarystable`). A node with only conductance and capacitance may
-# carry a constant voltage, since its flux never enters an equation. The
-# prehistory of an arbitrary waveform cannot be proved from its values,
-# so that the drive was constant before the record remains the user's
-# contract. Each check holds equation by equation, so that a part of the
-# circuit nothing couples to an equation does not move its verdict: a
-# current to `rtol` of that equation's own currents, the inductive and
-# the conductive ones element by element, each element at the difference
-# of the fluxes or the rates across it (`elementterms`), with their
-# rounding at the fluxes and the rates as given, a junction's through its
-# stiffness at the fluxes its phase is the difference of, so that neither the
-# flux offset of a subnetwork nor the voltage it sits at allows a
-# current within it, whatever weak element ties it to ground, and to the
-# current the state's own tolerance makes through that equation's terms
-# (`equilibriumallowance`), each phase to `atol` of the trajectory
-# (`transientsolve`), so that a state within the trajectory's tolerance
-# of a balanced one is at rest and a current the state carries beyond it
-# is not; a motion to the same tolerance over a step `h`: the rates an
-# equation's inductive terms sum, and those a junction's phase sums,
-# each to the rate its state's own tolerance makes over a step and to
-# `rtol` of itself, and to `rtol` over a step of the flux an inductive
-# term reads or of the phase a junction holds (`heldphases`, a
-# sinusoidal junction's within one period, whose turns no equation
-# reads), so that the rate a solve leaves on a flux it holds balanced,
-# which grows with the flux, is rest and a motion the trajectory
-# resolves in a step, a running junction's at any number of turns, is
-# not. The relative parts of the inductive terms are again element by
-# element, so that neither that offset nor the voltage the subnetwork
-# sits at allows a motion within it, the rates beside them at their
-# rounding and at that of the fluxes over a step, `fluxrounding` of each:
-# a rate which moves a flux by less than its rounding a step is the
-# rest of a flux far from zero, a junction's many turns on. The rate of
-# a scattering block's port current is left out of
-# it: no equation reads it and a solve does not carry it, and that
-# current rests where the block's states and the rates of its nodes do.
-# A block's drift to `rtol` of its two terms and the rounding of its state
-# matrix on its states, whose poles may span decades.
-function transientstationary(sys::TransientSystem, x, v, t, p::TransientProblem = sys.problem, waves = zeros(2length(p.lines)),
-        states = zeros(blockstates(p)); history = nothing, stop = t, rtol::Float64 = 1e-6, atol::Float64,
-        fluxrounding::Float64 = eps(Float64))
-    G, L, RJ, lmolj = p.G, p.L, p.RJ, p.lmolj
-    xh, vh = Array(x), Array(v)
-    # the drive with the lines' arriving waves and the blocks' resting
-    # waves, the rest of the equilibrium
-    linevalues = lineforcing(p, arrivingwaves(p, Array(waves)))
-    resting = blockstates(p) > 0 ? restingwaves(sys, reshape(Array(states), :, 1), t)[:, 1] : nothing
-    b = hostdrivecurrent(sys, t, p, linevalues, resting)
-    phi = RJ*xh
-    hr = hostrelations(sys.relations)
-    junctions = lmolj .* relationat(hr, phi)
-    r = G*vh .+ L*xh .+ transpose(RJ)*junctions .- b
-    allowance, tau = equilibriumallowance(p, atol, sys.h)
-    aRJ = abs.(RJ)
-    # through each junction's stiffness, the tolerance of its phase and
-    # the rounding of the node fluxes it is the difference of
-    allowance .+= transpose(aRJ)*(abs.(lmolj .* derivativeat(hr, phi)) .* (aRJ*(tau .+ RESIDUALROUNDOFF .* abs.(xh))))
-    gterms, lterms = elementterms(G, p), elementterms(L, p)
-    scale = rtol .* (termmagnitudes(vh, gterms, CPU()) .+ termmagnitudes(xh, lterms, CPU()) .+
-        transpose(aRJ)*abs.(junctions) .+ abs.(b)) .+ RESIDUALROUNDOFF .* (abs.(G)*abs.(vh) .+ abs.(L)*abs.(xh)) .+ allowance
-    # a rational block's states are at rest under the incident waves of
-    # the state: `A z + B a = 0`
-    for bl in p.blocks
-        nz = size(bl.A, 1)
-        nz == 0 && continue
-        rate = [(bl.signal[q] > 0 ? vh[bl.signal[q]] : 0.0) - (bl.ref[q] > 0 ? vh[bl.ref[q]] : 0.0) for q in eachindex(bl.signal)]
-        current = xh[bl.auxbase + 1:bl.auxbase + length(bl.signal)] .* (phi0/sys.Lscale)
-        a = (phi0 .* rate ./ sqrt.(bl.R) .+ sqrt.(bl.R) .* current) ./ 2
-        z = Array(states)[bl.zbase + 1:bl.zbase + nz]
-        drift = bl.A*z .+ bl.B*a
-        norm(drift, Inf) <= rtol*max(norm(bl.A*z, Inf), norm(bl.B*a, Inf)) + RESIDUALROUNDOFF*norm(bl.A, Inf)*max(norm(z, Inf), 1.0) ||
-            throw(ArgumentError(lazy"the noise needs a classical equilibrium at the start of the record: the states of the scattering block at $(bl.path) are not at rest under the incident waves there; start the solve before the drive."))
-    end
-    all(abs.(r) .<= scale) || throw(ArgumentError(
-        "the noise needs a classical equilibrium at the start of the record, where the stationary response of the baths is the circuit's prehistory: the drift does not balance the drive there; start the solve before the drive."))
-    vm = copy(vh)
-    for bl in p.blocks
-        vm[bl.auxbase + 1:bl.auxbase + length(bl.signal)] .= 0
-    end
-    xm = copy(xh)
-    for bl in p.blocks
-        xm[bl.auxbase + 1:bl.auxbase + length(bl.signal)] .= 0
-    end
-    still = tau ./ sys.h .+ RESIDUALROUNDOFF .* abs.(vm) .+ (fluxrounding/sys.h) .* abs.(xm)
-    inductive = abs.(L)*still .+ rtol .* termmagnitudes(vm, lterms, CPU()) .+ (rtol/sys.h) .* termmagnitudes(xh, lterms, CPU())
-    phases = RJ*vm
-    all(abs.(L*vm) .<= inductive) &&
-        all(abs.(phases) .<= aRJ*still .+ rtol .* abs.(phases) .+ (rtol/sys.h) .* heldphases(phi, hr)) || throw(ArgumentError(
-        "the noise needs a classical equilibrium at the start of the record: an inductive flux or a junction phase is moving there, so the circuit is not stationary; start the solve before the drive."))
-    before = hostdrivecurrent(sys, t - sys.h, p, linevalues, resting)
-    all(abs.(before .- b) .<= scale) || throw(ArgumentError(
-        "the noise needs a constant drive before the start of the record, whose stationary state is the circuit's prehistory; start the solve before the drive changes."))
-    if !isnothing(history)
-        # each line port's own arrivals, held constant one port at a time
-        # over the columns the integrator's stencils read at `t - delay`
-        # for the times `t` of the record, from its start to `stop`: waves
-        # of lines of different delays which meet at a node arrive at
-        # their own times, so their sum over one departure column does not
-        # show what arrives
-        npre = size(history, 2)
-        inject, tpre, weights = hostsparse(sys.lineinjection), linestart(t, npre, sys.h), zeros(6)
-        reads = map(axes(inject, 2)) do k
-            delay = p.lines[(k + 1) ÷ 2].delay
-            lo, _ = linestencil!(weights, t - delay, tpre, sys.h, typemax(Int) ÷ 2)
-            hi, nst = linestencil!(weights, stop - delay, tpre, sys.h, typemax(Int) ÷ 2)
-            return lo + 1:min(hi + nst, npre)
-        end
-        # each line port's largest change of its forcing over the columns
-        # it reads, and the currents those inject into each equation
-        change = zeros(length(reads))
-        for c in axes(history, 2)
-            arriving = lineforcing(p, arrivingwaves(p, view(history, :, c)))
-            for k in eachindex(reads)
-                c in reads[k] && (change[k] = max(change[k], abs(arriving[k] - linevalues[k])))
-            end
-        end
-        all(abs.(inject)*change .<= scale) || throw(ArgumentError(
-            "the noise needs a classical equilibrium at the start of the record: a transmission line holds a wave in flight, which arrives during the record; start the solve before the drive."))
-    end
-    stationarystable(p, derivativeat(hr, phi); rtol)
-    return nothing
-end
-
 # The magnitudes of the terms of the equations `A x` at the values `X`, a
 # column per condition, element by element: a two terminal element
 # between nodes `i` and `j`, their entry of `A`, as its value times
@@ -1747,7 +1617,7 @@ end
 # no equation reads, and a polynomial relation's as it is. A junction is
 # held to `rtol` of it over a step in the motion check, as an inductor to
 # `rtol` of its flux.
-function heldphases(phi, r::JunctionRelations, backend = CPU())
+function heldphases(phi, r::JunctionRelations, backend)
     within = phi .- (2pi) .* round.(phi ./ (2pi))
     allsinusoidal(r) && return abs.(within)
     return abs.(ifelse.(tobackend(backend, sinusoidalmask(r)), within, phi))
@@ -1794,28 +1664,84 @@ end
 const SEMIDEFINITERTOL = 16*eps(Float64)
 
 
-# The checks of `transientstationary` for every condition of a batch on a
-# device at once, the states where the solve left them: the drift against
-# the drive, the motion, the drive's constancy, the waves in flight and
-# the blocks' states at rest, each a reduction per condition on the
-# device of which the host reads one value per condition and check. The
-# drives are evaluated on the host, as the steps evaluate them, and their
-# currents formed on the device. The stability of the linearization
-# (`stationarystable`) is decided once per distinct initial state, from
-# the junctions' phases there, which the host reads: a certification
-# depends on nothing else. Its sparse factorizations, of setup size, run
-# on the host, where they are faster than an analysis on the device; the
-# finite eigenvalues of an active part's pencil, dense, on the device
-# (`pencilmodes`), and their verdicts on the host (`stationarymodes`).
-function devicestationarychecks(sys::TransientSystem, sol::TransientBatchSolution; rtol::Float64 = 1e-6,
-        atol::Float64, fluxrounding::Float64 = eps(Float64))
+# The classical equilibrium the noise starts from. The state must be a
+# fixed point of the circuit under the drive at that time: the drift
+# balances the drive, no inductive flux and no junction phase moves, the
+# drive did not change just before, the waves the lines hold over their
+# delays before the start, `history` as `(port, column)`, which arrive
+# during the record, up to its last time `stop`, force what the latest
+# does, each line port's at its own arrival, and the linearization
+# there, whose stationary response is the prehistory, is stable (see
+# `stationarystable`). A node with only conductance and capacitance may
+# carry a constant voltage, since its flux never enters an equation. The
+# prehistory of an arbitrary waveform cannot be proved from its values,
+# so that the drive was constant before the record remains the user's
+# contract. Each check holds equation by equation, so that a part of the
+# circuit nothing couples to an equation does not move its verdict: a
+# current to `rtol` of that equation's own currents, the inductive and
+# the conductive ones element by element, each element at the difference
+# of the fluxes or the rates across it (`elementterms`), with their
+# rounding at the fluxes and the rates as given, a junction's through its
+# stiffness at the fluxes its phase is the difference of, so that neither the
+# flux offset of a subnetwork nor the voltage it sits at allows a
+# current within it, whatever weak element ties it to ground, and to the
+# current the state's own tolerance makes through that equation's terms
+# (`equilibriumallowance`), each phase to `atol` of the trajectory
+# (`transientsolve`), so that a state within the trajectory's tolerance
+# of a balanced one is at rest and a current the state carries beyond it
+# is not; a motion to the same tolerance over a step `h`: the rates an
+# equation's inductive terms sum, and those a junction's phase sums,
+# each to the rate its state's own tolerance makes over a step and to
+# `rtol` of itself, and to `rtol` over a step of the flux an inductive
+# term reads or of the phase a junction holds (`heldphases`, a
+# sinusoidal junction's within one period, whose turns no equation
+# reads), so that the rate a solve leaves on a flux it holds balanced,
+# which grows with the flux, is rest and a motion the trajectory
+# resolves in a step, a running junction's at any number of turns, is
+# not. The relative parts of the inductive terms are again element by
+# element, so that neither that offset nor the voltage the subnetwork
+# sits at allows a motion within it, the rates beside them at their
+# rounding and at that of the fluxes over a step, `fluxrounding` of each:
+# a rate which moves a flux by less than its rounding a step is the
+# rest of a flux far from zero, a junction's many turns on. The rate of
+# a scattering block's port current is left out of
+# it: no equation reads it and a solve does not carry it, and that
+# current rests where the block's states and the rates of its nodes do.
+# A block's drift to `rtol` of its two terms and the rounding of its state
+# matrix on its states, whose poles may span decades.
+# Every condition of a batch is checked at once, on the host and on a
+# device, the states where the solve left them: each check is a reduction
+# per condition, of which the host reads one value per condition. The
+# drives are evaluated on the host, as the steps evaluate them. The
+# stability of the linearization (`stationarystable`) is decided once per
+# distinct initial state, from the junctions' phases there: a
+# certification depends on nothing else. Its sparse factorizations, of
+# setup size, run on the host, where they are faster than an analysis on
+# the device; the finite eigenvalues of an active part's pencil, dense, on
+# the device (`pencilmodes`), and their verdicts on the host
+# (`stationarymodes`).
+function transientstationary(sys::TransientSystem, problems::AbstractVector{<:TransientProblem}, @nospecialize(flux),
+        @nospecialize(rate), @nospecialize(waves), @nospecialize(states), t, stop = t; @nospecialize(history = nothing), kwargs...)
     p = sys.problem
-    problems = sol.problems
+    n, nl2, nzs = length(p), 2length(p.lines), blockstates(p)
+    # the arrays of the solve, a column per condition, where the checks
+    # run and of one type each, so that they compile once
+    backend, N = sys.backend, length(problems)
+    held = (a, m) -> isnothing(a) ? backendzeros(backend, Float64, m, N) :
+        backend isa CPU ? hostmatrix(a, m, N) : ondevice(backend, reshape(a, m, N))
+    H = held(nl2 == 0 ? nothing : history, isnothing(history) || nl2 == 0 ? 0 : length(history) ÷ N)
+    return stationarychecks(sys, problems, held(flux, n), held(rate, n), held(waves, nl2), held(states, nzs), H,
+        Float64(t), Float64(stop); kwargs...)
+end
+
+# the checks of `transientstationary` on its arrays
+function stationarychecks(sys::TransientSystem, problems, X::AbstractMatrix, V::AbstractMatrix, W0::AbstractMatrix,
+        Z0::AbstractMatrix, H::AbstractMatrix, t::Float64, stop::Float64; rtol::Float64 = 1e-6, atol::Float64,
+        fluxrounding::Float64 = eps(Float64))
+    p = sys.problem
     backend = sys.backend
     n, N = length(p), length(problems)
-    t = first(sol.times)
     v = Base.Fix1(tobackend, backend)
-    X, V = ondevice(backend, reshape(sol.initialflux, n, N)), ondevice(backend, reshape(sol.initialrate, n, N))
     nd = length(p.drives)
     hostvalues = zeros(nd, N)
     drivevalues!(hostvalues, problems, t)
@@ -1827,7 +1753,6 @@ function devicestationarychecks(sys::TransientSystem, sol::TransientBatchSolutio
     nl2 = 2length(p.lines)
     linemap = nothing
     if nl2 > 0
-        W0 = ondevice(backend, reshape(sol.initialwaves, nl2, N))
         swap = [isodd(k) ? k + 1 : k - 1 for k in 1:nl2]
         linemap = sparse(1:nl2, swap, [2/sqrt(p.lines[(k + 1) ÷ 2].Z) for k in 1:nl2], nl2, nl2)
         lb = backendzeros(backend, Float64, n, N)
@@ -1836,7 +1761,6 @@ function devicestationarychecks(sys::TransientSystem, sol::TransientBatchSolutio
     end
     nzs = blockstates(p)
     if nzs > 0
-        Z0 = ondevice(backend, reshape(sol.initialstates, nzs, N))
         cp = sys.collocation.coupling
         w = modulationweights!(ones(length(cp.terms)), p, cp, t)
         Cz = sum(w[j] .* cp.Cblk[j] for j in eachindex(cp.terms))
@@ -1936,10 +1860,10 @@ function devicestationarychecks(sys::TransientSystem, sol::TransientBatchSolutio
     moving = any(Array(vec(maximum(abs.(work) .- r; dims = 1))) .> 0)
     if nj > 0
         rates = backendzeros(backend, Float64, nj, N)
-        held = heldphases(phi, sys.relations, backend)
+        reading = heldphases(phi, sys.relations, backend)
         stepmul!(phi, sys.RJ, Vm)
         stepmul!(rates, aRJ, still)
-        rates .+= rtol .* abs.(phi) .+ (rtol/sys.h) .* held
+        rates .+= rtol .* abs.(phi) .+ (rtol/sys.h) .* reading
         moving |= any(Array(vec(maximum(abs.(phi) .- rates; dims = 1))) .> 0)
     end
     moving && throw(ArgumentError(
@@ -1950,23 +1874,23 @@ function devicestationarychecks(sys::TransientSystem, sol::TransientBatchSolutio
     stepmul!(work, sys.injection, v(before .- hostvalues))
     exceeds(abs.(work)) && throw(ArgumentError(
         "the noise needs a constant drive before the start of the record, whose stationary state is the circuit's prehistory; start the solve before the drive changes."))
-    if nl2 > 0 && !isnothing(sol.history)
+    if length(H) > 0
         # each line port's arrivals over the columns its stencils read for
         # the times of the record, against the forcing of the initial waves
-        H = ondevice(backend, reshape(sol.history, nl2, :, N))
-        npre = size(H, 2)
+        arrivals = reshape(H, nl2, :, N)
+        npre = size(arrivals, 2)
         inject, tpre, weights = hostsparse(sys.lineinjection), linestart(t, npre, sys.h), zeros(6)
         reads = zeros(nl2, npre)
         for k in 1:nl2
             delay = p.lines[(k + 1) ÷ 2].delay
             lo, _ = linestencil!(weights, t - delay, tpre, sys.h, typemax(Int) ÷ 2)
-            hi, nst = linestencil!(weights, last(sol.times) - delay, tpre, sys.h, typemax(Int) ÷ 2)
+            hi, nst = linestencil!(weights, stop - delay, tpre, sys.h, typemax(Int) ÷ 2)
             reads[k, lo + 1:min(hi + nst, npre)] .= 2/sqrt(p.lines[(k + 1) ÷ 2].Z)
         end
         swap = [isodd(k) ? k + 1 : k - 1 for k in 1:nl2]
         # each line port's largest change of its forcing over the columns
         # it reads, and the currents those inject into each equation
-        change = reshape(maximum(v(reads) .* abs.(H[swap, :, :] .- reshape(W0[swap, :], nl2, 1, N)); dims = 2), nl2, N)
+        change = reshape(maximum(v(reads) .* abs.(arrivals[swap, :, :] .- reshape(W0[swap, :], nl2, 1, N)); dims = 2), nl2, N)
         stepmul!(work, devicesparse(abs.(inject), backend), change)
         exceeds(work) && throw(ArgumentError(
             "the noise needs a classical equilibrium at the start of the record: a transmission line holds a wave in flight, which arrives during the record; start the solve before the drive."))
@@ -2281,7 +2205,7 @@ end
 # a 2 by 2 block one negative eigenvalue where its determinant is
 # negative and two where it is not and its trace is
 function negativeeigenvalues(A::SparseMatrixCSC, shifted::Int; rtol::Float64)
-    S = Matrix((A + transpose(A))/2)
+    S = Matrix{Float64}((A + transpose(A))/2)::Matrix{Float64}
     rows = vec(maximum(abs, S; dims = 2))
     scale = [r > 0 ? 1/sqrt(r) : 1.0 for r in rows]
     S .= scale .* S .* transpose(scale)
@@ -3563,12 +3487,12 @@ end
 # the noise on the forms the entry made of its arguments and on the
 # system in hand, its responses on the `factorization` the caller asked
 # for, within the caller's `memorybudget` (see `noisebudget`); the input
-# plan and the reuse unspecialized, since each is read at the setup and
-# at a tile, not at a step
+# plan, the reuse and the budget unspecialized, since each is read at the
+# setup and at a tile, not at a step
 function noisecore(sol::TransientBatchSolution, measurement::TransientQuantumPlan, ws::Vector{Float64},
         dws::Vector{Float64}, baths::TransientNoiseBaths, method::Symbol, @nospecialize(inputs), commutationrtol::Float64,
         @nospecialize(reuse), sys::TransientSystem, @nospecialize(factorization), offset::Int, bins::Vector{Int},
-        onbins::Bool, memorybudget::Union{Nothing,Int})
+        onbins::Bool, @nospecialize(memorybudget::Union{Nothing,Int}))
     problems = sol.problems
     N = length(problems)
     p = first(problems)
@@ -3577,23 +3501,11 @@ function noisecore(sol::TransientBatchSolution, measurement::TransientQuantumPla
     reference = first(measurement.times)
     np = length(p.portimpedances)
     # the classical equilibrium at the start of every condition, whose
-    # stationary response to the baths is the circuit's prehistory: on
-    # the host from the initial states there, where the stationary setup
-    # reads them, and on a device where they are
-    if backend isa CPU
-        x0s, v0s = hostmatrix(sol.initialflux, length(p), N), hostmatrix(sol.initialrate, length(p), N)
-        w0s = isnothing(sol.initialwaves) ? zeros(2length(p.lines), N) : hostmatrix(sol.initialwaves, 2length(p.lines), N)
-        z0s = isnothing(sol.initialstates) ? zeros(blockstates(p), N) : hostmatrix(sol.initialstates, blockstates(p), N)
-        histories = isempty(p.lines) || isnothing(sol.history) ? nothing : reshape(sol.history, 2length(p.lines), :, N)
-        for j in 1:N
-            transientstationary(sys, view(x0s, :, j), view(v0s, :, j), first(sol.times), problems[j], view(w0s, :, j),
-                view(z0s, :, j); history = isnothing(histories) ? nothing : view(histories, :, :, j), stop = last(sol.times),
-                atol = sol.stats.atol)
-        end
-    else
-        x0s = nothing
-        devicestationarychecks(sys, sol; atol = sol.stats.atol)
-    end
+    # stationary response to the baths is the circuit's prehistory
+    transientstationary(sys, problems, sol.initialflux, sol.initialrate, sol.initialwaves, sol.initialstates, first(sol.times),
+        last(sol.times); history = sol.history, atol = sol.stats.atol)
+    # the initial states where the stationary setup of the host reads them
+    x0s = backend isa CPU ? hostmatrix(sol.initialflux, length(p), N) : nothing
     nb, nf, nt = length(baths), length(ws), length(sol.times)
     m = 2length(measurement.ports)
     stageoffsets = stagetimeoffsets(sol)

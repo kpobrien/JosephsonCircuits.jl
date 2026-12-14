@@ -162,8 +162,17 @@ struct AlgebraicRates{S, W}
     work::W
 end
 
+# whether each row of `A` holds an entry other than zero
+function occupiedrows(A::SparseMatrixCSC)
+    occupied = falses(size(A, 1))
+    for (r, v) in zip(rowvals(A), nonzeros(A))
+        iszero(v) || (occupied[r] = true)
+    end
+    return occupied
+end
+
 function algebraicrates(p::TransientProblem, lineinjection::SparseMatrixCSC, ncolumns::Int, backend)
-    lined = vec(sum(abs, lineinjection; dims = 2)) .> 0
+    lined = occupiedrows(lineinjection)
     D = p.directions[:, [!any(lined[rowvals(p.directions)[nzrange(p.directions, k)]]) for k in axes(p.directions, 2)]]
     scale = [1/norm(view(nonzeros(D), nzrange(D, k))) for k in axes(D, 2)]
     Z = D*Diagonal(scale)
@@ -398,7 +407,7 @@ function startreadingtangent!(w, sol, readforced)
     isnothing(readforced) || (g .-= hostsparse(sys.lineinjection)*readforced)
     cp = w.perturbation
     if !isnothing(cp) && cp.states && !isnothing(pr.bordered)
-        g .+= reshape(cp.forcing.hdC*readingacceleration(sys, sol, N), n, ndir*N)
+        g .+= hostmatrix(cp.forcing.hdC*readingacceleration(sys, sol, N), n, ndir*N)
     end
     delta = pr.start.map*(pr.start.rows*g)
     dx = Array(w.dx)

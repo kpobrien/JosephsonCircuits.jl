@@ -420,20 +420,6 @@ function assemblenodal!(nzval::Vector, seen::Vector{Bool},
     return nzval
 end
 
-"""
-    assemblenodal(::Type{T}, plan::NodalStampPlan, values, Nmodes)
-
-The nodal matrix of `values`, repeated along the diagonal for `Nmodes`.
-"""
-function assemblenodal(::Type{T}, plan::NodalStampPlan, values,
-        Nmodes::Integer) where {T}
-    nzval = Vector{T}(undef, length(plan.rowval))
-    assemblenodal!(nzval, Vector{Bool}(undef, length(plan.rowval)), plan,
-        values)
-    A = SparseMatrixCSC(plan.n, plan.n, plan.colptr, plan.rowval, nzval)
-    return Nmodes == 1 ? A : diagrepeat(A, Nmodes)
-end
-
 # === branch stamp plans ===
 
 """
@@ -516,20 +502,6 @@ function assemblebranch!(nzval::Vector, seen, plan::BranchStampPlan,
         seen[d] = true
     end
     return nzval
-end
-
-"""
-    assemblebranch(::Type{T}, plan::BranchStampPlan, values, combine, Nmodes)
-
-The branch vector of `values`, repeated along the diagonal for `Nmodes`.
-"""
-function assemblebranch(::Type{T}, plan::BranchStampPlan, values,
-        combine::F, Nmodes::Integer) where {T,F}
-    nzval = Vector{T}(undef, length(plan.nzind))
-    seen = isnothing(combine) ? nothing : Vector{Bool}(undef, length(plan.nzind))
-    assemblebranch!(nzval, seen, plan, values, combine)
-    v = SparseVector(plan.n, plan.nzind, nzval)
-    return Nmodes == 1 ? v : diagrepeat(v, Nmodes)
 end
 
 # === inverse nodal inductance ===

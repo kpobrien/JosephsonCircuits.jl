@@ -180,7 +180,7 @@ becomes quadratic over a large sensitivity set.
 function componentlookups(psc::CompiledCircuit, Ljb)
     return (
         coupled = Set(i for (_, i1, i2) in psc.couplings for i in (i1, i2)),
-        junctionordinal = Dict(b => j for (j, b) in enumerate(Ljb.nzind)))
+        junctionordinal = Dict{Int,Int}(zip(Ljb.nzind::Vector{Int}, 1:nnz(Ljb))))
 end
 
 """
@@ -534,6 +534,9 @@ function calcnodefluxsensitivity(op::HBOperatingPoint, dFr::AbstractMatrix;
     return dx
 end
 
+# the nodes of branch `b` by the `(node, sign)` pairs of every branch
+supportnodes(support, b) = Int[node for (node, _) in support[b]]
+
 # The junctions of `js` in groups of which no two share a node, `nodes(j)`
 # giving the nodes of junction `j`, greedily: a junction joins the first
 # group none of whose junctions meets it. A junction's contribution to the
@@ -573,7 +576,7 @@ function josephsonterms(sys, js, Nmodes)
     terms = Dict{Int,Vector{Tuple{Int,Complex{Float64}}}}()
     isempty(js) && return terms
     support = branchnodesandsigns(sys.Rbnm, Nmodes, size(sys.Rbnm, 1) ÷ Nmodes)
-    nodes(j) = (node for (node, _) in support[sys.Ljb.nzind[j]])
+    nodes(j) = supportnodes(support, sys.Ljb.nzind[j])
     groups = nodedisjointgroups(js, nodes)
     _ensuresin!(sys)
     applyfft!(sys.phimatrix, sys.sintd, sys.rfftplan)
@@ -589,8 +592,10 @@ function josephsonterms(sys, js, Nmodes)
         applybackwardterm!(out, sys.nonlineartermplan, sys.phimatrix, sys.x;
             addlinearterm = false)
         for j in group
-            terms[j] = [(r, out[r]) for n in nodes(j)
-                for r in (n-1)*Nmodes+1:n*Nmodes]
+            at = terms[j] = Tuple{Int,Complex{Float64}}[]
+            for n in nodes(j), r in (n-1)*Nmodes+1:n*Nmodes
+                push!(at, (r, out[r]))
+            end
         end
     end
     return terms

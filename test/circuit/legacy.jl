@@ -1,6 +1,7 @@
 using JosephsonCircuits
 using LinearAlgebra
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # Tests of the deprecated input format, the tuple netlist, and of the
 # deprecated entry points, kept together so the compatibility surface is
@@ -33,9 +34,9 @@ samematrices(a, b) = a.Cnm == b.Cnm && a.Gnm == b.Gnm &&
         nl = @test_logs (:warn,) hbnlsolve(wp, (4,), sources, netlist; keyedarrays = false)
         @test isapprox(nl.nodeflux, hbnlsolve(wp, (4,), sources, typed; keyedarrays = false).nodeflux; rtol = 1e-10)
         hb = @test_logs (:warn,) hbsolve(ws, wp, sources, (2,), (4,), netlist; keyedarrays = false)
-        @test isapprox(hb.linearized.S, hbsolve(ws, wp, sources, (2,), (4,), typed; keyedarrays = false).linearized.S; rtol = 1e-10)
+        @test flatapprox(hb.linearized.S, hbsolve(ws, wp, sources, (2,), (4,), typed; keyedarrays = false).linearized.S; rtol = 1e-10)
         lin = @test_logs (:warn,) hblinsolve(ws, netlist; keyedarrays = false)
-        @test isapprox(lin.S, hblinsolve(ws, typed; keyedarrays = false).S; rtol = 1e-10)
+        @test flatapprox(lin.S, hblinsolve(ws, typed; keyedarrays = false).S; rtol = 1e-10)
         @test samematrices(@test_logs((:warn,), numericmatrices(netlist, Dict())),
             numericmatrices(typed, Dict()))
         @test samematrices(@test_logs((:warn,), symbolicmatrices(netlist)),
@@ -70,13 +71,13 @@ samematrices(a, b) = a.Cnm == b.Cnm && a.Gnm == b.Gnm &&
         sources = [(mode=(1,), port=1, current=0.00565e-6)]
         solve(n; kw...) = @deprecated hbsolve(ws, wp, sources, (2,), (4,), n;
             keyedarrays = false, kw...)
-        @test isapprox(solve(named; sorting = :name).linearized.S,
+        @test flatapprox(solve(named; sorting = :name).linearized.S,
             solve(numbered).linearized.S; rtol = 1e-10)
         @test isapprox((@deprecated hbnlsolve(wp, (4,), sources, named;
             sorting = :name, keyedarrays = false)).S,
             (@deprecated hbnlsolve(wp, (4,), sources, numbered;
             keyedarrays = false)).S; rtol = 1e-10)
-        @test isapprox((@deprecated hblinsolve(ws, named; sorting = :name,
+        @test flatapprox((@deprecated hblinsolve(ws, named; sorting = :name,
             keyedarrays = false)).S, (@deprecated hblinsolve(ws, numbered;
             keyedarrays = false)).S; rtol = 1e-10)
         @test samematrices(@deprecated(numericmatrices(named, Dict(); sorting = :name)),
@@ -340,7 +341,7 @@ end
         sources = [(mode=(1,),port=1,current=Ip)]
         ref = hbsolve(ws, wp, sources, (2,), (2,), circuit, circuitdefs;
             keyedarrays = false)
-        same(sol) = isapprox(Array(sol.linearized.S), ref.linearized.S;
+        same(sol) = flatapprox(Array(sol.linearized.S), ref.linearized.S;
             rtol = 1e-10) && isapprox(Array(sol.nonlinear.nodeflux),
             ref.nonlinear.nodeflux; rtol = 1e-10)
 
@@ -478,7 +479,7 @@ end
         init = JosephsonCircuits.solveS_initialize(networks, connections)
         new = copy(JosephsonCircuits.solveS!(init...)[1])
         old = @test_logs (:warn,) JosephsonCircuits.solveS!(init[1:end-1]...)
-        @test old[1] ≈ new
+        @test flatapprox(old[1], new)
     end
 
     @testset "spice_hb_load reads a Xyce harmonic balance output" begin

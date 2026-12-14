@@ -322,9 +322,9 @@ isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircui
                         offset] += Q[stored]
                 end
                 mul!(alpha, fftplan, W)
-                alpha ./= prod(tdims)
-                @test isapprox(sum(P .* fd) + sum(Q .* conj.(fd)),
-                    sum(alpha .* td), rtol = 1e-12)
+                rmul!(alpha, 1/prod(tdims))
+                @test isapprox(sum(flat(P) .* flat(fd)) + sum(flat(Q) .* conj.(flat(fd))),
+                    sum(flat(alpha) .* flat(td)), rtol = 1e-12)
             end
         end
     end

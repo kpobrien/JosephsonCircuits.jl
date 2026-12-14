@@ -18,9 +18,8 @@
 The structured plan of a device sweep's matrix and what it is made again
 from, on the host: the matrix's block partition `input`, mode `layout`,
 the candidate blocks `original` (`true` for a mode diagonal one), the
-blocks eliminated first, `leading`, the pivots in their coupled groups
-of the promoted currents which are not, `coupled`, by which the matching
-judges their diagonal blocks too, the matching of the row blocks,
+pivots in their coupled groups of the promoted currents, `coupled`, by
+which the matching judges their diagonal blocks too, the matching of the row blocks,
 `roworder`, whether it has been made (`matched`), the blocks delayed to
 the end of the order, `delayed`, the sparsity `pattern` of the matrix,
 its factorization, and the plan and its schedule. The plan of the
@@ -29,14 +28,13 @@ the values of the first system of the sweep's first batch
 ([`matchsweep!`](@ref)) and the blocks whose pivots that batch replaced
 ([`delaysweep!`](@ref)) make it again, and a sweep which takes this one
 over keeps them. A system factorized again with its own matching
-(`structuredmatched`) takes the partition, the pattern and the leading
-and delayed blocks.
+(`structuredmatched`) takes the partition, the pattern and the delayed
+blocks.
 """
 mutable struct SweepStructure{P<:StructuredLU.BlockPartition,L<:StructuredLU.ModeBlocks,F}
     const input::P
     const layout::L
     const original::Dict{Tuple{Int,Int},Bool}
-    const leading::Vector{Int}
     const coupled::Dict{Int,Float64}
     const roworder::Vector{Int}
     matched::Bool
@@ -50,19 +48,17 @@ end
 # The structured plan of a sweep's matrix, `lsys.Asparse`, for a
 # structured factorization `f`, from its pattern, in the identity matching,
 # the matching of a factorization with one left to `matchsweep!`; `nothing`
-# for any other factorization, which is cuDSS's. The leading blocks are
-# admitted by the first entries of the matrix's blocks, as the pump solve
-# admits them from its linear blocks (`admitleading`).
+# for any other factorization, which is cuDSS's.
 function sweepstructure(lsys::HBLinearizedSystem, f::StructuredFactorization)
     A = lsys.Asparse
     input, layout = StructuredLU.matrixpartition(A, f)
     original = StructuredLU.blockpattern(A, input, layout)
-    leading, coupled = StructuredLU.leadingblocks(A, input, original, f)
+    coupled = StructuredLU.coupledblocks(A, input, original, f)
     roworder = collect(1:StructuredLU.blockcount(input))
-    plan = StructuredLU.symbolic(original, input, layout, f.m, f; roworder, leading)
+    plan = StructuredLU.symbolic(original, input, layout, f.m, f; roworder)
     pattern = SparseMatrixCSC(size(A)..., copy(SparseArrays.getcolptr(A)), copy(rowvals(A)),
         zeros(Bool, nnz(A)))
-    return SweepStructure(input, layout, original, leading, coupled, roworder, !f.matching, Int[],
+    return SweepStructure(input, layout, original, coupled, roworder, !f.matching, Int[],
         pattern, f, plan, StructuredLU.sweepschedule(pattern, input, layout, plan))
 end
 sweepstructure(lsys::HBLinearizedSystem, f) = nothing
@@ -129,11 +125,10 @@ const SWEEPRECOVERYSTEPS = 2
 
 # The plan of one system of a sweep with the matching `roworder` of its own
 # values (`systemmatching`) and the blocks `delayed` at the end of the
-# order: of the sweep's pattern, with its leading blocks, symbolic.
+# order: of the sweep's pattern, symbolic.
 function matchedplan(st::SweepStructure, roworder, delayed)
     f = st.factorization
-    return StructuredLU.symbolic(st.original, st.input, st.layout, f.m, f; roworder,
-        st.leading, delayed)
+    return StructuredLU.symbolic(st.original, st.input, st.layout, f.m, f; roworder, delayed)
 end
 # the structured factors of one system of a sweep, whose values `nzval`
 # hold, on the schedule of its plan `plan` (`matchedplan`): a batch of
@@ -182,14 +177,13 @@ function devicematching(b, st::SweepStructure, nzval, k::Integer = 1;
         sweeprowmax!(backend, 256)(rowmax, nzval, b.equil.order, b.equil.segptr, k; ndrange = n)
         quality(pairs) = sweepqualities(st, nzval, k, rowmax, starts, pairs, backend; scratchbytes)
         known = quality(StructuredLU.diagonalcandidates(st.original, N))
-        if !StructuredLU.diagonaladequate(known, N, sqrt(eps(Float64)), st.coupled)
+        if !StructuredLU.diagonaladequate(known, N, sqrt(eps(Float64)); st.coupled)
             merge!(known, quality(filter(((a, c),) -> StructuredLU.blockwidth(st.input, a) ==
                 StructuredLU.blockwidth(st.input, c), StructuredLU.othercandidates(st.original, known))))
         end
         good = (a, c) -> known[(a, c)]
-        roworder = StructuredLU.matchblocks(good, st.original, st.input, eltype(nzval); st.leading,
-            st.coupled)
-        rematch() = StructuredLU.matchblocks(good, st.original, st.input, eltype(nzval); st.leading)
+        roworder = StructuredLU.matchblocks(good, st.original, st.input, eltype(nzval); st.coupled)
+        rematch() = StructuredLU.matchblocks(good, st.original, st.input, eltype(nzval))
         order(ro) = matchedplan(st, ro, st.delayed).nodeorder
         return StructuredLU.coupledmoves(firstentries(b, nzval, k, st.input), roworder, rematch,
             order, st.original, st.coupled, eltype(nzval))
@@ -381,8 +375,7 @@ function matchsweep!(ds, S::StructuredSweep)
     roworder = devicematching(ds.batch, st, ds.batch.nzval)
     roworder == st.roworder && return S
     f = st.factorization
-    next = StructuredLU.symbolic(st.original, st.input, st.layout, f.m, f; roworder, st.leading,
-        st.delayed)
+    next = StructuredLU.symbolic(st.original, st.input, st.layout, f.m, f; roworder, st.delayed)
     S, replanned = replansweep!(ds, S, next)
     replanned && copyto!(st.roworder, roworder)
     return S
@@ -419,8 +412,8 @@ row ([`SWEEPPIVOTEPS`](@ref StructuredLU.SWEEPPIVOTEPS)), those of the
 first level of the plan where any was (`sweepfailedsteps`), name their
 blocks, and the plan is made
 again with the union of those blocks delayed to the end of the order, a
-symbolic plan of the sweep's pattern, matching and leading blocks, with
-no matrix values read. The batch's factors are rebuilt on the new
+symbolic plan of the sweep's pattern and matching, with no matrix values
+read. The batch's factors are rebuilt on the new
 schedule, of the same batch, the old ones given back, and the batch
 factorized again, at most [`DELAYROUNDS`](@ref
 StructuredLU.DELAYROUNDS) times; the later batches of the sweep, and the
@@ -438,8 +431,7 @@ function delaysweep!(ds, S::StructuredSweep, count::Integer; rounds::Integer = S
         blocks = unique!(st.plan.nodeorder[sweepfailedsteps(S.factors, st.plan.levels, count)])
         delayed = vcat(filter(x -> !(x in blocks), st.delayed), blocks)
         (isempty(blocks) || delayed == st.delayed) && break
-        next = StructuredLU.symbolic(st.original, st.input, st.layout, f.m, f; st.roworder,
-            st.leading, delayed)
+        next = StructuredLU.symbolic(st.original, st.input, st.layout, f.m, f; st.roworder, delayed)
         S, replanned = replansweep!(ds, S, next)
         replanned || break
         copyto!(resize!(st.delayed, length(delayed)), delayed)
@@ -507,7 +499,7 @@ function sweepresidual!(S::StructuredSweep, X, B; transposed::Bool = false)
     n, nrhs, nb = size(X)
     ptr, entry, unknown = transposed ? (S.segptr, S.order, S.colof) :
         (S.rowptr, Base.OneTo(length(S.colind)), S.colind)
-    sweepresidualkernel!(KernelAbstractions.get_backend(X), BACKWARDERRORTHREADS)(S.R,
+    launch(sweepresidualkernel!(KernelAbstractions.get_backend(X), BACKWARDERRORTHREADS), S.R,
         S.nzval, ptr, entry, unknown, X, B, n, nrhs;
         ndrange = n*cld(nrhs, BACKWARDERRORCHUNK)*nb)
     return S.R

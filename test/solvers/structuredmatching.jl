@@ -1,4 +1,5 @@
 using Test, LinearAlgebra, SparseArrays, Random
+isdefined(Main, :referencesolve) || include(joinpath(@__DIR__, "..", "referenceroutines.jl"))
 import JosephsonCircuits as JC
 const SB = JC.StructuredLU
 
@@ -73,7 +74,7 @@ end
     G = JC.factorize(structured(1; matching = false, order = [1, 2]), A)
     @test G.symbolic.rowperm === G.symbolic.perm && G.fallback isa SB.Factors
     @test G.fallback.symbolic.rowperm == G.fallback.symbolic.perm == [2, 1]
-    @test solved(G, identity, [1.0, 2.0]) ≈ A\[1.0, 2.0]
+    @test solved(G, identity, [1.0, 2.0]) ≈ referencesolve(A, [1.0, 2.0])
 end
 
 @testset "the matching's weaker retry" begin
@@ -316,7 +317,7 @@ function densepivots(entry, members, original)
     end
     return pivots
 end
-pivotbytes(entry, members, original) = @allocated SB.leadingpivots(entry, members, original)
+pivotbytes(entry, members, original) = @allocated SB.groupedpivots(entry, members, original)
 
 @testset "the pivots of a coupled group cost what their elimination fills" begin
     # the pivots of a line of coupled pairs, short of perfect coupling and
@@ -325,14 +326,14 @@ pivotbytes(entry, members, original) = @allocated SB.leadingpivots(entry, member
     for k in (1 - 1e-9, 1.0), shuffled in (false, true)
         entry, original = coupledline(6, k)
         members = shuffled ? shuffle(MersenneTwister(5), 1:18) : collect(1:18)
-        @test SB.leadingpivots(entry, members, original) ==
+        @test SB.groupedpivots(entry, members, original) ==
             densepivots(entry, members, original)
     end
     # an infinite entry of the first pair's current to the next node: that
     # node's pivot is not finite, so it and every pivot after it are zero
     entry, original = coupledline(4, 1 - 1e-9)
     infinite(a, b) = (a, b) == (2, 4) ? Inf : entry(a, b)
-    pivots = SB.leadingpivots(infinite, 1:12, original)
+    pivots = SB.groupedpivots(infinite, 1:12, original)
     reference = densepivots(entry, 1:12, original)
     @test all(c -> pivots[c] == reference[c] > 0, 1:3) && all(c -> iszero(pivots[c]), 4:12)
     # finite entries whose fill (2, 3) overflows: the elimination never
@@ -340,7 +341,7 @@ pivotbytes(entry, members, original) = @allocated SB.leadingpivots(entry, member
     # every pivot is the exact 1
     v = 1e200
     M = [1.0 0 v; v 1 0; 0 0 1]
-    pivots = SB.leadingpivots((a, b) -> M[a, b], 1:3,
+    pivots = SB.groupedpivots((a, b) -> M[a, b], 1:3,
         Dict((a, b) => true for a in 1:3, b in 1:3 if !iszero(M[a, b])))
     @test [pivots[c] for c in 1:3] == [1.0, 1.0, 1.0]
     # the elimination of the line in the plan's order allocates in

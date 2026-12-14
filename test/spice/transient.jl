@@ -48,14 +48,14 @@ using XicTools_jll
         @test_throws ArgumentError run(saveevery = 3)
         # a constant scattering block steps natively but has no SPICE
         # element
-        blocked = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+        blocked = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
             (:att, 1, 2, ScatteringParameters([0.0 0.5; 0.5 0.0]; zref = 50.0)),
             (:r1, 2, 0, Resistor(50.0)), (:c1, 2, 0, Capacitor(1e-15))])
         pb = transientproblem(blocked)
         @test_throws ArgumentError transientsolve(pb, (0.0, 1e-9);
             dt = 1e-12, method = WRspice())
         # a current phase relation beyond the sinusoidal one
-        bent = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+        bent = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
             (:c1, 1, 2, Capacitor(100e-15)),
             (:lj, 2, 0, NonlinearInductor(1000e-12,
                 PolynomialCPR([1.0, 0.0, -1/6, 0.0, 1/120]))),
@@ -117,7 +117,7 @@ using XicTools_jll
         @test !occursin("isrcc", inputn)
         # a net named as an integer past the node count: the phase node is
         # numbered past it, and the run keeps both traces
-        skipping = Circuit([("P1", "1", "0", Port(1; Z0 = 50.0)), ("C1", "1", "2", Capacitor(100e-15)), ("Lj1", "2", "0", JosephsonJunction(1000e-12)),
+        skipping = Circuit(Any[("P1", "1", "0", Port(1; Z0 = 50.0)), ("C1", "1", "2", Capacitor(100e-15)), ("Lj1", "2", "0", JosephsonJunction(1000e-12)),
             ("C2", "2", "0", Capacitor(1000e-15)), ("C3", "2", "4", Capacitor(10e-15)),
             ("R2", "4", "0", Resistor(1e4))])
         pskip = transientproblem(skipping)
@@ -145,7 +145,7 @@ using XicTools_jll
     end
 
     @testset "a transmission line is the lossless line element" begin
-        lined = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+        lined = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
             (:line, 1, 2, TransmissionLine(30.0, 0.1e-9*3e8; vp = 3e8)),
             (:r1, 2, 0, Resistor(30.0)), (:c1, 2, 0, Capacitor(1e-15))])
         n = JosephsonCircuits.exportnetlist(lined, Dict())
@@ -163,7 +163,7 @@ using XicTools_jll
         # without the jj model there are no instances to name
         @test isempty(JosephsonCircuits.exportnetlist(circuit; jj = false).junctions)
         # an infinite resistance is an open and writes no line
-        open = Circuit([("P1", "1", "0", Port(1; Z0 = 50.0)), ("C1", "1", "2", Capacitor(100e-15)), ("Lj1", "2", "0", JosephsonJunction(1000e-12)),
+        open = Circuit(Any[("P1", "1", "0", Port(1; Z0 = 50.0)), ("C1", "1", "2", Capacitor(100e-15)), ("Lj1", "2", "0", JosephsonJunction(1000e-12)),
             ("C2", "2", "0", Capacitor(1000e-15)), ("R2", "2", "0", Resistor(Inf))])
         @test !occursin("R2", JosephsonCircuits.exportnetlist(open, Dict()).netlist)
     end

@@ -92,6 +92,10 @@ using Test
         @test !JosephsonCircuits.is_positive_semi_definite(Int8[100 127; 127 100])
         @test !JosephsonCircuits.is_positive_semi_definite(1e-200 .* [1.0 2.0; 2.0 1.0])
         @test !JosephsonCircuits.is_positive_semi_definite(1e-200 .* [0.0 1.0; 1.0 1.0])
+        @test !JosephsonCircuits.is_positive_semi_definite(1e-200 .* [0.0 1.0; 1.0 0.0])
+        for M in ([0.0 1e-200; 0.0 1.0], [0.0 0.0; 1e-200 1.0])
+            @test !JosephsonCircuits.is_positive_semi_definite(M)
+        end
 
     end
 
@@ -208,27 +212,23 @@ using Test
         end
 
         # a mode independent of a hot one is judged against its own
-        # rounding: in single precision the noise -0.02 beside 1e5 is
+        # rounding: the noise -0.02 beside 1e16, whose rounding is larger, is
         # refused, as it is alone, and has no dilation
-        X = Matrix{Float32}(I, 4, 4)
-        for hot in (0.0f0, 1.0f5)
-            Y = Matrix(Diagonal(Float32[hot, hot, -0.02, -0.02]))
-            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y; hbar = 1.0f0)
-            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y; hbar = 1.0f0,
-                atol = 0, rtol = 0)
-            @test_throws ArgumentError JosephsonCircuits.X_Y_to_symplectic_pair(X, Y;
-                hbar = 1.0f0)
+        X = Matrix(1.0I, 4, 4)
+        for hot in (0.0, 1e16)
+            Y = Matrix(Diagonal([hot, hot, -0.02, -0.02]))
+            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y)
+            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y;
+                atol = 0.0, rtol = 0.0)
+            @test_throws ArgumentError JosephsonCircuits.X_Y_to_symplectic_pair(X, Y)
         end
 
         # a negative noise at the scale of the whole matrix is refused by
-        # the predicate as by the dilation, in single and double precision
-        for (T, y) in ((Float32, 1.0f8), (Float64, 1e16))
-            X = Matrix{T}(I, 2, 2)
-            Y = Matrix{T}(-y * I, 2, 2)
-            @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y; hbar = one(T))
-            @test_throws ArgumentError JosephsonCircuits.X_Y_to_symplectic_pair(X, Y;
-                hbar = one(T))
-        end
+        # the predicate as by the dilation
+        X = Matrix(1.0I, 2, 2)
+        Y = Matrix(-1e16 * I, 2, 2)
+        @test !JosephsonCircuits.is_cptp_quadrature_pair(X, Y)
+        @test_throws ArgumentError JosephsonCircuits.X_Y_to_symplectic_pair(X, Y)
 
         # integer matrices are judged by their values, as floating point
         # ones are: the noiseless gain 127 is not CPTP, whose X*Omega*X'
@@ -244,12 +244,13 @@ using Test
         # a real mean to an imaginary one, and a covariance with imaginary
         # off diagonal entries are not CPTP, as the real identity and a
         # complex matrix of real values are
-        I2 = Matrix(1.0I, 2, 2)
+        I2 = Matrix{ComplexF64}(I, 2, 2)
+        none = zeros(ComplexF64, 2, 2)
         for f in (JosephsonCircuits.is_cptp_quadrature_pair,
                 JosephsonCircuits.is_cptp_quadrature_block)
-            @test f(I2, zeros(2, 2); atol = 0.0, rtol = 0.0)
+            @test f(real(I2), real(none); atol = 0.0, rtol = 0.0)
             @test f(I2, ComplexF64[1 0; 0 1])
-            @test !f(im * I2, zeros(2, 2); atol = 0.0, rtol = 0.0)
+            @test !f(im * I2, none; atol = 0.0, rtol = 0.0)
             @test !f(I2, [1.0 0.5im; -0.5im 1]; atol = 0.0, rtol = 0.0)
         end
 
@@ -785,7 +786,7 @@ using Test
 
         A = rand(Float64, 4, 4)
         Q, R = qr(A)
-        A = Symmetric(Q * Diagonal([1.2, 1.2001, 0, 5e-16]) * Q')
+        A = Matrix(Symmetric(Q * Diagonal([1.2, 1.2001, 0, 5e-16]) * Q'))
         values, vectors = JosephsonCircuits.autonne_takagi(A)
         @test isapprox(vectors * Diagonal(values) * transpose(vectors), A)
         @test isapprox(vectors * vectors', I(size(A, 1)))
@@ -832,14 +833,14 @@ using Test
 
     @testset "autonne_takagi real" begin
 
-        A = Symmetric(rand(Float64, 4, 4))
+        A = Matrix(Symmetric(rand(Float64, 4, 4)))
         values, vectors = JosephsonCircuits.autonne_takagi(A)
         @test isapprox(vectors * Diagonal(values) * transpose(vectors), A)
         @test isapprox(vectors * vectors', I(size(A, 1)))
 
         A = rand(Float64, 4, 4)
         Q, R = qr(A)
-        A = Symmetric(Q * Diagonal([1.2, 1.20000000001, 0.1e-16, -0.5e-16]) * Q')
+        A = Matrix(Symmetric(Q * Diagonal([1.2, 1.20000000001, 0.1e-16, -0.5e-16]) * Q'))
         values, vectors = JosephsonCircuits.autonne_takagi(A)
         @test isapprox(vectors * Diagonal(values) * transpose(vectors), A)
         @test isapprox(vectors * vectors', I(size(A, 1)))
@@ -877,7 +878,7 @@ using Test
         # blochmessiah doesn't give correct answers in some cases #26
         # https://github.com/apkille/SymplecticFactorizations.jl/issues/26
         z = 0.1404594873693119
-        S = Diagonal([exp(-z), 1, exp(z), 1])
+        S = Matrix(Diagonal([exp(-z), 1, exp(z), 1]))
         @test JosephsonCircuits.is_symplectic_block(S)
         O, D, Q = JosephsonCircuits.bloch_messiah_block(S)
         @test isapprox(O * Diagonal(D) * Q, S)

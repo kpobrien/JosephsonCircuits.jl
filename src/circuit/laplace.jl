@@ -47,7 +47,8 @@ end
 # A component value with a Laplace continuation: a real number, or a
 # frequency dependent value whose function is a `LaplaceResponse`. A
 # function of the frequency alone has none.
-poleanalytic(x::Number) = isreal(x)
+poleanalytic(x::Real) = true
+poleanalytic(x::Complex) = imag(x) == 0
 poleanalytic(x::FrequencyDependent) = x.f isa LaplaceResponse
 poleanalytic(x) = false
 

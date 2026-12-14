@@ -1,4 +1,5 @@
 isdefined(Main, :testjpacircuit) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
+isdefined(Main, :referencesolve) || include(joinpath(@__DIR__, "..", "referenceroutines.jl"))
 using JosephsonCircuits
 using JosephsonCircuits: FullJacobian
 using LinearAlgebra
@@ -430,7 +431,7 @@ end
         for k in 1:60
             norm(F) <= 1e-13*max(r0,1) && return (u, true)
             JC.hbjacobian!(Jm, prob, u)
-            u .-= Jm \ F
+            u .-= referencesolve(Jm, F)
             JC.hbresidual!(F, prob, u)
         end
         return (u, norm(F) <= 1e-13*max(r0,1))
@@ -472,7 +473,7 @@ end
         u = copy(u0); F = similar(u); J = copy(prob.jacobian)
         for _ in 1:2
             JC.hbresidual!(F, prob, u); JC.hbjacobian!(J, prob, u)
-            u .-= J \ F
+            u .-= referencesolve(J, F)
         end
         return (u, true)
     end
@@ -491,7 +492,7 @@ end
             JC.hbresidual!(F, prob, u)
             norm(F) < 1e-12 && break
             JC.hbjacobian!(J, prob, u)
-            u .-= J \ F
+            u .-= referencesolve(J, F)
         end
         return (u, true)
     end
@@ -515,7 +516,7 @@ end
         for _ in 1:60
             norm(F) <= prob.atol && return (u, true)
             JC.hbjacobian!(J, prob, u)
-            u .-= J \ F
+            u .-= referencesolve(J, F)
             JC.hbresidual!(F, prob, u)
         end
         return (u, false)
@@ -636,7 +637,7 @@ end
             for k in 1:60
                 norm(F) <= 1e-13*max(r0,1) && return (u, true)
                 JC.hbjacobian!(Jm, p, u)
-                u .-= Jm \ F
+                u .-= referencesolve(Jm, F)
                 JC.hbresidual!(F, p, u)
             end
             return (u, norm(F) <= 1e-13*max(r0,1))

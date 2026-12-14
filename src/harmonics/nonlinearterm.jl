@@ -425,7 +425,7 @@ function plannonlinearterm(Rbnm::SparseMatrixCSC, Ljb::SparseVector, Lscale,
 
     NJJ = length(Ljb.nzval)
     Nmodes = length(freqindexmap)
-    Nmatrix = prod(size(phimatrix)[1:end-1])
+    Nmatrix = transformlength(phimatrix)
     nc = layout.dim
     nslots = length(phimatrix)
     # 32 bit indices whenever the ranges permit, halving the memory traffic
@@ -828,12 +828,12 @@ function refreshvalues!(plan::NonlinearTermPlan{Ti,T}, maps::ValueMaps,
             maps.bjunc, maps.bsgn)
         return plan
     end
-    refreshrealkernel!(backend, 64)(kcoef, maps.knz, maps.kmap,
+    launch(refreshrealkernel!(backend, 64), kcoef, maps.knz, maps.kmap,
         maps.kre, maps.kim; ndrange = length(kcoef))
-    refreshcomplexkernel!(backend, 64)(ccoef, maps.knz, maps.cmap;
+    launch(refreshcomplexkernel!(backend, 64), ccoef, maps.knz, maps.cmap;
         ndrange = length(ccoef))
     if !isempty(bcoef)
-        refreshjosephsonkernel!(backend, 64)(bcoef, lmolj, maps.bjunc,
+        launch(refreshjosephsonkernel!(backend, 64), bcoef, lmolj, maps.bjunc,
             maps.bsgn; ndrange = length(bcoef))
     end
     KernelAbstractions.synchronize(backend)

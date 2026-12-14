@@ -450,7 +450,7 @@ function hblinsolve(w::Vector{Float64}, psc::CompiledCircuit,
         nodeindices, componenttypes, Nbranches,
         coupledbranches, Nauxmna, Nnodalmna, ports, portnumbers, vvn,
         modes, bnm, channels, ssys, lsys, factorization,
-        pumpfactorization, ondevice) = s
+        pumpfactorization) = s
     sensitivity, sensitivitynames, sensitivityindices =
         linearizedsensitivity(; psc, nonlinear, sensitivityresidual,
             sensitivitynames = String[String(n) for n in sensitivitynames],
@@ -490,7 +490,7 @@ function hblinsolve(w::Vector{Float64}, psc::CompiledCircuit,
     outputarrays, refinement = Base.invokelatest(linearizedsweep!; w,
         backend, nbatches, Ncomponents, Nsignalmodes, wpumpmodes, Nnodes,
         nodeindices, componenttypes, ports, bnm, channels, lsys, sensitivity,
-        ondevice, requests, reuse, factorization)
+        requests, reuse, factorization)
 
     return linearizedoutputs(; psc, outputarrays, w, keyedarrays,
         sensitivitylabels, Nsignalmodes, Nnodes, nodeindices,
@@ -552,9 +552,11 @@ end
 # normalization or nonzero-signal-frequency assumption belongs here.
 function linearizedmodulation(psc::CompiledCircuit, signalnm::CircuitMatrices,
         signalfreq::Frequencies, nonlinear)
+    ntones = length(signalfreq.Nw)
     if isnothing(nonlinear)
 
-        allpumpfreq = calcfreqsrdft((0,))
+        # no modulation, in as many tones as the signal modes have
+        allpumpfreq = calcfreqsrdft(ntuple(zero, ntones))
         Amatrixindices = hbmatindices(allpumpfreq,
             ModeDifferences(signalfreq.modes))
         Nwtuple = NTuple{length(allpumpfreq.Nw)+1,Int}((allpumpfreq.Nw..., length(signalnm.Ljb.nzval)))
@@ -624,7 +626,7 @@ function linearizedmodulation(psc::CompiledCircuit, signalnm::CircuitMatrices,
 
     # `wpumpmodes` is captured below; bind it to a concrete type
     wpumpmodes::Vector{Float64} = if isnothing(nonlinear)
-        calcmodefreqs((0.0,),signalfreq.modes)
+        calcmodefreqs(ntuple(_ -> 0.0, ntones), signalfreq.modes)
     else
         calcmodefreqs(nonlinear.w,signalfreq.modes)
     end
@@ -662,24 +664,24 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
         linearizedmodulation(psc, signalnm, signalfreq, nonlinear)
 
     # the fields of the nonlinear solution are untyped, so make the pump
-    # frequencies a concrete tuple: everything below is per (frequency,
-    # mode) and would box every value otherwise
-    let wpumptuple = isnothing(nonlinear) ? (0.0,) :
-            map(x -> Float64(real(x)), nonlinear.w)
+    # frequencies a vector: everything below is per (frequency, mode) and
+    # would box every value otherwise
+    let wpump = isnothing(nonlinear) ? [0.0] :
+            Float64[real(x) for x in nonlinear.w]
         # the magnitudes of the pump terms of each mode do not depend on the
         # signal frequency, so their sum is precomputed per mode and only
         # abs(wi) joins per frequency
-        all(isfinite, wpumptuple) || throw(ArgumentError("Every pump frequency must be finite."))
-        modescales = Float64[sum(j -> abs(mode[j]*wpumptuple[j]),
-            eachindex(wpumptuple)) for mode in signalfreq.modes]
-        nterms = 1 + length(wpumptuple)
+        all(isfinite, wpump) || throw(ArgumentError("Every pump frequency must be finite."))
+        modescales = Float64[sum(j -> abs(mode[j]*wpump[j]), eachindex(wpump))
+            for mode in signalfreq.modes]
+        nterms = 1 + length(wpump)
         # two modes of commensurate pump tones at one frequency are one
         # mode of the periodic state, and are refused as the pump solve
         # refuses them; a mode and one at the opposite frequency are a
         # signal and its idler at a degenerate point, which are two; without
         # a pump every mode is the signal's and none couples to another
         isnothing(nonlinear) ||
-            checkcoincidentmodes(signalfreq.modes, wpumptuple; conjugates = false)
+            Base.invokelatest(checkcoincidentmodes, signalfreq.modes, Tuple(wpump); conjugates = false)
         # the noise waves and the device stamps of the sweep are written for
         # nonzero mode frequencies, which this refusal guarantees them
         for wi in w
@@ -747,7 +749,7 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
     Rbnmmna = hcat(Rbnm, spzeros(eltype(Rbnm), size(Rbnm,1), Nauxmna))
     portindices = signalnm.portindices
     portnumbers = signalnm.portnumbers
-    portimpedances = signalnm.portimpedances
+    portimpedances = impedancevector(signalnm.portimpedances)
     # the input each port's termination sends in, in the order of the port
     # axes
     portbaths = terminationbaths(psc, portnumbers)
@@ -826,13 +828,7 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
     channelsigns = noisechannelsigns(noiseportimpedanceindices, noiseplan,
         ssys)
 
-    # the values of the noise ports, a real vector whenever they are all
-    # real, the empty one of a lossless circuit included: the sweep is
-    # compiled for the type of this vector, so a lossy circuit then reuses
-    # what a lossless one compiled
-    noiseportimpedances = [vvn[i] for i in noiseportimpedanceindices]
-    all(z -> z isa Real, noiseportimpedances) &&
-        (noiseportimpedances = Float64[z for z in noiseportimpedances])
+    noiseportimpedances = impedancevector([vvn[i] for i in noiseportimpedanceindices])
     # a frequency dependent value is the row of its function in the
     # system's table of their values, which a sweep fills once a mode
     fd = lsys.frequencydependent
@@ -861,7 +857,18 @@ function linearizedsetup(w::Vector{Float64}, psc::CompiledCircuit,
     assemblesystemmatrix!(Asparse, lsys, wmodes)
 
     pumpfactorization = pumpjacobianfactorization(factorization)
-    return (; Nsignalmodes, signalnm, phimatrix, wpumpmodes, Nnodes, nodeindices, componenttypes, Nbranches, coupledbranches, Nauxmna, Nnodalmna, ports, portnumbers, vvn, modes, bnm, channels, ssys, lsys, factorization, pumpfactorization, ondevice)
+    return (; Nsignalmodes, signalnm, phimatrix, wpumpmodes, Nnodes, nodeindices, componenttypes, Nbranches, coupledbranches, Nauxmna, Nnodalmna, ports, portnumbers, vvn, modes, bnm, channels, ssys, lsys, factorization, pumpfactorization)
+end
+
+# The impedances `zs` of the ports or the noise channels as a vector of one
+# of three types: real, the empty one of a lossless circuit included,
+# complex, or any, for values which depend on the frequency or of several
+# types. The sweep is compiled for the type of this vector, so a circuit
+# then reuses what another compiled.
+function impedancevector(zs::AbstractVector)
+    all(z -> z isa Real, zs) && return Float64[z for z in zs]
+    all(z -> z isa Complex{Float64}, zs) && return Complex{Float64}[z for z in zs]
+    return Any[z for z in zs]
 end
 
 """
@@ -1332,8 +1339,7 @@ within the memory budget ([`concurrentbatches`](@ref)).
 function linearizedsweep!(;
         w, backend, nbatches, Ncomponents, Nsignalmodes, wpumpmodes,
         Nnodes, nodeindices, componenttypes, ports, bnm, channels, lsys,
-        factorization, sensitivity, ondevice, requests,
-        reuse = nothing)
+        factorization, sensitivity, requests, reuse = nothing)
     Nports = length(ports.indices)
     outputarrays = LinearizedArrays(requests; Nports, Nmodes = Nsignalmodes,
         Nnoisechannels = channels.N, Ncomponents, Nnodes,
@@ -1359,7 +1365,9 @@ function linearizedsweep!(;
     # device stamps their entries from that table (see
     # `stagefrequencydependent!`), which the host outputs read as well (see
     # `stagedtable!`).
-    if ondevice
+    # The branch is on the type of the backend, so that the sweep of the
+    # host is compiled without the device's.
+    if !(backend isa CPU)
         # The scattering parameter sensitivities are contracted on the
         # device against both directions' solutions, the shift of the
         # operating point included, which then come back only where the
@@ -1961,11 +1969,11 @@ which is refused sets `x` to `NaN` and records the frequency in `check`.
 function sweepsolve!(x, check::SweepCheck, cache, factorization, A, b,
     transposed::Bool, w::Real)
     err = try
-        checkedsweepsolve!(x, check, cache, cache.factorization, factorization,
-            A, b, transposed)
+        Float64(Base.invokelatest(checkedsweepsolve!, x, check, cache,
+            cache.factorization, factorization, A, b, transposed))::Float64
     catch e
         e isa BlockSolveError || rethrow()
-        e.backwarderror
+        Float64(e.backwarderror)::Float64
     end
     if !(err <= sweepacceptance())
         fill!(x, NaN)
@@ -1981,7 +1989,7 @@ end
 function checkedsweepsolve!(x, check, cache, F, factorization, A, b, transposed)
     work = check.work
     if isnothing(work)
-        work = check.work = StructuredLU.CheckWorkspace(eltype(x), size(x), nothing)
+        work = check.work = StructuredLU.CheckWorkspace(eltype(x), size(x), RowEntries(A))
     end
     check.refinement = mergerefinement(check.refinement, RefinementInfo(checked = 1))
     err = StructuredLU.refinedsolve!(x, F, A, b, work, transposed)

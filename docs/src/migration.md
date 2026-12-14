@@ -131,7 +131,26 @@ v0.5.4's `hbnlsolve` docstring is such a netlist:
 
 couples `L1` and `L2` with the opposite sign to v0.5.4's, and its static
 fluxes at nodes 2 and 3 change sign; written `("L2","3","2",:Lm)`, it
-gives v0.5.4's result.
+gives v0.5.4's result. The impedance-engineered JPA of v0.5.4's README is
+another: its bias inductor `Lb1` is written with its earlier node first
+and the snake inductor it couples to, `L$(j)_0`, with its later node
+first, so the flux bias of one of its two arms reverses and the
+amplifier has no gain. Write `Lb1` as
+`push!(circuit,("Lb1","$(j+1)","$(j)",Lb))` for v0.5.4's result.
+
+In typed components a coupling is a [`MutualInductor`](@ref) between the
+names of two inductors, and a netlist built element by element is a
+vector given to [`Circuit`](@ref) at the end:
+
+```@example migration
+coupled = Any[(:p1, 1, 0, Port(1; Z0 = 50.0))]
+push!(coupled, (:l1, 1, 0, Inductor(1e-9)))
+push!(coupled, (:l2, 2, 0, Inductor(1e-9)))
+push!(coupled, (:k1, :l1, :l2, MutualInductor(0.5)))
+push!(coupled, (:p2, 2, 0, Port(2; Z0 = 50.0)))
+transformer = Circuit(coupled)
+nothing # hide
+```
 
 An `I` entry is a [`CurrentSource`](@ref), a constant current which it
 drives through itself from its first node to its second, and which
@@ -153,7 +172,8 @@ v0.5.4 returned `NaN`.
 A node with no inductive path to ground needs no large inductor to fix
 its static flux, as v0.5.4's flux-pumped example had: a gauge fixes it,
 and a resistor carries direct current; see
-[direct current](recipes/dc.md).
+[direct current](recipes/dc.md). Such an inductor is part of the circuit
+where it is kept, and removing it changes the result by its load.
 
 ## Compiling a circuit
 
@@ -232,6 +252,16 @@ default, or use `JosephsonCircuits.KLUFactorization()` or `JosephsonCircuits.LUF
 `sol.nonlinear.solverinfo.converged` before using a result: a solve that
 does not converge returns its last iterate and warns.
 
+A script whose solve v0.5.4 accepted can report here that it did not
+converge, since v0.5.4's test of convergence was the looser (below). The
+flux-driven traveling wave amplifier of v0.5.4's README is such a script:
+at its pump, 6 % of the bias, the solution followed from zero drive has
+ended, and v0.5.4 stopped at a point which does not solve its equations.
+See [recovering from a failed solve](harmonicbalance.md#Recovering-from-a-failed-solve)
+for what the record of the solve says and the methods to try, and follow
+the drive up from zero with `method = Continuation()` to find where the
+solution ends.
+
 `ftol` and `rtol` bound different residuals. v0.5.4 stopped when the
 largest entry of its residual, the currents scaled by the circuit's mean
 inductance, fell below `ftol`, or when the norm of the residual over the
@@ -267,7 +297,8 @@ only its free pages, runs fewer batches at once.
 v0.5.4 sampled the nonlinearity on the grid of the retained harmonics.
 The grid is set separately by `Nevaluationharmonics`, twice the retained
 harmonics by default, so that the leading cubic products do not alias
-into the retained modes; results differ from v0.5.4's by that aliasing.
+into the retained modes; results differ from v0.5.4's by that aliasing,
+0.017 dB at the 23 dB peak of the README's impedance-engineered JPA.
 `Nevaluationharmonics = Npumpharmonics` samples on v0.5.4's grid.
 
 A source drives its current into the first terminal of its

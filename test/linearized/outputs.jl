@@ -61,16 +61,16 @@ using Test
                 nonoise(2)))
         @test_throws(
             DimensionMismatch,
-            reductionof([1 2;3 4;5 6],[-1,1]))
+            reductionof(ComplexF64[1 2;3 4;5 6],[-1,1]))
         @test_throws DimensionMismatch JosephsonCircuits.noisereduction!(
-            nonoise(3), [1 2;3 4], [-1,1], fill(0.5, 2))
+            nonoise(3), ComplexF64[1 2;3 4], [-1,1], fill(0.5, 2))
         @test_throws DimensionMismatch reductionof(
-            [1 2;3 4], [-1,1], [1.0, 1.0, 1.0])
+            ComplexF64[1 2;3 4], [-1,1], [1.0, 1.0, 1.0])
         @test_throws(
             DimensionMismatch,
-            JosephsonCircuits.calccm!(cm,[1 2;3 4],[-1,1],nonoise(3)))
+            JosephsonCircuits.calccm!(cm,ComplexF64[1 2;3 4],[-1,1],nonoise(3)))
         @test_throws DimensionMismatch JosephsonCircuits.weightedrowpower!(
-            zeros(3), zeros(3), [1 2;3 4], [-1,1])
+            zeros(3), zeros(3), ComplexF64[1 2;3 4], [-1,1])
     end
 
     @testset "calccm! and calcqe!" begin
@@ -141,11 +141,11 @@ using Test
     @testset "calcqe! errors" begin
         @test_throws(
             DimensionMismatch,
-            JosephsonCircuits.calcqe!([1 2;3 4],[1 2 3;4 5 6],nonoise(2);
+            JosephsonCircuits.calcqe!(Float64[1 2;3 4],ComplexF64[1 2 3;4 5 6],nonoise(2);
                 inputnoise = fill(0.5, 3)))
         @test_throws(
             DimensionMismatch,
-            JosephsonCircuits.calcqe!(Float64[1 2;3 4],[1 2;3 4],nonoise(3);
+            JosephsonCircuits.calcqe!(Float64[1 2;3 4],ComplexF64[1 2;3 4],nonoise(3);
                 inputnoise = fill(0.5, 2)))
     end
 

@@ -414,12 +414,6 @@ function warmupconnect()
     # define an open
     Sopen = ones(Complex{Float64},1,1)
 
-    # and a short
-    Sshort = -ones(Complex{Float64},1,1)
-
-    # and a match
-    Smatch = zeros(Complex{Float64},1,1)
-
     # a splitter
     Ssplitter = Complex{Float64}[-1/3 2/3 2/3;2/3 -1/3 2/3;2/3 2/3 -1/3]
 
@@ -442,12 +436,6 @@ function warmupconnect()
 
     # define an open
     Sopen = ones(Complex{Float64},1,1,N)
-
-    # and a short
-    Sshort = -ones(Complex{Float64},1,1,N)
-
-    # and a match
-    Smatch = zeros(Complex{Float64},1,1,N)
 
     # a splitter
     Ssplitter = zeros(Complex{Float64},3,3,N)

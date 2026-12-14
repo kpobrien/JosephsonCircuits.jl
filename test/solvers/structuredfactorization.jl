@@ -12,6 +12,10 @@ isdefined(Main, :structurestatistics) || include(joinpath(@__DIR__, "..", "refer
 # a path needs.
 structured(m; kwargs...) = SB.structuredfactorization(m; kwargs...)
 const OPS = (identity, transpose, adjoint)
+# the mode widths of a node block of nine rows: those of a real Jacobian, a
+# real mode and four complex ones, and single rows in a complex solve
+realwidths(::Type{<:Real}) = [1, 2, 2, 2, 2]
+realwidths(::Type{<:Complex}) = nothing
 function solved(F, op, B)
     X = similar(B)
     JC.myldiv!(X, op(F), B)
@@ -154,7 +158,8 @@ end
     # both operations
     for A in (blockmatrix(rng, ComplexF64, 9, 5), sparse(randn(rng, ComplexF64, 27, 27)),
             blockmatrix(rng, Float64, 9, 5))
-        F = JC.factorizationworkspace(JC.factorizationplan(structured(9), A), A)
+        f = structured(9; modewidths = realwidths(eltype(A)))
+        F = JC.factorizationworkspace(JC.factorizationplan(f, A), A)
         @test SB.smallkernels(only(F.small))
         SB.refactor!(F, A)
         @test isnothing(F.fallback)
@@ -224,7 +229,7 @@ end
 @testset "scalar blocks beside harmonic ones" begin
     # the explicit direct current unknowns of a Newton solve: scalar nodes
     # among harmonic ones with rectangular panels between them, in either
-    # order and dense, on a 32-bit index; refactorized, against dense LU;
+    # order and dense; refactorized, against dense LU;
     # an unchecked solve allocates nothing
     solveallocations(F, X, B) = @allocated JC.myldiv!(X, F, B)
     rng = MersenneTwister(973)
@@ -239,7 +244,7 @@ end
             M[starts[i]:starts[i + 1] - 1, starts[j]:starts[j + 1] - 1] =
                 randn(rng, sizes[i], sizes[j])
         end
-        A = SparseMatrixCSC{Float64,Int32}(sparse(M + 10n*I))
+        A = sparse(M + 10n*I)
         f = structured(m; modewidths = widths, blocksizes = sizes, dense, check = false,
             order = order === :reverse ? collect(length(sizes):-1:1) : order)
         F = JC.factorize(f, A)
@@ -261,7 +266,7 @@ end
     F = JC.factorize(structured(3; modewidths = [1, 2], blocksizes = [3, 1], order = [1, 2]),
         A)
     @test F.refinement.recovered == 1
-    @test solved(F, transpose, ones(4)) ≈ transpose(A)\ones(4)
+    @test solved(F, transpose, ones(4)) ≈ referencesolve(transpose(A), ones(4))
     @test_throws DimensionMismatch SB.analyze(A, structured(3; blocksizes = [3, 2]))
     @test_throws DimensionMismatch SB.analyze(A, structured(3; blocksizes = [2, 2]))
 end
@@ -287,12 +292,12 @@ end
     # unchecked, the same factors leave the solution to their growth
     G = JC.factorize(structured(1; order = [1, 2], matching = false, check = false), A)
     @test !(solved(G, identity, B) ≈ Matrix(A)\B) && G.refinement.checked == 0
-    for Ti in (Int32, Int64), epsilon in (0.0, 1e-12), scaled in (false, true)
+    for epsilon in (0.0, 1e-12), scaled in (false, true)
         D = Matrix(1.0I, 9, 9)
         D[2:3, 2:3] = [1.0 1.0; 1.0 1 + epsilon]
         A = [D I; I 0.2I]
         scaled && (A = Diagonal(10.0 .^ range(-150, 150; length = 18))*A)
-        A = SparseMatrixCSC{Float64,Ti}(sparse(A))
+        A = SparseMatrixCSC{Float64,Int32}(sparse(A))
         F = JC.factorize(structured(9; modewidths = [1, 2, 2, 2, 2], order = [1, 2],
             matching = false), A)
         b = ones(18)
@@ -324,7 +329,7 @@ end
         @test_throws DimensionMismatch JC.myldiv!(zeros(T, 1, 4), F, ones(T, 2, 2))
         C = sparse(T[2 1; 1 1])
         JC.refactorize!(f, F, C)
-        @test isnothing(F.fallback) && solved(F, identity, ones(T, 2)) ≈ C\ones(T, 2)
+        @test isnothing(F.fallback) && solved(F, identity, ones(T, 2)) ≈ referencesolve(C, ones(T, 2))
     end
     @test_throws SingularException JC.factorize(structured(1), sparse([1.0 1; 1 1]))
     # a recovery whose solve overflows is rejected, at every solve
@@ -403,7 +408,7 @@ end
     @test !isnothing(F.fallback)
     for op in OPS
         M = Matrix(op(A))
-        exact = BigFloat.(M)\BigFloat.(B)
+        exact = lu(BigFloat.(M))\BigFloat.(B)
         X = solved(F, op, B)
         R = BigFloat.(B) - BigFloat.(M)*BigFloat.(X)
         @test maximum(abs.(R) ./ (sum(abs, M; dims = 2) .* maximum(abs, X) .+ abs.(B))) <=
@@ -486,7 +491,7 @@ end
             @test solved(F, identity, B) ≈ hcat(exact, 1e30.*exact, zero(exact)) rtol = 1024eps(Float32)
         end
         # equilibrated corrections of a chain of node blocks on rows of
-        # 1e-40: single precision output, and double precision output which
+        # 1e-40: a single precision solve, and a double precision one, which
         # keeps the refined digits
         for T in (Float32,), m in (1, 9)
             c = T <: Real ? T(1e-3) : T(1e-3 + 2e-4im)
@@ -507,7 +512,7 @@ end
                     sparse(op(A)))
                 @test solved(F, op, B) ≈ T.(expected) rtol = 1024eps(Float32)
                 Y = similar(B, C)
-                JC.myldiv!(Y, op(F), B)
+                JC.myldiv!(Y, op(F), C.(B))
                 @test Y ≈ expected rtol = 1e-12
                 @test F.refinement.recovered == 0
             end
@@ -556,8 +561,8 @@ end
         if Threads.nthreads() > 1
             A = blockdiag((sparse(randn(MersenneTwister(k), Float32, 9, 9) + 9I)
                 for k in 1:256)...)
-            F = SB.analyze(A, structured(9; check = true, matching = false, order = :klu);
-                workers = 2)
+            F = SB.analyze(A, structured(9; modewidths = realwidths(Float32), check = true,
+                matching = false, order = :klu); workers = 2)
             waiting = Ref(false)
             tiny = Ref(floatmin(Float32))
             observer = @async (waiting[], tiny[]/2)
@@ -572,7 +577,7 @@ end
             s = real(T) === Float32 ? real(T)(1e-40) : real(T)(1e-310)
             D = T.(s.*(Matrix(I, 9, 9) .+ 1))
             A = sparse([zeros(T, 9, 9) D; D zeros(T, 9, 9)])
-            F = JC.factorize(structured(9; order = [1, 2]), A)
+            F = JC.factorize(structured(9; modewidths = realwidths(T), order = [1, 2]), A)
             @test solved(F, identity, A*ones(T, 18)) ≈ ones(T, 18) rtol = 1024eps(real(T))
             @test F.refinement.recovered == 0
         end

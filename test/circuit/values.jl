@@ -2,6 +2,7 @@ using JosephsonCircuits
 using LinearAlgebra
 using SparseArrays
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # A component value given as a closure of the mode frequency: the
 # provider the circuit value carries, through a solve.
@@ -34,7 +35,7 @@ using Test
             ("C2", "2", "0", Capacitor(1000e-15))])
         Sa = hbsolve(ws, wp, src, (2,), (8,), circa).linearized.S
         Sb = hbsolve(ws, wp, src, (2,), (8,), circb).linearized.S
-        @test isapprox(Array(Sa), Array(Sb), rtol = 1e-12)
+        @test flatapprox(Array(Sa), Array(Sb), rtol = 1e-12)
 
         # the linear-only entry point also accepts a circuit alone
         lin = hblinsolve(ws, circb; Nmodulationharmonics = (2,))
@@ -54,7 +55,7 @@ using Test
         S(c) = Array(hbsolve(ws, wp, src, (2,), (8,), c).linearized.S)
         explicit = S(jpa((:R1, 1, 4, Resistor(R0)), (:L1, 4, 3, Inductor(L0))))
         closure = S(jpa((:Z1, 1, 3, Resistor(FrequencyDependent(w -> R0 + im*w*L0)))))
-        @test isapprox(closure, explicit; rtol = 1e-10)
+        @test flatapprox(closure, explicit; rtol = 1e-10)
     end
 
     @testset "a name defined under its symbol or its string" begin
@@ -66,11 +67,11 @@ using Test
         S(c, d) = hblinsolve(ws, c, d; keyedarrays = false).S
         ref = S(onec(1e-12), Dict())
         for value in (:Cc, "Cc"), key in (:Cc, "Cc")
-            @test S(onec(value), Dict(key => 1e-12)) ≈ ref
+            @test flatapprox(S(onec(value), Dict(key => 1e-12)), ref)
         end
         @test_throws ArgumentError S(onec(:Cc), Dict(:Cc => 1e-12, "Cc" => 2e-12))
         @test_throws ArgumentError S(onec("Cq"), Dict())
-        @test S(onec(:Cp), Dict(:Cp => FrequencyDependent(w -> 1e-12))) ≈ ref
+        @test flatapprox(S(onec(:Cp), Dict(:Cp => FrequencyDependent(w -> 1e-12))), ref)
         for d in (Dict(:Cc => nothing), Dict(:Cc => "1e-12"), Dict(:Cc => :C0))
             e = try S(onec(:Cc), d); nothing catch err; err end
             @test e isa ArgumentError && occursin("c1", sprint(showerror, e))
@@ -103,7 +104,7 @@ using Test
         down = qe(stepped, [5.0e9, 4.5e9])
         @test up[:, :, 2] ≈ qe(onecap(lossyC), [5.0e9])[:, :, 1]
         @test up[:, :, 1] ≈ qe(onecap(C0), [4.5e9])[:, :, 1]
-        @test down ≈ up[:, :, [2, 1]]
+        @test flatapprox(down, up[:, :, [2, 1]])
     end
 
     @testset "a frequency dependent inductance in a pumped solve" begin
@@ -119,7 +120,7 @@ using Test
             (:K1, :L1, :L2, MutualInductor(K)))
         S(c) = Array(hbsolve(ws, wp, src, (2,), (8,), c).linearized.S)
         Lj = JosephsonJunction(1000e-12)
-        @test isapprox(S(jpa(Inductor(FrequencyDependent(w -> 10e-12)), Lj)),
+        @test flatapprox(S(jpa(Inductor(FrequencyDependent(w -> 10e-12)), Lj)),
             S(jpa(Inductor(10e-12), Lj)); rtol = 1e-12)
         for c in (jpa(Inductor(10e-12), JosephsonJunction(FrequencyDependent(w -> 1000e-12))),
                 coupled(Inductor(FrequencyDependent(w -> 10e-12)), 0.5),

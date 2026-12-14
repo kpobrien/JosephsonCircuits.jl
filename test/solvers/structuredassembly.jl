@@ -54,7 +54,7 @@ BLAS.set_num_threads(1)
     # without assembling them (the reproduction of review A, finding 7)
     plan = JC.PreconditionerPlan{typeof(d.Amatrixmodes),Nothing}(
         d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, d.Nmodes,
-        d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.leading)
+        d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.paired)
     JC.setpoint!(d.sys, d.xr)
     f = JC.factorizationlayout(JC.StructuredFactorization(precision = Float32),
         d.modelayout)
@@ -328,15 +328,15 @@ end
         [(mode = (1,), port = 1, current = 1e-6)], resonant; keyedarrays = false)
 end
 
-@testset "the promoted currents of coupled inductors are eliminated first" begin
+@testset "a group only coupled inductors tie is paired with their currents" begin
     # with direct current, a nonlinear inductor to a node with only a
     # capacitor to ground, and coupled inductors the only path from it to
     # the port and to a node they alone reach: the node blocks of the
     # nonlinear inductor are singular at zero frequency until the currents
-    # are eliminated, whatever the order of the nodes. With the currents
-    # first, the default and the structured factors in KLU's order and in
-    # the nested dissection solve it without a perturbed pivot, against
-    # exact Newton on KLU
+    # are eliminated, whatever the order of the nodes. With a node's row
+    # exchanged with that of the current which ties the group, the default
+    # and the structured factors in KLU's order and in the nested dissection
+    # solve it without a perturbed pivot, against exact Newton on KLU
     c = JC.Circuit([(:c6, 6, 0, JC.Capacitor(8.41e-13)),
         (:l7, 1, 2, JC.Inductor(1.8e-10)), (:l9, 2, 4, JC.Inductor(3.0e-9)),
         (:k11, 2, 6, JC.NonlinearInductor(2.2e-10, JC.PolynomialCPR([1.0, 0.0, -0.1886]))),
@@ -355,25 +355,85 @@ end
         @test sol.solverinfo.stages[end].perturbedpivots == 0
         @test sol.nodeflux ≈ ref.nodeflux rtol = 1e-9
     end
-    # a perfectly coupled pair, whose inductance matrix is singular, is
-    # eliminated with the nodes, in their order; a pair short of it, within
-    # the factors' precision, first
-    pair = Dict((a, b) => true for a in 1:2, b in 1:2)
-    inductances(k) = [1.0 k*sqrt(2.0); k*sqrt(2.0) 2.0]
-    for (k, T, admitted) in ((0.5, Float32, [1, 2]), (1.0, Float32, Int[]),
-            (1.0, Float64, Int[]), (1 - 1e-6, Float32, Int[]), (1 - 1e-6, Float64, [1, 2]))
-        L = inductances(k)
-        @test SB.admitleading((a, b) -> -L[a, b], [1, 2], pair, T) == admitted
+end
+
+@testset "junctions between tightly coupled inductors keep the factors accurate" begin
+    # a flux pumped line whose junctions are in series with inductors tightly
+    # coupled to the flux line: each island between two of them is tied by
+    # coupled inductors alone, and the single precision factors, which pair
+    # it with one of their currents, solve the Newton steps in a Krylov
+    # iteration or two each, against exact Newton on KLU
+    n, L, Lf = 40, 1e-10, 1e-10
+    els = Any[(:p1, 1, 0, JC.Port(1; Z0 = 50.0)), (:p2, 2n + 1, 0, JC.Port(2; Z0 = 50.0)),
+        (:p3, 2n + 2, 0, JC.Port(3; Z0 = 50.0)), (:lg, 3n + 2, 0, JC.Inductor(Lf))]
+    for i in 1:n
+        a, m, b, f = 2i - 1, 2i, 2i + 1, 2n + 1 + i
+        push!(els, (Symbol(:c, i), b, 0, JC.Capacitor(40e-15)),
+            (Symbol(:j, i), a, m, JC.JosephsonJunction(L)),
+            (Symbol(:ls, i), m, b, JC.Inductor(0.1L)),
+            (Symbol(:lf, i), f, f + 1, JC.Inductor(Lf)),
+            (Symbol(:cf, i), f, 0, JC.Capacitor(40e-15)),
+            (Symbol(:k, i), Symbol(:ls, i), Symbol(:lf, i), JC.MutualInductor(0.999)))
     end
+    solve(method) = JC.hbnlsolve((2pi*8e9,), (4,), [(mode = (0,), port = 3, current = 1e-6),
+        (mode = (1,), port = 3, current = 1e-7)], JC.Circuit(els);
+        dc = true, odd = true, even = true, keyedarrays = false, method)
+    sol, ref = solve(JC.NewtonKrylov()), solve(JC.Newton())
+    @test sol.solverinfo.converged && ref.solverinfo.converged
+    @test sum(k.iterations for k in sol.solverinfo.stages[end].krylov) <= 6
+    @test sol.nodeflux ≈ ref.nodeflux rtol = 1e-9
+end
+
+@testset "a shorted turn leaves the inductor it couples to its leakage" begin
+    # an inductor with both ends on one node ties no group to another: its
+    # current takes out the part k^2 of the inductance it couples to
+    k, L = 0.9, 1e-10
+    solve(els) = JC.hbnlsolve((2pi*6e9,), (4,), [(mode = (0,), port = 1, current = 1e-6),
+        (mode = (1,), port = 1, current = 1e-6)], JC.Circuit(Any[
+            (:p, 1, 0, JC.Port(1; Z0 = 50.0)), (:j, 1, 2, JC.JosephsonJunction(L)),
+            (:c, 2, 0, JC.Capacitor(1e-13)), els...]);
+        dc = true, odd = true, even = true, keyedarrays = false).nodeflux
+    @test solve([(:la, 2, 0, JC.Inductor(L)), (:lx, 2, 2, JC.Inductor(L)),
+        (:k, :la, :lx, JC.MutualInductor(k))]) ≈
+        solve([(:la, 2, 0, JC.Inductor(L*(1 - k^2)))]) rtol = 1e-10
+end
+
+@testset "inductors inside a floating line are paired with no node" begin
+    # a flux pumped line of SQUIDs, which floats at zero frequency, with the
+    # inductor of each loop tightly coupled to the flux line: both ends of
+    # those inductors are in the line, which they tie to nothing, and the
+    # single precision factors take one Arnoldi step and reach the fluxes
+    # of Newton's method, in the wells a strong bias sets
+    n, L, Lp = 10, 173e-12, 190e-12
+    els = Any[(:p1, 1, 0, JC.Port(1; Z0 = 50.0)), (:p2, 3n + 1, 0, JC.Port(2; Z0 = 50.0)),
+        (:p3, 2, 0, JC.Port(3; Z0 = 50.0)), (:lg, 3n + 2, 0, JC.Inductor(20e-9))]
+    for i in 1:n
+        a, b, c, f = 3i - 2, 3i, 3i + 1, 3i - 1
+        push!(els, (Symbol(:c, i), a, 0, JC.Capacitor(69e-15)),
+            (Symbol(:ja, i), a, c, JC.JosephsonJunction(L)),
+            (Symbol(:ls, i), a, b, JC.Inductor(7e-14)),
+            (Symbol(:jb, i), b, c, JC.JosephsonJunction(L)),
+            (Symbol(:lp, i), f, f + 3, JC.Inductor(Lp)),
+            (Symbol(:cp, i), f, 0, JC.Capacitor(76e-15)),
+            (Symbol(:k, i), Symbol(:ls, i), Symbol(:lp, i), JC.MutualInductor(0.999)))
+    end
+    bias = 2.067833848e-15/3/(0.999*sqrt(7e-14*Lp))
+    solve(method) = JC.hbnlsolve((2pi*20e9,), (4,), [(mode = (0,), port = 3, current = bias),
+        (mode = (1,), port = 3, current = 0.02bias)], JC.Circuit(els);
+        dc = true, odd = true, even = true, keyedarrays = false, method)
+    sol, ref = solve(JC.NewtonKrylov()), solve(JC.Newton())
+    @test sol.solverinfo.converged && ref.solverinfo.converged
+    @test first(sol.solverinfo.stages[end].krylov).iterations == 1
+    @test sol.nodeflux ≈ ref.nodeflux rtol = 1e-9
 end
 
 @testset "a failed pivot block is delayed to the end of the order" begin
     # perfectly coupled inductors, the only path of a node's direct current
-    # to the port: the elimination of the node before their currents meets
-    # a zero pivot, which their singular inductance matrix keeps them from
-    # taking first. The default delays the node and converges without a
-    # promotion or a perturbed pivot, at k = 1 and short of it, against
-    # exact Newton on KLU
+    # to the port: without a matching of the rows, the elimination of the
+    # node before their currents meets a zero pivot. The factors delay the
+    # node and converge without a promotion or a perturbed pivot, at k = 1
+    # and short of it, as the default does with the node paired with a
+    # current, against exact Newton on KLU
     for k in (1.0, 1 - 1e-12)
         c = JC.Circuit([(:c6, 6, 0, JC.Capacitor(8.41e-13)),
             (:l7, 1, 2, JC.Inductor(1.8e-10)), (:l9, 2, 4, JC.Inductor(3.0e-9)),
@@ -383,19 +443,24 @@ end
             [(mode = (1,), port = 1, current = 1.08e-7)], c; dc = true, odd = true,
             even = true, keyedarrays = false, method)
         ref = solve(JC.Newton())
-        sol = solve(JC.NewtonKrylov())
-        @test ref.solverinfo.converged && sol.solverinfo.converged
-        st = sol.solverinfo.stages[end]
-        @test !st.promoted && st.perturbedpivots == 0
-        @test all(k -> k.role === :accept || k.iterations == 1, st.krylov)
-        @test sol.nodeflux ≈ ref.nodeflux rtol = 1e-8
+        @test ref.solverinfo.converged
+        for matching in (false, true)
+            sol = solve(JC.NewtonKrylov(preconditioner = JC.FullJacobian(
+                SB.structuredfactorization(; matching, precision = Float32))))
+            @test sol.solverinfo.converged
+            st = sol.solverinfo.stages[end]
+            @test !st.promoted && st.perturbedpivots == 0
+            @test !matching || all(k -> k.role === :accept || k.iterations == 1, st.krylov)
+            @test sol.nodeflux ≈ ref.nodeflux rtol = 1e-8
+        end
     end
 end
 
 @testset "a delay is held to the budget the factors were admitted in" begin
     # four nodes whose direct current only perfectly coupled inductors tie
     # to the port: their blocks fail and are delayed behind the port's
-    # node, which they join, more fill than the order without the delays.
+    # node, which they join, more fill than the order without the delays,
+    # in factors which pair no node with a current.
     # Unbounded, the delayed factors solve the matrix; admitted at the
     # bound of the plan without the delays, the delay is refused and the
     # failure left to the recovery, with the analysis kept
@@ -413,10 +478,10 @@ end
         method = JC.Newton(), debugJacobian = true)
     plan = JC.PreconditionerPlan{typeof(d.Amatrixmodes),Nothing}(
         d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, d.Nmodes,
-        d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.leading)
+        d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.paired)
     JC.setpoint!(d.sys, d.xr)
     f = JC.factorizationlayout(JC.StructuredFactorization(precision = Float32),
-        d.modelayout; preconditioner = true, leading = d.leading)
+        d.modelayout; preconditioner = true)
     bytes, prepared = JC.sizedcoupling(plan, JC.FullJacobian(f), d.sys, f;
         budget = typemax(Int))
     S = first(prepared)
@@ -437,7 +502,7 @@ end
 
 @testset "a factorization names its failed pivot blocks and goes on" begin
     # sixteen nodes whose direct current only perfectly coupled inductors tie
-    # to the port: the elimination which a delay follows marks every failed
+    # to the port, none paired with a current: the elimination which a delay follows marks every failed
     # step, skips its updates and goes on, on one worker and on several, and
     # throws for the first at its end; the factorization delays them all in
     # one round, from that elimination
@@ -455,10 +520,10 @@ end
         method = JC.Newton(), debugJacobian = true)
     plan = JC.PreconditionerPlan{typeof(d.Amatrixmodes),Nothing}(
         d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, d.Nmodes,
-        d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.leading)
+        d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.paired)
     JC.setpoint!(d.sys, d.xr)
     f = JC.factorizationlayout(JC.StructuredFactorization(precision = Float32),
-        d.modelayout; preconditioner = true, leading = d.leading)
+        d.modelayout; preconditioner = true)
     source() = first(last(JC.sizedcoupling(plan, JC.FullJacobian(f), d.sys, f;
         budget = typemax(Int))))
     phimatrix = JC.cosphimatrix(d.sys)
@@ -466,8 +531,7 @@ end
         S = source()
         p = S.plan
         S.symbolic = SB.symbolic(SB.inputoriginal(S), SB.UniformPartition(p.m, p.n÷p.m),
-            p.modeblocks, p.m, S.factorization; roworder = S.roworder, workers,
-            leading = S.leading)
+            p.modeblocks, p.m, S.factorization; roworder = S.roworder, workers)
         SB.assembleinputs!(S, phimatrix)
         F = SB.inputworkspace(S; check = false)
         failed = zeros(Bool, length(S.symbolic.steps))
@@ -487,7 +551,7 @@ end
 end
 
 @testset "factors which perturb their pivots escalate to KLU" begin
-    # the circuit above at k = 1, under structured factors which perturb
+    # the circuit above at k = 1, under unmatched structured factors which perturb
     # their pivots, as the last recovery from a singular pivot leaves them:
     # they are not exact, and the linear solve they fail escalates them to
     # KLU's factors of the full Jacobian, which converge, against Newton
@@ -500,7 +564,7 @@ end
         even = true, keyedarrays = false, method)
     ref = solve(JC.Newton())
     sol = solve(JC.NewtonKrylov(preconditioner =
-        JC.FullJacobian(SB.structuredfactorization(; perturb = true))))
+        JC.FullJacobian(SB.structuredfactorization(; matching = false, perturb = true))))
     @test sol.solverinfo.converged
     st = sol.solverinfo.stages[end]
     @test st.perturbedpivots > 0 && any(k -> k.escalated, st.krylov)
@@ -757,7 +821,7 @@ end
     G, C = d.sys.Gnm, d.sys.Cnm
     S = sparse_complex_to_real(SparseMatrixCSC{ComplexF64,Int}(σ*(G + 2im*C*Diagonal(d.sys.wmodesm.diag)) +
         σ^2*C), d.modelayout, d.modelayout)
-    @test z ≈ (reference.P + S) \ r rtol = 1e-9
+    @test z ≈ referencesolve(reference.P + S, r) rtol = 1e-9
     @test norm(z - z0)/norm(z0) > 1e-4
     JC.shiftfactors!(pc.cache.factorization, 0.0, d.sys)
     JC.updatepreconditioner!(pc, x)

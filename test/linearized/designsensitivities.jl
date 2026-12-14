@@ -3,6 +3,7 @@ using ForwardDiff
 using LinearAlgebra
 using SparseArrays
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # the bytes `f()` allocates, measured in a function: `@allocated` compiles
 # the code around it, which in a testset is the whole testset
@@ -134,7 +135,7 @@ bytesallocated(f) = @allocated f()
             p, ws, wp, named, (2,), (8,))
         number = designsensitivities(c, q -> (Cc = 100e-15*q.x,), p, ws, wp,
             src, (2,), (8,))
-        @test Array(still.dSdp) ≈ Array(number.dSdp) rtol = 1e-12
+        @test flatapprox(Array(still.dSdp), Array(number.dSdp); rtol = 1e-12)
     end
 
     @testset "plain arrays" begin
@@ -196,7 +197,7 @@ bytesallocated(f) = @allocated f()
             (2,), (8,); sensitivitymode = :reverse, opts...)
         @test forward.out.nonlinear.solverinfo.converged
         @test reverse.out.nonlinear.solverinfo.converged
-        @test isapprox(Array(forward.dSdp), Array(reverse.dSdp), rtol = 1e-8)
+        @test flatapprox(Array(forward.dSdp), Array(reverse.dSdp), rtol = 1e-8)
         # a retained signal mode sits below zero frequency
         @test any(signals[1] + sum(m .* pumps) < 0
             for m in forward.out.linearized.modes)
@@ -213,8 +214,8 @@ bytesallocated(f) = @allocated f()
                 at(p[parameter] - h); opts...)
             @test up.nonlinear.solverinfo.converged
             @test dn.nonlinear.solverinfo.converged
-            fd = (Array(up.linearized.S) .- Array(dn.linearized.S))./(2*h)
-            d = Array(forward.dSdp(parameter = parameter))
+            fd = flat(centraldifference(up.linearized.S, dn.linearized.S, h))
+            d = flat(forward.dSdp(parameter = parameter))
             @test norm(d .- fd)/norm(fd) < 1e-4
         end
     end
@@ -391,7 +392,7 @@ bytesallocated(f) = @allocated f()
         h = 1e-6*theta
         Sp = hbsolve(ws, wp, src, (2,), (8,), makeblk(theta + h), defsat(values, ())).linearized.S
         Sm = hbsolve(ws, wp, src, (2,), (8,), makeblk(theta - h), defsat(values, ())).linearized.S
-        fdt = vec((Array(Sp) .- Array(Sm))./(2h))
+        fdt = (flat(Sp) .- flat(Sm))./(2h)
         @test norm(vec(Array(r.dSdp(parameter = :theta))) .- fdt)/norm(fdt) < 1e-4
 
         # three instances of one definition along a line share the
@@ -413,7 +414,7 @@ bytesallocated(f) = @allocated f()
             ws, wp, src, (2,), (8,); sensitivitymode = :forward)
         Sp = hbsolve(ws, wp, src, (2,), (8,), makeline(theta + h), defsat(values, ())).linearized.S
         Sm = hbsolve(ws, wp, src, (2,), (8,), makeline(theta - h), defsat(values, ())).linearized.S
-        fdl = vec((Array(Sp) .- Array(Sm))./(2h))
+        fdl = (flat(Sp) .- flat(Sm))./(2h)
         @test norm(vec(Array(rl.dSdp(parameter = :theta))) .- fdl)/norm(fdl) < 1e-4
 
         # a one port block beside the two ports, each with its own
@@ -458,7 +459,7 @@ bytesallocated(f) = @allocated f()
                 (makeline(theta), values, (theta = theta,), rl))
             rv = designsensitivities(c, f, q, ws, wp, src, (2,), (8,);
                 sensitivitymode = :reverse)
-            @test isapprox(Array(rv.dSdp), Array(fw.dSdp); rtol = 1e-10)
+            @test flatapprox(Array(rv.dSdp), Array(fw.dSdp); rtol = 1e-10)
         end
     end
 
@@ -533,7 +534,7 @@ bytesallocated(f) = @allocated f()
         defs = Dict(:Cc => 100e-15)
         dS(b) = Array(designsensitivities(withblock(b), p -> (Cc = p.Cc,),
             (Cc = 100e-15,), wsb, wpb, [], (2,), (4,)).dSdp)
-        @test isapprox(dS(pumped), dS(ordinary); rtol = 1e-10)
+        @test flatapprox(dS(pumped), dS(ordinary); rtol = 1e-10)
         # a block pair is of an ordinary block, with an ordinary derivative:
         # a pumped block states none
         for (b, d) in ((pumped, ordinary), (pumped, pumped), (ordinary, pumped))
@@ -572,12 +573,12 @@ bytesallocated(f) = @allocated f()
         h = 1e-6*R
         Sp = hbsolve(ws, wp, srcdc, (2,), (8,), makeres(R + h), defs; opts...).linearized.S
         Sm = hbsolve(ws, wp, srcdc, (2,), (8,), makeres(R - h), defs; opts...).linearized.S
-        fd = vec((Array(Sp) .- Array(Sm))./(2h))
+        fd = (flat(Sp) .- flat(Sm))./(2h)
         @test norm(vec(Array(r.dSdp(parameter = :R))) .- fd)/norm(fd) < 1e-4
         # the reverse order, through the block's column in the canonical
         # coordinates, its zero frequency rows included, agrees
         rv = designsensitivities(makeres(R), p -> (Lj = 1000.0e-12,), (R = R,),
             ws, wp, srcdc, (2,), (8,); sensitivitymode = :reverse, opts...)
-        @test isapprox(Array(rv.dSdp), Array(r.dSdp); rtol = 1e-10)
+        @test flatapprox(Array(rv.dSdp), Array(r.dSdp); rtol = 1e-10)
     end
 end

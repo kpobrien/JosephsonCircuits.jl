@@ -16,7 +16,7 @@ end
 
 # two ports declared out of numerical order, so that a port number is not
 # the row of its trace: port 2 is row 1 and port 1 is row 2
-quantumtestproblem() = transientproblem(Circuit([(:p2, 1, 0, Port(2)), (:c2, 1, 0, Capacitor(1e-12)),
+quantumtestproblem() = transientproblem(Circuit(Any[(:p2, 1, 0, Port(2)), (:c2, 1, 0, Capacitor(1e-12)),
     (:p1, 2, 0, Port(1)), (:c1, 2, 0, Capacitor(1e-12))]))
 
 function testtransientquantum(backend = JosephsonCircuits.CPU())
@@ -39,7 +39,7 @@ function testtransientquantum(backend = JosephsonCircuits.CPU())
         # port 1 carries the wave and port 2 twice it, on their rows
         traces = device(permutedims(hcat(rf, 2rf)))
         @test Array(transientquantum(plan, traces)) ≈ [X, P, P, -X, 2X, 2P] rtol=1e-13
-        @test plan.gram ≈ [1 im 0; -im 1 0; 0 0 1]
+        @test plan.gram ≈ ComplexF64[1 im 0; -im 1 0; 0 0 1]
         # Independent canonical Fourier quadratures reconstruct both the
         # covariance and commutators, including complex overlapping modes.
         response = zeros(6, 4length(plan.frequencies))
@@ -163,7 +163,7 @@ if !@isdefined(TRANSIENTBACKENDTESTS)
         @test [b.port for b in baths.channels] == [1, 0]
         @test [b.temperature for b in baths.channels] == [0.0, 0.1]
         @test baths.channels[2].name == "Rloss"
-        @test_throws ArgumentError transientnoisebaths(prob; temperature = -1)
+        @test_throws ArgumentError transientnoisebaths(prob; temperature = -1.0)
         unmatched = Circuit(
             [:p=>Port(1; termination = nothing), :r=>Resistor(50.0),
                 :c=>Capacitor(1e-12)],

@@ -1,6 +1,7 @@
 using JosephsonCircuits
 using LinearAlgebra
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # The callable blocks are made by these helpers, so that blocks which differ
 # only in their numbers are one closure type, which the solves compile once.
@@ -116,8 +117,8 @@ end
     @test all(iszero, out.Ssensitivity[:, :, 1, :])
     h = 1e-6*theta
     Sat(t) = hblinsolve(ws, mk(seriesS(t)); keyedarrays = false).S
-    fd = (Sat(theta + h) .- Sat(theta - h))./(2h)
-    @test isapprox(out.Ssensitivity[:, :, 2, :], fd; rtol = 1e-5)
+    fd = centraldifference(Sat(theta + h), Sat(theta - h), h)
+    @test flatapprox(out.Ssensitivity[:, :, 2, :], fd; rtol = 1e-5)
 end
 
 @testset "a block derivative is exact in any unit of its parameter" begin
@@ -137,7 +138,7 @@ end
         sf; keyedarrays = false, returnSsensitivity = true,
         nsensitivityparameters = 1, sensitivityblockpairs = [("b", 1,
             ScatteringParameters(dS(u); nports = 2))]).Ssensitivity
-    @test isapprox(dSdtheta(1e-22)./1e-22, dSdtheta(1.0); rtol = 1e-12)
+    @test flatapprox(flat(dSdtheta(1e-22))./1e-22, flat(dSdtheta(1.0)); rtol = 1e-12)
 end
 
 @testset "a block pair names one instance of a shared definition" begin
@@ -164,8 +165,8 @@ end
             ScatteringParameters(dseriesS(t0); nports = 2, grounded = false))])
     h = 1e-6*t0
     S(t2) = hblinsolve(ws, mk(blk(t0), blk(t2)); keyedarrays = false).S
-    fd = (S(t0 + h) .- S(t0 - h))./(2h)
-    @test isapprox(out.Ssensitivity[:, :, 1, :], fd; rtol = 1e-5)
+    fd = centraldifference(S(t0 + h), S(t0 - h), h)
+    @test flatapprox(out.Ssensitivity[:, :, 1, :], fd; rtol = 1e-5)
 end
 
 @testset "unequal reference impedances through the solve" begin
@@ -210,7 +211,7 @@ end
     sol2 = hbsolve(ws, wp, sources, (8,), (16,), stamped; method = exact)
     S1 = sol1.linearized.S((0,), 1, (0,), 1, :)
     S2 = sol2.linearized.S((0,), 1, (0,), 1, :)
-    @test isapprox(S1, S2; rtol = 1e-8)
+    @test flatapprox(S1, S2; rtol = 1e-8)
     @test maximum(abs2.(S1)) > 1.0 # it is still an amplifier
     # the pump operating point also agrees
     @test isapprox(sol1.nonlinear.nodeflux[:],
@@ -955,9 +956,9 @@ end
     sol(noise) = hbsolve(wsl, wpl, srcl, (4,), (8,), mk(noise);
         returnSnoise = true).linearized
     a, b = sol(Passive()), sol(Lossless())
-    @test a.S ≈ b.S rtol = 1e-12
-    @test isapprox(a.QE, b.QE; atol = 1e-12)
-    @test isapprox(a.CM, b.CM; atol = 1e-12)
+    @test flatapprox(a.S, b.S; rtol = 1e-12)
+    @test flatapprox(a.QE, b.QE; atol = 1e-12)
+    @test flatapprox(a.CM, b.CM; atol = 1e-12)
 
     # where the data can be checked, the assertion is held to it
     @test_throws ArgumentError ScatteringParameters(ComplexF64[0 0.5; 0.5 0];
@@ -1183,7 +1184,7 @@ end
             dp.nports, bp.channelentry, bp.channellocal, wmodes, Nmodes,
             bp.nchannels, 0, nrhs, bp.factorlength;
             ndrange = bp.nchannels*Nmodes*nrhs)
-        @test isapprox(got, want; rtol = 1e-12)
+        @test flatapprox(got, want; rtol = 1e-12)
         @test maximum(abs, want) > 0     # or this compares two zeros
     end
 end
@@ -1330,7 +1331,7 @@ end
             dp.nports, bp.channelentry, bp.channellocal, wmodes, Nmodes,
             bp.nchannels, 0, nrhs, bp.factorlength;
             ndrange = bp.nchannels*Nmodes*nrhs)
-        @test isapprox(got, want; rtol = 1e-12)
+        @test flatapprox(got, want; rtol = 1e-12)
         @test maximum(abs, want) > 0
     end
 end
@@ -1374,17 +1375,17 @@ end
     fwd = sens(blockjpa(Cc0), :forward)
     @test maximum(abs, fwd) > 1        # or the comparisons are vacuous
     # the two contraction orders
-    @test isapprox(fwd, sens(blockjpa(Cc0), :reverse); rtol = 1e-10,
+    @test flatapprox(fwd, sens(blockjpa(Cc0), :reverse); rtol = 1e-10,
         norm = v -> maximum(abs, v))
     # the equivalent lumped circuit
-    @test isapprox(fwd, sens(lumpedjpa(Cc0), :forward); rtol = 1e-10,
+    @test flatapprox(fwd, sens(lumpedjpa(Cc0), :forward); rtol = 1e-10,
         norm = v -> maximum(abs, v))
     # central finite differences of a relative perturbation
     S(c) = hbsolve(wsens, wpsens, srcsens, (8,), (16,), c;
         keyedarrays = false, rtol = 1e-13).linearized.S
     h = 1e-6
-    fd = (S(blockjpa(Cc0*(1+h))) .- S(blockjpa(Cc0*(1-h))))./(2*h)
-    @test isapprox(fwd[:,:,1,:], fd; rtol = 1e-6,
+    fd = centraldifference(S(blockjpa(Cc0*(1+h))), S(blockjpa(Cc0*(1-h))), h)
+    @test flatapprox(fwd[:,:,1,:], fd; rtol = 1e-6,
         norm = v -> maximum(abs, v))
     @test maximum(abs, fwd[:,:,2,:]) > 1   # the junction column is live
 end
@@ -1568,7 +1569,7 @@ end
     cold = run()
     warm = run(temperature = 1.0)
     @test warm.Snoise == cold.Snoise
-    @test isapprox(warm.Cnoise,
+    @test flatapprox(warm.Cnoise,
         (2thermaloccupation(w0, 1.0) + 1)*cold.Cnoise;
         rtol = 1e-12)
     # a block states its own temperature and only its channels warm
@@ -1584,7 +1585,7 @@ end
     alone = hblinsolve(wsc, mkc(nothing); keyedarrays = false,
         returnCnoise = true, returnQE = false, returnCM = false,
         returnnbar = false)
-    @test isapprox(alone.Cnoise, cold.Cnoise; rtol = 1e-12)
+    @test flatapprox(alone.Cnoise, cold.Cnoise; rtol = 1e-12)
     # and keyed, it carries the frequency axis like S
     two = hblinsolve(vcat(wsc, 1.05 .* wsc), mkc(nothing);
         returnCnoise = true)
@@ -1689,15 +1690,15 @@ end
     for noise in (NoiseCovariance(Vf), NoiseCovariance((ftab, Vtab)),
             NoiseCovariance(Vf; interpolation = :linear))
         o = run2(two(ScatteringParameters(Sp; zref = Z0, noise = noise)))
-        @test isapprox(o.Cnoise, ref.Cnoise; rtol = 1e-6)
-        @test isapprox(o.QE, ref.QE; rtol = 1e-6)
+        @test flatapprox(o.Cnoise, ref.Cnoise; rtol = 1e-6)
+        @test flatapprox(o.QE, ref.QE; rtol = 1e-6)
         @test isapprox(o.CM, ones(2, 3); atol = 1e-12)
         # the channels of the conjugate kind carry the nbar of the
         # occupation, so they vanish in the vacuum and not otherwise
         @test sum(abs2, o.Snoise[3:4, :, :]) > 0
     end
     cold = run2(two(ScatteringParameters(Sp; zref = Z0, noise = NoiseCovariance(Matrix(Kp)/2))))
-    @test isapprox(cold.Cnoise,
+    @test flatapprox(cold.Cnoise,
         run2(two(ScatteringParameters(Sp; zref = Z0))).Cnoise; rtol = 1e-12)
     @test sum(abs2, cold.Snoise[3:4, :, :]) < 1e-24
 
@@ -1920,7 +1921,7 @@ end
             nports = 1, atol = 10.0)
         st = hbsolve(ws, (wp,), [], (3,), (6,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, tabulated)]))
-        @test isapprox(S(st), S(sb); rtol = 1e-8)
+        @test flatapprox(S(st), S(sb); rtol = 1e-8)
         # the harmonics must begin with zero and ascend, the providers
         # match them, and only a lossless block is admitted
         @test_throws ArgumentError LinearizedScattering([H0, H2], wp; harmonics = [2, 0], nports = 1)
@@ -1947,7 +1948,7 @@ end
         @test all(p -> p isa JC.PiecewiseTabulatedProvider && all(t -> t.extrapolation == :zero, p.tables), blk.providers)
         # the block alone, solved with the pump frequency and no source
         alone = hbsolve(ws, (2pi*fp,), [], (8,), (16,), Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, blk)]))
-        @test maximum(abs, S(alone) .- S(sol)) < 1e-9
+        @test maximum(abs, flat(S(alone)) .- flat(S(sol))) < 1e-9
         @test all(x -> isapprox(abs(x), 1.0; atol = 1e-12), alone.linearized.CM)
         # a solve at one frequency holds one sample of each sideband, and
         # the block states nothing between them: alone it is the junctions
@@ -1956,7 +1957,7 @@ end
         onef = hbsolve(ws[3:3], (2pi*fp,), [(mode = (1,), port = 1, current = ip)], (8,), (16,), jpa; rtol = 1e-14)
         single = LinearizedScattering(onef.linearized, 2pi*fp)
         alonef = hbsolve(ws[3:3], (2pi*fp,), [], (8,), (16,), Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, single)]))
-        @test maximum(abs, S(alonef) .- S(onef)) < 1e-9
+        @test maximum(abs, flat(S(alonef)) .- flat(S(onef))) < 1e-9
         between = JC.evaluatecoveredharmonics!(zeros(ComplexF64, 1, 1, length(single.harmonics), 2), single,
             [ws[3] + pi*fp, ws[3] - 3pi*fp])
         @test maximum(abs, between) == 0
@@ -1971,13 +1972,13 @@ end
         sj = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip/g)], (8,), (16,), cj; rtol = 1e-14)
         cb = Circuit(vcat(front, [(:b, 3, LinearizedScattering(sol.linearized, 2pi*fp; phase = -2pi*fp*tau))]))
         sb = hbsolve(ws, (2pi*fp,), [], (8,), (16,), cb)
-        @test maximum(abs, S(sb) .- S(sj)) < 1e-8
+        @test maximum(abs, flat(S(sb)) .- flat(S(sj))) < 1e-8
         # the phase keyword is the phase of the pump: a source of that
         # phase rotates the conversion entries the same way
         solp = hbsolve(ws, (2pi*fp,), [(mode = (1,), port = 1, current = ip*cis(0.4))], (8,), (16,), jpa; rtol = 1e-14)
         sp = hbsolve(ws, (2pi*fp,), [], (8,), (16,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, LinearizedScattering(sol.linearized, 2pi*fp; phase = 0.4))]))
-        @test maximum(abs, S(sp) .- S(solp)) < 1e-9
+        @test maximum(abs, flat(S(sp)) .- flat(S(solp))) < 1e-9
         # a device with loss is refused, since its noise is not yet a
         # block's, and a solve of several pumps is not one pump
         lossy = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:cc, 1, 2, Capacitor(100.0e-15)),
@@ -2002,7 +2003,7 @@ end
         @test blk.nports == 2 && blk.harmonics == collect(0:2:12)
         alone = hbsolve(ws, (2pi*fp,), [], (6,), (12,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, 2, blk), (:p2, 2, 0, Port(2; Z0 = Z0))]))
-        @test maximum(abs, S(alone) .- S(sol)) < 1e-12
+        @test maximum(abs, flat(S(alone)) .- flat(S(sol))) < 1e-12
         # a line and a pad after the chain: the pump leaves through them
         # without reflection, so the operating point is the chain's own
         g = 10^(-3/20)
@@ -2012,13 +2013,13 @@ end
             Circuit(vcat([(:p1, 1, 0, Port(1; Z0 = Z0)), (:c1, 1, 0, Capacitor(40e-15))], cells, after)); rtol = 1e-14)
         sb = hbsolve(ws, (2pi*fp,), [], (6,), (12,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, 5, blk), after...]))
-        @test maximum(abs, S(sb) .- S(sj)) < 1e-12
+        @test maximum(abs, flat(S(sb)) .- flat(S(sj))) < 1e-12
         @test all(x -> isapprox(abs(x), 1.0; atol = 1e-12), sb.linearized.CM)
         # the ports of the block are selected and ordered by the keyword
         rev = LinearizedScattering(sol.linearized, 2pi*fp; ports = [2, 1])
         srev = hbsolve(ws, (2pi*fp,), [], (6,), (12,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 2, 1, rev), (:p2, 2, 0, Port(2; Z0 = Z0))]))
-        @test maximum(abs, S(srev) .- S(sol)) < 1e-12
+        @test maximum(abs, flat(S(srev)) .- flat(S(sol))) < 1e-12
         # the block is linear, so a pumped junction elsewhere in the
         # circuit is solved with it in place: the chain's output stage as
         # a block in front of a junction resonator driven by the circuit's
@@ -2037,7 +2038,7 @@ end
         # noise, quantum efficiency and commutation relations, alone and
         # inside a circuit, the covariance's correlations between the
         # modes included
-        d(a, b) = maximum(abs, Array(a) .- Array(b))
+        d(a, b) = maximum(abs, flat(a) .- flat(b))
         cmoff(sol) = maximum(abs, abs.(Array(sol.linearized.CM)) .- 1)
         lossy = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:cc, 1, 2, Capacitor(100.0e-15)),
             (:jj, 2, 0, JosephsonJunction(1000.0e-12)), (:cj, 2, 0, Capacitor(1000.0e-15)), (:r, 2, 0, Resistor(2.0e4))])
@@ -2125,7 +2126,7 @@ end
             harmonics = blk3.harmonics, nports = 2, zref = Z0, noise = Lossless()), 4; band = (2pi*4.5e9, 2pi*9.5e9))
         modes = collect(JosephsonCircuits.AxisKeys.axiskeys(s3.linearized.S, 1))
         inband = [findfirst(==(m), modes) for m in ((0,), (-2,))]
-        db(a, b) = maximum(abs, Array(a)[inband, :, inband, :, :] .- Array(b)[inband, :, inband, :, :])
+        db(a, b) = maximum(abs, flat(Array(a)[inband, :, inband, :, :]) .- flat(Array(b)[inband, :, inband, :, :]))
         fb = hbsolve(ws3, (2pi*fp2,), [], (6,), (12,),
             Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)), (:b, 1, 2, fit3), (:p2, 2, 0, Port(2; Z0 = Z0))]); returnCnoise = true)
         # the scattering parameters are the fit's tight part; what the
@@ -2187,8 +2188,8 @@ end
             Circuit(vcat([(:p1, 1, 0, Port(1; Z0 = Z0))], c, jpa)); returnCnoise = true, keyedarrays = false)
         block = solve([(:pad, 1, 2, pad)])
         lumped = solve([(:r1a, 1, 4, Resistor(R1)), (:r2, 4, 0, Resistor(R2)), (:r1b, 4, 2, Resistor(R1))])
-        @test isapprox(block.linearized.S, lumped.linearized.S; atol = 1e-9)
-        @test isapprox(block.linearized.Cnoise, lumped.linearized.Cnoise; atol = 1e-8)
+        @test flatapprox(block.linearized.S, lumped.linearized.S; atol = 1e-9)
+        @test flatapprox(block.linearized.Cnoise, lumped.linearized.Cnoise; atol = 1e-8)
     end
 end
 
@@ -2297,8 +2298,8 @@ end
         r = ScatteringParameters(H0; zref = Z0, noise = isnothing(V) ? Lossless() : NoiseCovariance(V))
         ob = hblinsolve([2pi*0.4e9], one(b); keyedarrays = false, returnCnoise = true)
         or = hblinsolve([2pi*0.4e9], one(r); keyedarrays = false, returnCnoise = true)
-        @test maximum(abs, ob.S .- or.S) < 1e-12
-        @test maximum(abs, ob.Cnoise .- or.Cnoise) < 1e-12
+        @test maximum(abs, flat(ob.S) .- flat(or.S)) < 1e-12
+        @test maximum(abs, flat(ob.Cnoise) .- flat(or.Cnoise)) < 1e-12
     end
     # a block with very little loss emits very little noise, not none
     delta = 1e-9
@@ -2591,7 +2592,7 @@ end
                 JC.scatteringvalues!(view(host, :, i), d.lsys.scattering,
                     [v[i]], JC.ScatteringWorkspace())
             end
-            @test isapprox(kernel, host; rtol = 1e-14)
+            @test flatapprox(kernel, host; rtol = 1e-14)
             reflection.(kernel[q, :])
         end
     end

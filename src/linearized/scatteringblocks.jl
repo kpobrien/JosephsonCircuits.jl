@@ -1349,11 +1349,16 @@ function checkcovarianceentries(block::LinearizedScattering, V::AbstractMatrix, 
 end
 
 # a provider at the signed frequencies its data covers, into
-# `dest[:, :, i]`, and zero where it does not
-function evaluatecovered!(dest::AbstractArray{Complex{Float64},3}, p::AbstractMatrixProvider, ws::AbstractVector)
+# `dest[:, :, i]`, and zero where it does not; compiled once for every
+# provider, whose own method evaluates it
+Base.@nospecializeinfer function evaluatecovered!(dest::AbstractArray{Complex{Float64},3},
+        @nospecialize(p::AbstractMatrixProvider), ws::AbstractVector)
     n = size(dest, 1)
     fill!(dest, 0)
-    inside = [providercovers(p, w) for w in ws]
+    inside = fill(false, length(ws))
+    for i in eachindex(ws)
+        inside[i] = providercovers(p, ws[i])
+    end
     any(inside) || return dest
     buf = Array{Complex{Float64},3}(undef, n, n, count(inside))
     evaluateprovider!(buf, p, ws[inside])
@@ -1372,18 +1377,22 @@ ladderimage(k::Int, wp::Real, nu::Real) = -nu - k*wp
 # of a real wave obeys `V_k(-nu - k wp) = transpose(V_k(nu))` (see
 # conjugateladder), so data of one sign states the noise at the other,
 # which a covariance built from a solve needs, holding its rows at the
-# modes of the solve and not at their conjugates
-function evaluatecoveredcovariance!(dest::AbstractArray{Complex{Float64},3}, p::AbstractMatrixProvider,
-        k::Int, wp::Real, ws::AbstractVector)
+# modes of the solve and not at their conjugates; compiled once for every
+# provider, as `evaluatecovered!` is
+Base.@nospecializeinfer function evaluatecoveredcovariance!(dest::AbstractArray{Complex{Float64},3},
+        @nospecialize(p::AbstractMatrixProvider), k::Int, wp::Real, ws::AbstractVector)
     n = size(dest, 1)
     fill!(dest, 0)
-    inside = [providercovers(p, w) for w in ws]
+    inside, mirrored = fill(false, length(ws)), fill(false, length(ws))
+    for i in eachindex(ws)
+        inside[i] = providercovers(p, ws[i])
+        mirrored[i] = !inside[i] && providercovers(p, ladderimage(k, wp, ws[i]))
+    end
     if any(inside)
         buf = Array{Complex{Float64},3}(undef, n, n, count(inside))
         evaluateprovider!(buf, p, [ws[i] for i in eachindex(ws) if inside[i]])
         dest[:, :, inside] .= buf
     end
-    mirrored = [!inside[i] && providercovers(p, ladderimage(k, wp, ws[i])) for i in eachindex(ws)]
     if any(mirrored)
         buf = Array{Complex{Float64},3}(undef, n, n, count(mirrored))
         evaluateprovider!(buf, p, [ladderimage(k, wp, ws[i]) for i in eachindex(ws) if mirrored[i]])
@@ -1871,11 +1880,14 @@ Base.@nospecializeinfer function checkdeclaration(@nospecialize(block::Scatterin
     isempty(unchecked) && return nothing
     n = block.nports
     stated = statednoise(block)
-    lossless, atol = block.noise isa Lossless, block.atol
+    lossless, atol = block.noise isa Lossless, noiseatol(block)::Float64
+    completed = stated && block.noise.completed::Bool
     chunk = 64
     S = Array{Complex{Float64},3}(undef, n, n, min(chunk, length(unchecked)))
     V = stated ? similar(S) : nothing
-    W = Vector{Complex{Float64}}(undef, n*n)
+    # scratch of the tests, which the frequencies share
+    W, K = Vector{Complex{Float64}}(undef, n*n), Matrix{Complex{Float64}}(undef, n, n)
+    r = Vector{Float64}(undef, n)
     for lo in 1:chunk:length(unchecked)
         wc = view(unchecked, lo:min(lo + chunk - 1, length(unchecked)))
         Sc = view(S, :, :, 1:length(wc))
@@ -1883,10 +1895,10 @@ Base.@nospecializeinfer function checkdeclaration(@nospecialize(block::Scatterin
         stated && evaluatecovariance!(view(V, :, :, 1:length(wc)), block, wc, absws)
         for k in eachindex(wc)
             Sk = view(Sc, :, :, k)
-            (!stated && (lossless ? unitaritydeviation(Sk) <= atol :
-                passivitymet!(W, Sk, atol))) && continue
-            checkblockcontract(block, Sk, stated ? view(V, :, :, k) : nothing,
-                wc[k]; name = name, remedy = interpolationremedy(block))
+            Vk = isnothing(V) ? nothing : view(V, :, :, k)
+            met = !isnothing(Vk) ? statednoisemet!(W, K, r, Vk, Sk, atol, completed) :
+                lossless ? unitaritydeviation(Sk) <= atol : passivitymet!(W, Sk, atol)
+            met || checkblockcontract(block, Sk, Vk, wc[k]; name = name, remedy = interpolationremedy(block))
         end
     end
     return nothing
@@ -1916,11 +1928,11 @@ end
 chordal(p::ConstantMatrixProvider) = true
 chordal(p::TabulatedMatrixProvider) = p.interpolation == :linear
 chordal(p::PiecewiseTabulatedProvider) = all(chordal, p.tables)
-# what a refusal of the data `block` holds between its samples adds: the
-# forms which keep a table passive there
+# what a refusal of the data `block` holds between its samples adds: what
+# makes a table pass there
 interpolationremedy(block::ScatteringParameters) =
     isstored(block.provider) && !statednoise(block) && !chordal(unrotated(block.provider)) ?
-    " The table is held wherever its interpolant is read, which between passive samples is passive by its form only for interpolation = :linear; give that, or declare noise = Lossless() for a lossless table, whose interpolant is bounded where it is built." : ""
+    " The table is held wherever its interpolant is read, and a cubic through passive samples can exceed them. Sample it more finely, or state its accuracy as `atol`; interpolation = :linear keeps passive samples passive, at a larger error." : ""
 # the frequencies of `ws` at which the stored provider `p` holds no data,
 # read at the signed frequency for a natively signed block and at its
 # magnitude otherwise

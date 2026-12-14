@@ -80,16 +80,18 @@ function blockquality(entries, a, b, input, layout, rowmax, diagonal, ::Type{T},
     scaled(r, c) = iszero(rowmax[start + r - 1]) ? zero(T) :
         entry(r, c)/rowmax[start + r - 1]
     mode = blockmode(layout, input, a)
+    # the magnitudes as numbers of known type whatever the entries are
+    magnitude(x) = Float64(abs(x))::Float64
     quality = Inf
     if diagonal
         if mode isa ScalarModes
             for r in 1:m
-                quality = min(quality, abs(scaled(r, r)))
+                quality = min(quality, magnitude(scaled(r, r)))
             end
         else
             for (s, w) in zip(mode.starts, mode.widths)
                 if w == 1
-                    quality = min(quality, abs(scaled(s, s)))
+                    quality = min(quality, magnitude(scaled(s, s)))
                 else
                     x = scaled(s, s)
                     y = scaled(s, s + 1)
@@ -101,7 +103,7 @@ function blockquality(entries, a, b, input, layout, rowmax, diagonal, ::Type{T},
                         y, v = v, y
                     end
                     iszero(x) && return 0.0
-                    quality = min(quality, abs(x), abs(v - (z/x)*y))
+                    quality = min(quality, magnitude(x), magnitude(v - (z/x)*y))
                 end
             end
         end
@@ -115,19 +117,19 @@ function blockquality(entries, a, b, input, layout, rowmax, diagonal, ::Type{T},
             lu!(D; check = false)
         issuccess(L) || return 0.0
         for r in 1:m
-            quality = min(quality, abs(D[r, r]))
+            quality = min(quality, magnitude(D[r, r]))
         end
     end
-    isfinite(quality) ? Float64(quality) : 0.0
+    isfinite(quality) ? quality : 0.0
 end
 
 """
-    leadingpivots(entry, leading, original)
+    groupedpivots(entry, blocks, original)
 
-The pivot of each block of `leading` on the scale of its diagonal entry,
-`|pivot|/|entry(a, a)|`, in the elimination, in the order of `leading`,
-of the matrix of first entries, `entry(a, b)`, of its group: the blocks
-of `leading` which the blocks of `original` join. The blocks of the
+The pivot of each block of `blocks` on the scale of its diagonal entry,
+`|pivot|/|entry(a, a)|`, in the elimination, in the order of `blocks`,
+of the matrix of first entries, `entry(a, b)`, of its group: those of
+`blocks` which the blocks of `original` join. The blocks of the
 promoted currents of a group of coupled inductors are its inductance
 matrix at every mode, so their pivots are those of the inductance matrix,
 which perfect coupling makes singular. The ratio does not depend on how
@@ -144,17 +146,17 @@ entry which is not finite, given or a fill which overflows, is eliminated
 as any other: a pivot it makes not finite is zero, and so is every pivot
 of the group after it.
 """
-function leadingpivots(entry, leading, original)
+function groupedpivots(entry, blocks, original)
     pivots = Dict{Int,Float64}()
-    isempty(leading) && return pivots
-    groups, stored = joinedgroups(leading, original)
+    isempty(blocks) && return pivots
+    groups, stored = joinedgroups(blocks, original)
     for group in groups
-        members = leading[group]
+        members = blocks[group]
         sparsepivots!(pivots, entry, members, stored[group])
     end
     return pivots
 end
-# The pivots of `leadingpivots` of the group `members`, whose `k`th block
+# The pivots of `groupedpivots` of the group `members`, whose `k`th block
 # stores the blocks `stored[k]`, eliminated on its stored entries and their
 # fill, each updated at each step as the dense matrix of the group would
 # be. The updates of the dense matrix this leaves out subtract products
@@ -215,17 +217,14 @@ function sparsepivots!(pivots, entry, members, at, firsts::Vector{C}) where C
     end
     return pivots
 end
-# the groups of `leading` the blocks of `original` join, as `leadingpivots`,
-# in the order of their first blocks in `leading`
-leadinggroups(leading, original) =
-    [leading[group] for group in first(joinedgroups(leading, original))]
-# the groups of `leadinggroups` as positions in `leading`, and the blocks of
-# `leading` which each block of `leading` stores
-function joinedgroups(leading, original)
-    position = Dict(c => i for (i, c) in enumerate(leading))
-    stored = [eltype(leading)[] for _ in leading]
+# the groups of `blocks` which the blocks of `original` join, as positions in
+# `blocks`, in the order of their first blocks there, and the blocks of
+# `blocks` which each of them stores
+function joinedgroups(blocks, original)
+    position = Dict(c => i for (i, c) in enumerate(blocks))
+    stored = [eltype(blocks)[] for _ in blocks]
     # each group's root is its first block
-    root = collect(eachindex(leading))
+    root = collect(eachindex(blocks))
     function find(i)
         while root[i] != i
             root[i] = root[root[i]]
@@ -242,7 +241,7 @@ function joinedgroups(leading, original)
     end
     group = Dict{Int,Int}()
     groups = Vector{Int}[]
-    for i in eachindex(leading)
+    for i in eachindex(blocks)
         g = get!(group, find(i), length(groups) + 1)
         g > length(groups) && push!(groups, Int[])
         push!(groups[g], i)
@@ -251,51 +250,23 @@ function joinedgroups(leading, original)
 end
 
 """
-    admitleading(entry, leading, original, ::Type{T};
-        threshold = sqrt(eps(real(T))))
+    coupledblocks(entry, currents, original)
 
-The blocks of `leading` which are eliminated first ([`symbolic`](@ref)):
-each group of them whose every pivot is at least `threshold` of its
-diagonal entry (`leadingpivots`), the smallest pivot on the rows' scale
-a conservative match takes (`matchblocks`). A group of coupled
-inductors which perfect coupling makes singular is eliminated with the
-other blocks, in their order.
+The promoted current blocks `currents` with their pivots on the scale of
+their diagonal entries in the inductance matrices of their groups
+(`groupedpivots`), by which the matching judges their diagonal blocks too
+(`matchblocks`): a pair of coupled current blocks whose inductance matrix
+perfect coupling makes singular eliminates, one after the other, to a
+pivot of cancellation however well each diagonal block pivots on its own.
+The pivots do not depend on how the rows and columns are scaled, and the
+groups are those the matrix's blocks join, whatever the circuit's
+topology. A block whose pivot is zero (`groupedpivots`), an inductance
+matrix singular to the rounding of its elimination, is left out and keeps
+its own rows: its cancellation is exact, a pivot the factors replace and
+delay as they do any pivot which vanishes.
 """
-function admitleading(entry, leading, original, ::Type{T};
-        threshold = sqrt(eps(real(T)))) where T
-    isempty(leading) && return Int[]
-    pivots = leadingpivots(entry, leading, original)
-    admitted = Int[]
-    for members in leadinggroups(leading, original)
-        all(c -> pivots[c] >= threshold, members) && append!(admitted, members)
-    end
-    return filter(in(admitted), leading)
-end
-"""
-    coupledblocks(entry, leading, original, ::Type{T}; currents = Int[],
-        threshold = sqrt(eps(real(T))))
-
-The promoted current blocks which are not eliminated first, those of
-`leading` which `admitleading` does not admit and the blocks `currents`,
-with their pivots on the scale of their diagonal entries in the
-inductance matrices of their groups (`leadingpivots`), by which the
-matching judges their diagonal blocks too (`matchblocks`): a pair of
-coupled current blocks whose inductance matrix perfect coupling makes
-singular eliminates, one after the other, to a pivot of cancellation
-however well each diagonal block pivots on its own. The pivots do not
-depend on how the rows and columns are scaled, and the groups are those
-the matrix's blocks join, whatever the circuit's topology. A block whose
-pivot is zero (`leadingpivots`), an inductance matrix singular to the
-rounding of its elimination, is left out and keeps its own rows: its
-cancellation is exact, a pivot the factors replace and delay as they do
-any pivot which vanishes.
-"""
-function coupledblocks(entry, leading, original, ::Type{T}; currents = Int[],
-        threshold = sqrt(eps(real(T)))) where T
-    admitted = admitleading(entry, leading, original, T; threshold)
-    blocks = sort!(unique!(vcat(filter(!in(admitted), leading), currents)))
-    return filter(((_, pivot),) -> pivot > 0, leadingpivots(entry, blocks, original))
-end
+coupledblocks(entry, currents, original) =
+    filter(((_, pivot),) -> pivot > 0, groupedpivots(entry, currents, original))
 
 # Whether the matching `roworder` sends every direct solve of its factors
 # to the check: where it moved a row block and judged no coupled current
@@ -314,7 +285,7 @@ The row matching `roworder` which `matchblocks` made judging the coupled
 current blocks `coupled` by their pivots in their groups, where the
 matching by the blocks' own pivots, `rematch()`, needs it, and
 `rematch()` otherwise. It is needed where the smallest pivot
-(`leadingpivots`) of the group of the coupled blocks and the blocks either
+(`groupedpivots`) of the group of the coupled blocks and the blocks either
 matching moves, with the rows of `rematch()`, in the elimination order of
 its plan, `order(rematch())`, of the first entries `entry(a, b)`, is below
 `threshold`, the smallest pivot a conservative match takes. A coupled
@@ -324,12 +295,13 @@ a node block the plan eliminates before the pair adds to the pair's
 pivots, and its elimination lifts that cancellation, where the move would
 put a row of the pair on a pivot that grows the factors.
 """
-function coupledmoves(entry, roworder, rematch, order, original, coupled, ::Type{T};
+function coupledmoves(@nospecialize(entry), roworder, @nospecialize(rematch),
+        @nospecialize(order), original, coupled, ::Type{T};
         threshold = sqrt(eps(real(T)))) where T
     (isempty(coupled) || all(k -> roworder[k] == k, eachindex(roworder))) && return roworder
-    own = rematch()
+    own = rematch()::Vector{Int}
     own == roworder && return roworder
-    position = invperm(order(own))
+    position = invperm(order(own)::Vector{Int})
     group = sort!(unique!(vcat(collect(keys(coupled)),
         [c for c in eachindex(roworder) if roworder[c] != c || own[c] != c])); by = c -> position[c])
     # the group's blocks with the row block own[c] at the column block c,
@@ -347,18 +319,16 @@ function coupledmoves(entry, roworder, rematch, order, original, coupled, ::Type
             ingroup[column[r]] && ingroup[b] && (blocks[(column[r], b)] = true)
         end
     end
-    pivots = leadingpivots((a, b) -> entry(own[a], b), group, blocks)
+    pivots = groupedpivots((a, b) -> entry(own[a], b), group, blocks)
     return minimum(c -> pivots[c], group) < threshold ? roworder : own
 end
 
 # `threshold` is the smallest pivot on the rows' scale a conservative match
 # takes, `smallest` the smallest an incomplete one retries with. The
-# blocks `leading`, eliminated first ([`symbolic`](@ref)), keep their own
-# rows, and so do the blocks they touch, whose diagonals their elimination
-# fills: with promoted currents, with the inverse inductances of the nodal
-# formulation. The diagonal block of each block of `coupled`, the promoted
-# currents not eliminated first, is judged by its pivot in its group too,
-# the smaller of the two (`coupledblocks`).
+# pairs of blocks `paired` exchange their rows whatever their values, and no
+# other block takes them (`JC.pairedcurrents`). The diagonal block of each
+# block of `coupled`, a sweep's promoted currents, is judged by its pivot in
+# its group too, the smaller of the two (`coupledblocks`).
 function matchblocks(original, input, layout, rowmax, entry, ::Type{T}; kwargs...) where T
     # Candidate LU overwrites its matrix. Refill one scratch block per width
     # instead of allocating a dense matrix for each node.
@@ -367,31 +337,31 @@ function matchblocks(original, input, layout, rowmax, entry, ::Type{T}; kwargs..
     return matchblocks(good, original, input, T; kwargs...)
 end
 # the matching of the row blocks to the column blocks by the qualities
-# `good(a, b)` of the candidate blocks
-function matchblocks(good::Function, original, input, ::Type{T};
+# `good(a, b)` of the candidate blocks, compiled once for every `good`,
+# which the analysis calls once a candidate
+function matchblocks(@nospecialize(good::Function), original, input, ::Type{T};
         threshold = sqrt(eps(real(T))), smallest = eps(real(T)),
-        leading = Int[], coupled = Dict{Int,Float64}()) where T
+        paired = Tuple{Int,Int}[], coupled = Dict{Int,Float64}()) where T
     N = blockcount(input)
-    identity = collect(1:N)
     assignment = zeros(Int, N)
     owner = zeros(Int, N)
     diagonal = zeros(Float64, N)
-    isleading = falses(N)
-    isleading[leading] .= true
-    fixed = copy(isleading)
-    for (a, b) in keys(original)
-        isleading[a] && (fixed[b] = true)
-        isleading[b] && (fixed[a] = true)
+    fixed = falses(N)
+    for (a, b) in paired
+        assignment[a], assignment[b] = b, a
+        owner[a], owner[b] = b, a
+        fixed[a] = fixed[b] = true
     end
     for k in 1:N
-        diagonal[k] = fixed[k] ? Inf : haskey(original, (k, k)) ?
-            min(good(k, k), get(coupled, k, Inf)) : 0.0
+        fixed[k] && continue
+        diagonal[k] = haskey(original, (k, k)) ?
+            min(good(k, k)::Float64, get(coupled, k, Inf)) : 0.0
         if diagonal[k] >= threshold
             assignment[k] = k
             owner[k] = k
         end
     end
-    all(!iszero, assignment) && return identity
+    all(!iszero, assignment) && return assignment
     rows = [Int[] for _ in 1:N]
     for (a, b) in keys(original)
         blockwidth(input, a) == blockwidth(input, b) && push!(rows[b], a)
@@ -418,7 +388,10 @@ function matchblocks(good::Function, original, input, ::Type{T};
                 b = queue[head]
                 head += 1
                 if !isassigned(candidates, b)
-                    scores = [(a == b ? diagonal[b] : good(a, b), a) for a in rows[b]]
+                    scores = Tuple{Float64,Int}[]
+                    for a in rows[b]
+                        push!(scores, (a == b ? diagonal[b] : good(a, b)::Float64, a))
+                    end
                     filter!(v -> first(v) >= smallest, scores)
                     sort!(scores; by = v -> (-first(v), last(v)))
                     candidates[b] = scores
@@ -453,11 +426,12 @@ function matchblocks(good::Function, original, input, ::Type{T};
         end
         complete && return assignment
     end
-    return identity
+    # no matching: each block its own rows but the paired ones
+    return [fixed[k] ? assignment[k] : k for k in 1:N]
 end
 
 function matchblocks(A::Union{SparseMatrixCSC,EquilibratedMatrix}, original, input, layout;
-        leading = Int[], coupled = Dict{Int,Float64}())
+        paired = Tuple{Int,Int}[], coupled = Dict{Int,Float64}())
     T = eltype(A)
     P = storedpattern(A)
     rowmax = zeros(Float64, size(A, 1))
@@ -470,5 +444,5 @@ function matchblocks(A::Union{SparseMatrixCSC,EquilibratedMatrix}, original, inp
         co = blockstart(input, b) - 1
         SparseBlockEntries(A, ro, co)
     end
-    matchblocks(original, input, layout, rowmax, entries, T; leading, coupled)
+    matchblocks(original, input, layout, rowmax, entries, T; paired, coupled)
 end

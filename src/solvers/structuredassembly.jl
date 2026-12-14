@@ -12,7 +12,9 @@ end
 # `pieces` decodes the rows of a node, the same for every node: the part
 # (real or imaginary), the width and the mode of each row. The stencils
 # are sorted by their row node; those of node `a` are
-# `rowstencils[a]:rowstencils[a + 1] - 1`.
+# `rowstencils[a]:rowstencils[a + 1] - 1`. `input` holds their blocks, each
+# its own slot of the input blocks, and `diagonal` whether each is compact,
+# as a schedule holds those of the factors' slots.
 struct DirectPlan{M,L}
     m::Int
     n::Int
@@ -21,6 +23,8 @@ struct DirectPlan{M,L}
     pieces::@NamedTuple{rows::Int, dr::Vector{Int}, wr::Vector{Int}, mode::Vector{Int}}
     stencils::Vector{DirectStencil}
     rowstencils::Vector{Int}
+    input::Vector{InputBlock}
+    diagonal::BitVector
 end
 struct InputBlocks{T}
     blocks::Vector{Matrix{T}}
@@ -48,15 +52,12 @@ mutable struct DirectSource{T,P,J,C}
     # from, `(symbolic, schedule)`, which the storage bound and the device
     # factors share (`sourceschedule`), or `nothing`
     schedule::Any
-    # the analysis' row matching, leading blocks and workers, and the
-    # blocks its factorizations delayed to the end of the order (`delay!`),
+    # the analysis' row matching and workers, and the blocks its
+    # factorizations delayed to the end of the order (`delay!`),
     # by their node, not their step
     roworder::Vector{Int}
-    leading::Vector{Int}
     workers::Int
     delayed::Vector{Int}
-    # whether the matching sends every direct solve to the check (`ownmoves`)
-    checkmoved::Bool
     # the memory budget the factors were admitted in (`JC.sizedcoupling`),
     # which a delay's analysis is held to, `typemax(Int)` where none was
     budget::Int
@@ -86,34 +87,51 @@ function directsource(::Type{T}, pcplan, keep::AbstractMatrix{Bool}, sys,
         Nfreq, JC.CPU())
     m = JC.noderows(layout)
     N = layout.dim÷Nmodes
-    linear, original, junctionpairs = inputpattern(sys, Nmodes, N,
-        js.hostpairptr, js.hostpairrow, couplesmodes(ami, amc, keep, Nmodes))
-    mode = layoutmodeblocks(layout, m)
+    # one of two types, by value: what is made of it below is compiled for
+    # the one at run time
+    mode = Base.inferencebarrier(layoutmodeblocks(layout, m))
+    stencils, lin, rowstencils = directstencils(T, linearmatrices(sys), m, Int(Nmodes), N,
+        modecolumns(mode)::Int, js.hostpairptr, js.hostpairrow,
+        couplesmodes(ami, amc, keep, Nmodes))
+    lead = JC.realslottable(layout, Nmodes)[1:m]
+    pieces = (rows = m, dr = Int[x[1] for x in lead], wr = Int[x[2] for x in lead],
+        mode = Int[x[4] for x in lead])
+    dp = DirectPlan(m, m*N, mode, layout, pieces, stencils, rowstencils,
+        [st.block for st in stencils], BitVector(st.block.diagonal for st in stencils))
+    # the element type only: the system's phases need not be set yet
+    C = eltype(sys.cosfd)
+    source = DirectSource{T,typeof(dp),typeof(js),C}(dp, js, lin, C[], nothing, f, nothing,
+        nothing, nothing, nothing, 0.0, nothing, Int[], 1, Int[], typemax(Int))
+    return JC.refreshcoupling!(source, nothing, sys)::DirectSource
+end
+# the matrices of the linear terms of `sys`: what the plan of a source and
+# the refresh of its linear blocks read of the system, whose type holds the
+# transforms of its tones as well
+linearmatrices(sys) = (sys.invLnm, sys.Gnm, sys.Cnm)
+# The stencils of a source's plan, the storage of their linear blocks and
+# the stencils of each row node, from the patterns of the `matrices` of the
+# linear terms and the pair table of the junctions; a block diagonal in the
+# modes has `columns` columns.
+function directstencils(::Type{T}, matrices, m::Int, Nmodes::Int, N::Int, columns::Int,
+        pairptr, pairrow, coupled::Bool) where T
+    linear, original, junctionpairs = inputpattern(matrices, Nmodes, N, pairptr, pairrow,
+        coupled)
     stencils = DirectStencil[]
     lin = Matrix{T}[]
     for (k, ((a, b), diagonal)) in enumerate(sort!(collect(original); by = first))
         b = InputBlock(a, b, k, diagonal)
         pair = (Int(b.row), Int(b.col))
         diag = get(linear, pair, true)
-        push!(stencils, DirectStencil(b, pair in junctionpairs, diag, longcolumns(sys, pair[2], Nmodes)))
+        push!(stencils, DirectStencil(b, pair in junctionpairs, diag, longcolumns(matrices, pair[2], Nmodes)))
         push!(lin, haskey(linear, pair) ? zeros(T, m,
-            diag ? modecolumns(mode) : m) : zeros(T, 0, 0))
+            diag ? columns : m) : zeros(T, 0, 0))
     end
-    lead = JC.realslottable(layout, Nmodes)[1:m]
-    pieces = (rows = m, dr = Int[x[1] for x in lead], wr = Int[x[2] for x in lead],
-        mode = Int[x[4] for x in lead])
     rowstencils = zeros(Int, N + 1)
     rowstencils[1] = 1
     for st in stencils
         rowstencils[Int(st.block.row) + 1] += 1
     end
-    rowstencils = cumsum(rowstencils)
-    dp = DirectPlan(m, m*N, mode, layout, pieces, stencils, rowstencils)
-    # the element type only: the system's phases need not be set yet
-    C = eltype(sys.cosfd)
-    source = DirectSource{T,typeof(dp),typeof(js),C}(dp, js, lin, C[], nothing, f, nothing,
-        nothing, nothing, nothing, 0.0, nothing, Int[], Int[], 1, Int[], false, typemax(Int))
-    JC.refreshcoupling!(source, nothing, sys)
+    return stencils, lin, cumsum(rowstencils)
 end
 
 # The node pairs of the input blocks and the kind of each block, from the
@@ -123,12 +141,11 @@ end
 # junction's pair being dense where the pump `coupled` the modes, and
 # `junctionpairs` holds the pairs a junction stamps, from its pair table
 # (`JC.junctionpairtable`).
-function inputpattern(sys, Nmodes::Integer, N::Integer, pairptr, pairrow,
+function inputpattern(matrices, Nmodes::Integer, N::Integer, pairptr, pairrow,
     coupled::Bool)
     # the pairs of each column node `b` gathered over its columns of the
     # three matrices, `seen` and `diagonal` per row node, then stored
     linear = Dict{Tuple{Int,Int},Bool}()
-    matrices = (sys.invLnm, sys.Gnm, sys.Cnm)
     seen = falses(maximum(A -> cld(size(A, 1), Nmodes), matrices))
     diagonal = trues(length(seen))
     rows = Int[]
@@ -208,14 +225,14 @@ end
 Base.@propagate_inbounds storedposition(mode, r, c, m,
     diagonal) = diagonal ? modeoffset(mode, r, c, m) : r + (c - 1)*m
 
-# Whether a column of the node `b` in any of the linear matrices of `sys`
+# Whether a column of the node `b` in any of the linear `matrices`
 # holds more than `SEEKSCAN` rows: a hub's, which many stencils read a
 # few rows of, and whose cursor `seekrow` starts by bisection, so that it
 # is not scanned from its start by each. A shorter column, which the cursor
 # steps over as fast, starts at its first row.
 const SEEKSCAN = 16
-function longcolumns(sys, b::Integer, Nmodes::Integer)
-    for A in (sys.invLnm, sys.Gnm, sys.Cnm), j in (b - 1)*Nmodes + 1:min(b*Nmodes, size(A, 2))
+function longcolumns(matrices, b::Integer, Nmodes::Integer)
+    for A in matrices, j in (b - 1)*Nmodes + 1:min(b*Nmodes, size(A, 2))
         length(nzrange(A, j)) > SEEKSCAN && return true
     end
     return false
@@ -255,9 +272,12 @@ struct ColumnSeek end
 @inline columnstart(::ColumnHead, A, j, layout, ri) = first(nzrange(A, j))
 @inline columnstart(::ColumnSeek, A, j, layout, ri) = seekrow(A, j, layout, ri)
 
-# the linear block `L` of the stencil `st` at the system's values, with
-# the shift `σ`
-@inline function refreshlinear!(L::Matrix{T}, start, st::DirectStencil, plan, sys, σ) where T
+# the linear block `L` of the stencil `st` at the values of the linear
+# `matrices` and the diagonals `w` and `w2` of the frequencies and their
+# squares, with the shift `σ`
+@inline function refreshlinear!(L::Matrix{T}, start, st::DirectStencil, plan, matrices, w, w2,
+        σ) where T
+    invL, G, C = matrices
     layout = plan.layout
     m = plan.m
     mode = plan.modeblocks
@@ -269,40 +289,45 @@ struct ColumnSeek end
         ci = co + c
         j = Int(layout.inv[ci])
         dc = ci - Int(layout.ptr[j])
-        pl = columnstart(start, sys.invLnm, j, layout, ro + lo)
-        pg = columnstart(start, sys.Gnm, j, layout, ro + lo)
-        pc = columnstart(start, sys.Cnm, j, layout, ro + lo)
+        pl = columnstart(start, invL, j, layout, ro + lo)
+        pg = columnstart(start, G, j, layout, ro + lo)
+        pc = columnstart(start, C, j, layout, ro + lo)
         for r in lo:hi
             ri = ro + r
             i = Int(layout.inv[ri])
             dr = ri - Int(layout.ptr[i])
-            l, pl = storedentry(sys.invLnm, j, i, pl)
-            g, pg = storedentry(sys.Gnm, j, i, pg)
-            cnm, pc = storedentry(sys.Cnm, j, i, pc)
+            l, pl = storedentry(invL, j, i, pl)
+            g, pg = storedentry(G, j, i, pg)
+            cnm, pc = storedentry(C, j, i, pc)
             if !iszero(σ)
                 # K(jw + σ): invL + σG + σ²C, and jw(G + 2σC)
                 l += σ*g + σ^2*cnm
                 g += 2σ*cnm
             end
             v = JC.realblockterm(l, dr, dc)
-            v += JC.realblockterm((im*sys.wmodesm.diag[j])*g, dr, dc)
-            v += JC.realblockterm((-sys.wmodes2m.diag[j])*cnm, dr, dc)
+            v += JC.realblockterm((im*w[j])*g, dr, dc)
+            v += JC.realblockterm((-w2[j])*cnm, dr, dc)
             L[storedposition(mode, r, c, m, st.lineardiagonal)] = T(v)
         end
     end
     return L
 end
 
-function JC.refreshcoupling!(S::DirectSource{T}, unused, sys) where T
-    JC.refreshvalues!(S.junctions, sys.Ljb, sys.Lscale)
-    plan = S.plan
+function refreshlinears!(linear, plan, matrices, w, w2, σ)
     for (k, st) in enumerate(plan.stencils)
-        L = S.linear[k]
+        L = linear[k]
         isempty(L) && continue
         # the start of a column's cursor, chosen once per stencil
-        st.seek ? refreshlinear!(L, ColumnSeek(), st, plan, sys, S.shift) :
-            refreshlinear!(L, ColumnHead(), st, plan, sys, S.shift)
+        st.seek ? refreshlinear!(L, ColumnSeek(), st, plan, matrices, w, w2, σ) :
+            refreshlinear!(L, ColumnHead(), st, plan, matrices, w, w2, σ)
     end
+    return linear
+end
+
+function JC.refreshcoupling!(S::DirectSource, unused, sys)
+    JC.refreshvalues!(S.junctions, sys.Ljb, sys.Lscale)
+    refreshlinears!(S.linear, S.plan, linearmatrices(sys), sys.wmodesm.diag,
+        sys.wmodes2m.diag, S.shift)
     S.matrix = nothing
     S.inputs = nothing
     S.system = sys.nonlineartermplan.backend isa JC.CPU ? nothing : sys
@@ -375,9 +400,14 @@ piecework(S::DirectSource, ctx) =
                 cx[s] = coef*Wj[s, jb]
             end
             inputentries(mode, m, diagonal) do r, c
-                e = storedposition(mode, r, c, m, ctx.compact)
-                acc[e] += f1[e]*cx[sel1[e]]
-                acc[e] += f2[e]*cx[sel2[e]]
+                # the tables hold an entry of every position, and read the
+                # coefficients in `cx`; the closure takes no `@inbounds`
+                # from outside it
+                @inbounds begin
+                    e = storedposition(mode, r, c, m, ctx.compact)
+                    acc[e] += f1[e]*cx[sel1[e]]
+                    acc[e] += f2[e]*cx[sel2[e]]
+                end
             end
         end
     end
@@ -397,12 +427,14 @@ end
 
 # Initial matching stores only the original blocks, in their compact layout.
 # Refactors stamp the same entries into the selected elimination schedule.
-@inline inputstorage(F::Factors, k) = begin
-    slot = Int(F.symbolic.input[k].slot)
-    slot, F.symbolic.diagonal[slot]
-end
-@inline inputstorage(W::InputBlocks, k, S) = k, S.plan.stencils[k].block.diagonal
-@inline inputstorage(F::Factors, k, S) = inputstorage(F, k)
+# Both are handed over as `InputBlocks`, with the slots `input` of the
+# stencils and whether each slot is compact (`diagonal`), so that the loop
+# compiles once for them and for the factors of every block width.
+stamp!(W::InputBlocks, S::DirectSource, kind::Val; kw...) =
+    stamp!(W, S.plan.input, S.plan.diagonal, S, kind; kw...)
+stamp!(F::Factors, S::DirectSource, kind::Val; kw...) =
+    stamp!(InputBlocks(F.blocks, F.scalars, F.rowmax), F.symbolic.input,
+        F.symbolic.diagonal, S, kind; kw...)
 
 function snapshot!(S::DirectSource, phases)
     resize!(S.phases, length(phases))
@@ -410,11 +442,11 @@ function snapshot!(S::DirectSource, phases)
     S.matrix = nothing
     return S
 end
-# The original blocks stamped into `W`, the input blocks or the factors'
-# storage, with each row's largest entry: the row nodes shared by the
-# host's workers (`JC.blockworkers`), each stamping the stencils of its
-# rows, so that no two write one row's maximum.
-function stamp!(W, S::DirectSource, ::Val{K};
+# The original blocks stamped into the slots `input` of `W`, with each
+# row's largest entry: the row nodes shared by the host's workers
+# (`JC.blockworkers`), each stamping the stencils of its rows, so that no
+# two write one row's maximum.
+function stamp!(W::InputBlocks, input, diagonal, S::DirectSource, ::Val{K};
         workers::Integer = JC.blockworkers(JC.CPU())) where K
     plan = S.plan
     N = length(plan.rowstencils) - 1
@@ -424,28 +456,31 @@ function stamp!(W, S::DirectSource, ::Val{K};
     fill!(W.rowmax, 0)
     if nw == 1
         for a in 1:N
-            stamprow!(W, S, a, ctx, work[1], Val(K))
+            stamprow!(W, input, diagonal, S, a, ctx, work[1], Val(K))
         end
     else
-        JC.runqueue((w, _, a) -> stamprow!(W, S, a, ctx, work[w], Val(K)), 1:N, nw)
+        JC.runqueue((w, _, a) -> stamprow!(W, input, diagonal, S, a, ctx, work[w],
+            Val(K)), 1:N, nw)
     end
     return W
 end
-function stamprow!(W, S::DirectSource, a, ctx, work, ::Val{K}) where K
+function stamprow!(W::InputBlocks, input, diagonal, S::DirectSource, a, ctx, work,
+        ::Val{K}) where K
     plan = S.plan
     m = plan.m
     mode = plan.modeblocks
     rowmax = W.rowmax
     ro = (a - 1)*m
     for k in plan.rowstencils[a]:plan.rowstencils[a + 1] - 1
-        slot, diagonal = inputstorage(W, k, S)
+        slot = Int(input[k].slot)
+        compact = diagonal[slot]
         block = K == 1 ? W.scalars : W.blocks[slot]
         stencilentries(S, k, ctx, work) do r, c, v
             @inbounds begin
                 if K == 1
                     block[slot] = v
                 else
-                    block[storedposition(mode, r, c, m, diagonal)] = v
+                    block[storedposition(mode, r, c, m, compact)] = v
                 end
                 rowmax[ro + r] = max(rowmax[ro + r], component(v))
             end
@@ -483,23 +518,28 @@ function assemble!(@nospecialize(F::Factors), A::JC.BlockJacobian{<:DirectSource
     return F
 end
 
-function equilibrate!(F::Factors{T,K}) where {T,K}
-    plan = F.symbolic
+function equilibrate!(F::Factors)
+    inverserows!(F)
+    equilibrateblocks!(InputBlocks(F.blocks, F.scalars, F.rowmax), F.inverserowmax,
+        F.symbolic, Val(scalarfactors(F)))
+    return F
+end
+# the entries of the original blocks in the slots of `F`, the factors of
+# the schedule `plan`, scaled by their rows' largest
+function equilibrateblocks!(F::InputBlocks, inverserowmax, plan, ::Val{scalar}) where scalar
     m = plan.m
     mode = plan.modeblocks
     rowmax = F.rowmax
-    inverserowmax = F.inverserowmax
-    inverserows!(F)
     for b in plan.input
         slot = Int(b.slot)
         ro = (Int(b.row) - 1)*m
-        block = K == 1 ? F.scalars : F.blocks[slot]
+        block = scalar ? F.scalars : F.blocks[slot]
         diagonal = plan.diagonal[slot]
         inputentries(mode, m, b.diagonal) do r, c
             @inbounds begin
                 d = rowmax[ro + r]
                 inv = inverserowmax[ro + r]
-                if K == 1
+                if scalar
                     block[slot] = iszero(d) ? block[slot] : divide(block[slot], d, inv)
                 else
                     pos = storedposition(mode, r, c, m, diagonal)
@@ -509,7 +549,7 @@ function equilibrate!(F::Factors{T,K}) where {T,K}
             end
         end
     end
-    return F
+    return nothing
 end
 
 function refactor!(@nospecialize(F::Factors), A::JC.BlockJacobian{<:DirectSource})
@@ -556,17 +596,17 @@ refreshcheckdata!(data::InputBlocks, S::DirectSource, T) =
 # transposed products retain row order, so both use the existing reduction.
 function JC.residualplanes!(rt, scale, xt, S::DirectSource,
         data::InputBlocks, transposed::Val)
-    residualblockplanes!(rt, scale, xt, S, data,
+    residualblockplanes!(rt, scale, xt, S.plan, data,
         Val(S.plan.m == 1), transposed)
 end
 
 # Select scalar storage outside the entry loop so block accesses have one type.
-function residualblockplanes!(rt, scale, xt, S::DirectSource,
+function residualblockplanes!(rt, scale, xt, plan::DirectPlan,
         data::InputBlocks, ::Val{scalar}, ::Val{transposed}) where {scalar,transposed}
-    m = S.plan.m
-    mode = S.plan.modeblocks
+    m = plan.m
+    mode = plan.modeblocks
     W = size(scale, 1)
-    for (q, st) in enumerate(S.plan.stencils)
+    for (q, st) in enumerate(plan.stencils)
         ro = (Int(st.block.row) - 1)*m
         co = (Int(st.block.col) - 1)*m
         D = scalar ? data.scalars : data.blocks[q]
@@ -590,14 +630,22 @@ function JC.buildcoupling(plan::JC.PreconditionerPlan, S::JC.AbstractModeCouplin
     return source, nothing, nothing
 end
 JC.couplingoperator(S::DirectSource, nzval, plan, cosfd) = JC.BlockJacobian(S, cosfd)
+# the stencil of each block by its row and column
+function stencilindices(p::DirectPlan)
+    index = Dict{Tuple{Int,Int},Int}()
+    for k in eachindex(p.stencils)
+        block = p.stencils[k].block
+        index[(Int(block.row)::Int, Int(block.col)::Int)] = k
+    end
+    return index
+end
 # Matching reads the unscaled original blocks, before factor storage exists.
 function matchblocks(S::DirectSource{T}, W::InputBlocks{T}, original;
-        leading = Int[], coupled = Dict{Int,Float64}()) where T
+        paired = Tuple{Int,Int}[]) where T
     p = S.plan
     m = p.m
     mode = p.modeblocks
-    indices = Dict((Int(st.block.row), Int(st.block.col)) => k for (k,
-        st) in enumerate(p.stencils))
+    indices = stencilindices(p)
     entries = (a, b) -> begin
         k = indices[(a, b)]
         if m == 1
@@ -610,26 +658,7 @@ function matchblocks(S::DirectSource{T}, W::InputBlocks{T}, original;
         end
     end
     return matchblocks(original, UniformPartition(m, p.n÷m), mode, W.rowmax, entries, T;
-        leading, coupled)
-end
-
-# The blocks of `f.leading` eliminated first, judged by the linear blocks
-# of `S`, which are the whole of a promoted current's blocks, and the
-# pivots of those which are not (`coupledblocks`)
-function leadingblocks(f::StructuredFactorization, S::DirectSource{T}, original) where T
-    (isempty(f.leading) && isempty(f.currents) || f.order isa Vector) &&
-        return Int[], Dict{Int,Float64}()
-    p = S.plan
-    index = Dict((Int(st.block.row), Int(st.block.col)) => k for (k,
-        st) in enumerate(p.stencils))
-    entry(a, b) = begin
-        k = index[(a, b)]
-        L = S.linear[k]
-        isempty(L) ? zero(T) :
-            L[storedposition(p.modeblocks, 1, 1, p.m, p.stencils[k].lineardiagonal)]
-    end
-    return admitleading(entry, f.leading, original, T),
-        coupledblocks(entry, f.leading, original, T; f.currents)
+        paired)
 end
 
 function prepare!(S::DirectSource, f::StructuredFactorization, phases)
@@ -638,21 +667,17 @@ function prepare!(S::DirectSource, f::StructuredFactorization, phases)
     W = assembleinputs!(S, phases)
     original = Dict((Int(st.block.row),
         Int(st.block.col)) => st.block.diagonal for st in p.stencils)
-    leading, coupled = leadingblocks(f, S, original)
-    roworder = f.matching ? matchblocks(S, W, original; leading, coupled) : collect(1:p.n÷p.m)
-    checkmoved = ownmoves(() -> matchblocks(S, W, original; leading), roworder, coupled)
-    return analyze!(S, f, original, roworder, leading, JC.blockworkers(JC.CPU()), checkmoved)
+    roworder = f.matching ? matchblocks(S, W, original; f.paired) : collect(1:p.n÷p.m)
+    return analyze!(S, f, original, roworder, JC.blockworkers(JC.CPU()))
 end
 # the analysis of the source `S` for `f` with the row matching `roworder`,
-# the blocks `leading` first, for `workers` workers, and no block delayed;
-# `checkmoved` as `symbolic` takes it
-function analyze!(S::DirectSource, f::StructuredFactorization, original, roworder, leading,
-        workers, checkmoved)
+# for `workers` workers, and no block delayed
+function analyze!(S::DirectSource, f::StructuredFactorization, original, roworder, workers)
     p = S.plan
     S.symbolic = symbolic(original, UniformPartition(p.m, p.n÷p.m), p.modeblocks, p.m, f;
-        roworder, workers, leading, checkmoved)
+        roworder, workers)
     S.factorization = f
-    S.roworder, S.leading, S.workers, S.checkmoved = roworder, leading, workers, checkmoved
+    S.roworder, S.workers = roworder, workers
     empty!(S.delayed)
     return S
 end
@@ -685,8 +710,8 @@ Delay the blocks of the steps `steps` of the source's analysis, whose
 pivot blocks failed ([`PIVOTDELAY`](@ref
 JosephsonCircuits.StructuredLU.PIVOTDELAY)), to the end of the
 elimination, in the order of their steps, after the blocks delayed before
-them which did not fail, and analyse again with the same row matching,
-leading blocks and workers: returns `true`, or `false` when the steps
+them which did not fail, and analyse again with the same row matching
+and workers: returns `true`, or `false` when the steps
 name no block or leave the order as it was, which another delay cannot
 change, and when the factors of the new analysis would exceed the memory
 budget the source was admitted in, which keeps the analysis it had.
@@ -742,8 +767,8 @@ function delay!(S::DirectSource, steps)
     (isempty(blocks) || delayed == S.delayed) && return false
     kept = (S.symbolic, S.schedule)
     S.symbolic = symbolic(inputoriginal(S), UniformPartition(p.m, N), p.modeblocks, p.m,
-        S.factorization; roworder = S.roworder, workers = S.workers, leading = S.leading,
-        delayed, hint = first(kept), checkmoved = S.checkmoved)
+        S.factorization; roworder = S.roworder, workers = S.workers, delayed,
+        hint = first(kept))
     if S.budget < typemax(Int) && planbytes(S, !isnothing(S.system)) > S.budget
         S.symbolic, S.schedule = kept
         return false
@@ -871,7 +896,7 @@ function planbytes(S::DirectSource{T}, device::Bool; arraybytes = 256,
         S.factorization), arraybytes)
     values = sum(prod, p.shapes; init = 0) + 2p.m*N
     # each worker's work of the small dense kernels, two arrays
-    small = max(p.workers, 1)*(smallkernelbytes(T, smallwidth(p)) + 2arraybytes)
+    small = max(p.workers, 1)*(smallkernelbytes(T, smallwidth(p, T)) + 2arraybytes)
     # on a device, the device factors besides (`devicebytes`)
     return metadata + values*sizeof(T) +
         n*(2sizeof(Float64) + sizeof(LinearAlgebra.BlasInt)) +
@@ -924,7 +949,7 @@ function inputstoragebound(plan, S, sys, f)
     N = layout.dim÷Nmodes
     pairptr, pairrow, _, _ = JC.junctionpairtable(Int32, Float32, sys.Ljb,
         JC.branchnodesandsigns(Rbnm, Nmodes, Nbranches), N)
-    _, original, _ = inputpattern(sys, Nmodes, N, pairptr, pairrow, coupled)
+    _, original, _ = inputpattern(linearmatrices(sys), Nmodes, N, pairptr, pairrow, coupled)
     m = JC.noderows(layout)
     compact = m == 1 ? 1 : m*modecolumns(layoutmodeblocks(layout, m))
     entries = sum(diagonal -> diagonal ? compact : m^2, values(original);

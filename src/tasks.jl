@@ -114,11 +114,16 @@ queueworkers(backend, n::Integer) = backend isa CPU ? clamp(Base.Threads.nthread
 # or else the first other error
 function chunkerror(err::CompositeException)
     isempty(err.exceptions) && return err
-    errs = [e for e in (chunkerror(e) for e in err.exceptions) if !(e isa ChunkAborted)]
-    isempty(errs) && return err
-    all(e -> e isa TransientStepError, errs) || return first(e for e in errs if !(e isa TransientStepError))
-    step = minimum(e -> e.step, errs)
-    at = [e for e in errs if e.step == step]
+    steps = TransientStepError[]
+    for e in err.exceptions
+        c = chunkerror(e)
+        c isa ChunkAborted && continue
+        c isa TransientStepError || return c
+        push!(steps, c)
+    end
+    isempty(steps) && return err
+    step = minimum(e -> e.step, steps)
+    at = filter(e -> e.step == step, steps)
     return TransientStepError(step, first(at).time, sort!(reduce(vcat, [e.conditions for e in at])), first(at).cause)
 end
 chunkerror(err::TaskFailedException) = chunkerror(err.task.result)
@@ -172,6 +177,18 @@ function runchunks(@nospecialize(f), chunks)
     return each
 end
 
+# the chunks the workers of `runqueue` take, what they return, the next to
+# take and the failures met, with the flag of `runchunks`
+struct ChunkQueue
+    f::Any
+    chunks::Any
+    each::Vector{Any}
+    flag::Threads.Atomic{Int}
+    next::Threads.Atomic{Int}
+    failures::Vector{Any}
+    failed::ReentrantLock
+end
+
 # `f(w, k, chunk)` for every chunk of `chunks`, returned as a vector, on
 # `nworkers` workers, each on a task of its own taking the next chunk
 # when it is done with one, `w` the worker, whose workspace the chunk may
@@ -181,11 +198,11 @@ end
 # every worker; the error is the one the whole batch would meet. One
 # chunk runs on the calling task as it is. Inferred for no `f` and no
 # chunks in particular, so that it compiles once whatever it is given.
-Base.@nospecializeinfer function runqueue(@nospecialize(f), @nospecialize(chunks), nworkers::Integer)
-    n = length(chunks)
-    n == 1 && return Any[f(1, 1, only(chunks))]
-    queue = (; f, chunks, each = Vector{Any}(undef, n), flag = Threads.Atomic{Int}(typemax(Int)),
-        next = Threads.Atomic{Int}(1), failures = Any[], failed = ReentrantLock())
+Base.@nospecializeinfer function runqueue(@nospecialize(f), @nospecialize(chunks), nworkers::Int)
+    n = length(chunks)::Int
+    n == 1 && return Any[f(1, 1, chunks[1])]
+    queue = ChunkQueue(f, chunks, Vector{Any}(undef, n), Threads.Atomic{Int}(typemax(Int)),
+        Threads.Atomic{Int}(1), Any[], ReentrantLock())
     nw = clamp(nworkers, 1, n)
     if nw == 1
         saved = get(task_local_storage(), CHUNKFLAG, nothing)
@@ -205,9 +222,9 @@ end
 
 # a worker of `runqueue`: the next chunk until there is none, or until an
 # error other than a failed step has stopped them all
-Base.@nospecializeinfer function queueworker(@nospecialize(queue), w::Int)
+function queueworker(queue::ChunkQueue, w::Int)
     task_local_storage(CHUNKFLAG, queue.flag)
-    n = length(queue.chunks)
+    n = length(queue.each)
     while true
         k = Threads.atomic_add!(queue.next, 1)
         (k > n || queue.flag[] == 0) && break
@@ -325,7 +342,13 @@ function foreachitem!(item!::F, kernel::K, backend, n::Integer,
     if backend isa CPU
         hostitems!(item!, n, args...)
     elseif n > 0
-        kernel(backend, groupsize)(args...; ndrange = n)
+        launch(kernel(backend, groupsize), args...; ndrange = n)
     end
     return nothing
 end
+
+# the launch of a kernel where the backend or the arrays are not inferred:
+# behind a barrier, so that the caller's compiled code does not stand on
+# what `KernelAbstractions` launches for types unknown, which the methods
+# of a package loaded later replace
+launch(kernel, args...; ndrange) = (Base.invokelatest(kernel, args...; ndrange); nothing)

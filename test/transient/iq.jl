@@ -2,7 +2,7 @@ using JosephsonCircuits, Test, LinearAlgebra, Random
 
 # two ports declared out of numerical order, so that a port number is not
 # the row of its trace: port 2 is row 1 and port 1 is row 2
-iqtestproblem() = transientproblem(Circuit([(:p2, 1, 0, Port(2)), (:c2, 1, 0, Capacitor(1e-12)),
+iqtestproblem() = transientproblem(Circuit(Any[(:p2, 1, 0, Port(2)), (:c2, 1, 0, Capacitor(1e-12)),
     (:p1, 2, 0, Port(1)), (:c1, 2, 0, Capacitor(1e-12))]))
 
 function testtransientiq(backend = JosephsonCircuits.CPU())
@@ -106,7 +106,7 @@ if !@isdefined(TRANSIENTBACKENDTESTS)
         # a record the solver lays out far from its origin is measured by
         # both planners, as saved and shifted to its start; times past the
         # solver's resolution are refused by the solver and both planners
-        rc = transientproblem(Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12))]))
+        rc = transientproblem(Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(1e-12))]))
         rsol = transientsolve(rc, (1e-3, 1e-3 + 63e-12); dt = 1e-12)
         for ts in (rsol.times, rsol.times .- 1e-3)
             @test transientiqplan(rc, ts, [2pi/16e-12]; duration = 16e-12).dt ≈ 1e-12

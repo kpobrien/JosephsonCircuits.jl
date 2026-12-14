@@ -758,20 +758,25 @@ function solvemethod(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     method isa Fallback && hasstaged(method) && throw(ArgumentError(
         "a `Fallback` with a `Staged` method is solved by the general `hbnlsolve` method or `hbsolve`, which build each stage's system."))
     # a `Fallback` runs each of its methods as a solve of its own from the
-    # start point `x0`, and a system handed back is the primary's. A retry which cannot solve with what the primary's
-    # reuse holds (`sharesreuse`) builds its own, so that the reuse stays
-    # the primary's for the next point
+    # start point `x0`, and a system handed back is the primary's, whose
+    # solve is behind the barrier below, so that nothing past this branch is
+    # compiled for a `Fallback`. A retry which cannot solve with what the
+    # primary's reuse holds (`sharesreuse`) builds its own, so that the
+    # reuse stays the primary's for the next point
     if method isa Fallback
-        (returnsystem || debugJacobian) || return let primary = method.primary
-            fallbacksolve(method, iterations) do m, n
-                solvemethod(w, sources, frequencies, indices, psc, nm;
-                    iterations = n, x0, atol, rtol, method = m, keyedarrays,
-                    sensitivitynames, returnoperatingpoint, backend,
-                    assemblejacobian, warnnotconverged,
-                    reuse = sharesreuse(primary, m, backend) ? reuse : nothing)
-            end
+        primary = method.primary
+        (returnsystem || debugJacobian) && return Base.invokelatest(solvemethod,
+            w, sources, frequencies, indices, psc, nm; iterations, x0, atol, rtol,
+            method = primary, keyedarrays, sensitivitynames, returnoperatingpoint,
+            backend, debugJacobian, returnsystem, assemblejacobian, reuse,
+            warnnotconverged, driver)
+        return fallbacksolve(method, iterations) do m, n
+            Base.invokelatest(solvemethod, w, sources, frequencies, indices, psc, nm;
+                iterations = n, x0, atol, rtol, method = m, keyedarrays,
+                sensitivitynames, returnoperatingpoint, backend,
+                assemblejacobian, warnnotconverged,
+                reuse = sharesreuse(primary, m, backend) ? reuse : nothing)
         end
-        method = method.primary
     end
     # a `Continuation` walks the drive on the system of its inner
     # Newton-Krylov method, which this function solves with the walk as its
@@ -904,7 +909,7 @@ function solvemethod(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # alone of a self conjugate mode
     nscalar = isnothing(canonwork) ? 0 : canonicaldim(canonwork.layout) - modelayout.rdim
     directfactorization = factorizationlayout(directfactorization,
-        modelayout; nscalar, backend, leading = parts.leading)
+        modelayout; nscalar, backend, paired = parts.paired)
     nodeblock = !isnothing(canonwork) ? 1 : noderows(modelayout)
     direct = method isa Newton
     factorizationcache = if !reusing || !direct
@@ -915,19 +920,21 @@ function solvemethod(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         reuse.factorization
     end
     finished = false
+    # the setup's objects are not inferred here: each method is called
+    # through `invokelatest`, on their own types
     info, dccanonical = try
         solved = if method isa Newton
-            solvenewton!(method; x, F, xr, Fr, modelayout, Jr, canonwork,
+            Base.invokelatest(solvenewton!, method; x, F, xr, Fr, modelayout, Jr, canonwork,
                 fjreal!, backend, iterations, scale,
                 directfactorization, factorizationcache,
                 reuse = reusing ? reuse : nothing)
         elseif method isa NewtonKrylov
-            solvenewtonkrylov!(method; sys, x, F, xr, Fr, modelayout,
+            Base.invokelatest(solvenewtonkrylov!, method; sys, x, F, xr, Fr, modelayout,
                 canonwork, parts, fjreal!, backend, iterations, scale,
                 reuse = reusing ? reuse : nothing, precision,
                 recoveryshift = RECOVERYSHIFT*Float64(first(w)), driver)
         elseif method isa ExternalSolver
-            solveexternal!(method; sys, x, F, xr, Fr, modelayout, Jr,
+            Base.invokelatest(solveexternal!, method; sys, x, F, xr, Fr, modelayout, Jr,
                 canonwork, parts, backend, iterations, scale)
         else
             throw(ArgumentError("Method $(method) is not defined."))
@@ -954,7 +961,7 @@ function solvemethod(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     nodeflux, S = pumpoutputs(x, Nnodal, sources, modes, portindices,
         portnumbers, portimpedances, nodeindices, componenttypes, wmodes,
         psc.nodenames, keyedarrays)
-    operatingpoint = returnoperatingpoint ? solveoperatingpoint(sys, x, Jr,
+    operatingpoint = returnoperatingpoint ? Base.invokelatest(solveoperatingpoint, sys, x, Jr,
         phimatrix, reusing, Nbranches, bnm, relations, dccanonical, canonwork,
         modelayout, Lscale, wmodes, Nmodes) : nothing
     solverinfo = SolverInfo(AbstractStageInfo[info], info.normresidual[1],
@@ -1316,7 +1323,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     end
 
     # the number of frequency entries per Josephson junction in phimatrix
-    Nfreq = prod(Nwtuple[1:end-1])
+    Nfreq = prod(i -> Nwtuple[i], 1:length(Nwtuple)-1; init = 1)
 
     x = if isempty(x0)
         zeros(Complex{Float64}, (Nnodes-1)*Nmodes)
@@ -1417,10 +1424,10 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     linear = reusing ? reuse.linear : nothing
     AmnaL = calcAmnaind(coupledbranches, Lc, topology.Rbn, Nmodes,
         Nnodal, Nnodal + Naux, Lscale)
-    # the node blocks of the promoted currents which a structured
-    # factorization eliminates first, where a zero frequency mode needs them
-    leading = any(iszero, wmodes) ? leadingcurrents(psc, vvn,
-        coupledbranches, Lc) : Int[]
+    # the nodes and promoted currents whose rows a structured factorization
+    # exchanges, where a zero frequency mode needs them
+    paired = any(iszero, wmodes) ? pairedcurrents(psc, vvn, coupledbranches) :
+        Tuple{Int,Int}[]
     # a complex (lossy) coupled inductance is conjugated at the negative
     # frequency modes, as every other linear term is
     conjnegfreq!(AmnaL, wmodes)
@@ -1553,9 +1560,9 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # the linear term gathered once at these mode frequencies. A reuse is
     # refused with `debugJacobian`, so none holds it.
     Jx, complexjacobianplan = if needjx
-        Jxh, complexjosephson = plancomplexjacobian(Amatrixindices, Ljb,
+        Jxh, complexjosephson = Base.invokelatest(plancomplexjacobian, Amatrixindices, Ljb,
             Lscale, Rbnm, Nmodes, Nbranches, Nfreq, invLnm, Gnm, Cnm)
-        Jxh, planstructurecomplexjacobian(Jxh, complexjosephson.junctions,
+        Jxh, Base.invokelatest(planstructurecomplexjacobian, Jxh, complexjosephson.junctions,
             invLnm, Gnm, Cnm, wmodesm, wmodes2m;
             josephson = complexjosephson)
     else
@@ -1579,14 +1586,14 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         # are built in full; a solve which assembles none reads no pair
         ami = denseindices(Amatrixindicesaliased)
         amc = denseindices(Amatrixconjindices)
-        Jrs = realjacobianstructure(ami, amc, Ljb, Rbnm, Nmodes, Nbranches,
+        Jrs = Base.invokelatest(realjacobianstructure, ami, amc, Ljb, Rbnm, Nmodes, Nbranches,
             invLnm, Gnm, Cnm, modelayout, Float64;
             transposed = devicej, backend = backend)
         # the junction structure of the exact Jacobian: the aliased mode
         # coupling, in the solver's precision, on the backend
         junctions = junctionstructure(Float64, ami, amc, Ljb, Lscale, Rbnm,
             Nmodes, Nbranches, Nfreq, backend)
-        rjp = planstructurerealjacobian(Jrs, Float64, junctions, invLnm, Gnm,
+        rjp = Base.invokelatest(planstructurerealjacobian, Jrs, Float64, junctions, invLnm, Gnm,
             Cnm, wmodesm, wmodes2m, modelayout, backend;
             transposed = devicej)
         (devicej ? DeviceValuedSparseMatrix(Jrs,
@@ -1621,7 +1628,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
         reuse.sys = s
         s
     else
-        s = HBSystem(Rbnm, invLnm, Gnm, Cnm, wmodesm, wmodes2m, bnm,
+        s = Base.invokelatest(HBSystem, Rbnm, invLnm, Gnm, Cnm, wmodesm, wmodes2m, bnm,
             Ljb, Ljbm, Lscale, Nbranches, freqindexmap, conjsourceindices,
             conjtargetindices, phimatrix, phimatrixtd, irfftplan, rfftplan,
             modelayout, realjacobianplan, complexjacobianplan, backend;
@@ -1678,7 +1685,7 @@ function nonlinearsetup(w::NTuple{N,Float64}, sources::Vector{SourceTuple{N}},
     # external solver take as one, and the system handed back holds (see
     # `ModeCouplingPreconditioner`)
     parts = (; Amatrixindicesaliased, Amatrixconjindices, Rbnm, Nmodes,
-        Nbranches, Nfreq, Amatrixmodes, leading)
+        Nbranches, Nfreq, Amatrixmodes, paired)
 
     return (; sys, x, F, xr, Fr, modelayout, Jx, Jr, complexjacobianplan, realjacobianplan, canonwork, dcplan, dcsol, dcexplicit, bnm, bnmsource, Lscale, gaugeindices, floatingcomponents, subnetworks = sn, coupledbranches, Nnodal, wmodes, wmodesm, wmodes2m, parts, Amatrixindices, Ljb, Ljbm, Lb, Rbnmout, invLnm, Gnm, Cnm, Nmodes, Nbranches, phimatrix, relations, modes, portindices, portnumbers, portimpedances, nodeindices, componenttypes, Nnodes, fj!, fjreal!)
 end
@@ -1875,7 +1882,7 @@ function solvenewtonkrylov!(method::NewtonKrylov;
             parts.Amatrixconjindices, parts.Rbnm, parts.Nmodes,
             parts.Nbranches, parts.Nfreq, modelayout; spec = spec,
             precision = precision, Amatrixmodes = parts.Amatrixmodes,
-            reserve = reserve, leading = parts.leading)
+            reserve = reserve, paired = parts.paired)
         if reusing
             reuse.preconditioner = b
             reuse.preconditionerspec = spec
@@ -1922,14 +1929,15 @@ function solvenewtonkrylov!(method::NewtonKrylov;
         dcexplicit ? reuse.krylovcanonical : reuse.krylov
     finished = false
     info = try
+        # the vectors are of the precision asked for, a type not inferred
         solved = isnothing(driver) ?
-            nlsolvekrylov!(fsolve, jvsolve, Fsolve, usolve, pc, method;
+            Base.invokelatest(nlsolvekrylov!, fsolve, jvsolve, Fsolve, usolve, pc, method;
                 iterations = iterations, scale = ErasedScale(scale),
                 workspace = workspace, recoveryshift) :
             # a continuation in the drive scale in place of the one solve,
             # on the same residual, product and preconditioner, each point
             # held to the scale at its drive
-            runcontinuation!(driver, fsolve, jvsolve, Fsolve, usolve, pc,
+            Base.invokelatest(runcontinuation!, driver, fsolve, jvsolve, Fsolve, usolve, pc,
                 method, DriveScaling(sys, modelayout.isreal, ErasedScale(scale));
                 iterations = iterations, workspace = workspace, recoveryshift)
         finished = true

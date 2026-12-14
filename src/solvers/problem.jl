@@ -502,7 +502,7 @@ function preconditioner(p::HBNonlinearProblem, u::AbstractVector;
     pc = ModeCouplingPreconditioner(p.sys, d.Amatrixindicesaliased,
         d.Amatrixconjindices, d.Rbnm, d.Nmodes, d.Nbranches, d.Nfreq,
         p.modelayout; spec = spec, precision = precision,
-        Amatrixmodes = d.Amatrixmodes, leading = d.leading)
+        Amatrixmodes = d.Amatrixmodes, paired = d.paired)
     # with an explicit direct current block, the same wrapper the internal
     # solve uses: the mode coupling preconditioner in the canonical
     # coordinates, with the direct current subsystem factorized and solved
@@ -775,9 +775,11 @@ function _hbd3F!(out::AbstractVector{<:Real}, p::HBNonlinearProblem,
     applyforwardterm!(sys.phimatrix, plan, z)
     applyifft!(p.dirtd3[], sys.phimatrix, sys.irfftplan)
     if allsinusoidal(sys.relations)
-        sys.worktd .= .-sys.costd .* sys.dirtd .* sys.dirtd2 .* p.dirtd3[]
+        _scaledproduct!(sys.worktd, -1, sys.costd, sys.dirtd, sys.dirtd2,
+            p.dirtd3[])
     else
-        sys.worktd .= _third!(sys) .* sys.dirtd .* sys.dirtd2 .* p.dirtd3[]
+        _scaledproduct!(sys.worktd, 1, _third!(sys), sys.dirtd, sys.dirtd2,
+            p.dirtd3[])
     end
     applyfft!(sys.phimatrix, sys.worktd, sys.rfftplan)
     applybackwardterm!(out, plan, sys.phimatrix, v; addlinearterm = false)

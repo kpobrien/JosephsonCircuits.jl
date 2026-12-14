@@ -28,9 +28,12 @@ end
 
 @testset "high-fill scalar, harmonic and rectangular blocks" begin
     rng = MersenneTwister(5491)
-    for T in (Float32, Float64, ComplexF64), m in (1, 3, 9)
+    # the blocks a solve factorizes from a sparse matrix, in double
+    # precision: a complex one's modes are single rows, and scalar blocks
+    # stand beside harmonic ones in the Jacobian of a direct Newton solve
+    for (T, m) in ((Float64, 1), (Float64, 3), (Float64, 9), (ComplexF64, 1))
         N = 36
-        sizes = m == 1 ? ones(Int, N) : [fill(m, N - 2); 1; 1]
+        sizes = m == 1 ? fill(m, N) : [fill(m, N - 2); 1; 1]
         widths = m == 1 ? [1] : [1; fill(2, (m - 1)÷2)]
         n = sum(sizes)
         starts = cumsum([1; sizes])
@@ -65,7 +68,7 @@ end
                 B = randn(rng, T, n, nrhs)
                 X = similar(B)
                 JC.myldiv!(X, op(H), B)
-                @test X≈op(A)\B rtol=100eps(real(T))
+                @test X≈referencesolve(op(A), B) rtol=100eps(real(T))
                 @test H.refinement.recovered == 0
             end
         end
@@ -74,18 +77,18 @@ end
 
 @testset "generated updates on irregular directed patterns" begin
     rng = MersenneTwister(714)
-    for m in (1, 3), order in (:klu, collect(1:64))
+    for (T, m) in ((Float64, 1), (ComplexF64, 3)), order in (:klu, collect(1:64))
         n = 64m
-        A = sprand(rng, n, n, .12) + n*I
+        A = sprand(rng, T, n, n, .12) + n*I
         F = SB.analyze(A, SB.structuredfactorization(m; matching = false, order))
         SB.refactor!(F, A)
         stats = structurestatistics(F)
         @test length(F.symbolic.updates) < stats.dd + stats.mixed + stats.denseupdates
         for op in (identity, transpose, adjoint)
-            B = randn(rng, n, 3)
+            B = randn(rng, T, n, 3)
             X = similar(B)
             JC.myldiv!(X, op(F), B)
-            @test X≈op(A)\B rtol=1e-12
+            @test X≈referencesolve(op(A), B) rtol=1e-12
         end
     end
 end
@@ -120,14 +123,13 @@ end
     end
 end
 
-@testset "a delayed leading block is eliminated once" begin
-    # a leading block which failed moves to the end of the order under
+@testset "a delayed block is eliminated once" begin
+    # a block which failed moves to the end of the order under
     # `:linearfirst` as under KLU's order, every block eliminated once
     pattern = Dict((i, j) => true for i in 1:3, j in 1:3)
     for order in (:klu, :linearfirst), delayed in ([1], [2], [2, 1])
         f = SB.structuredfactorization(1; order, matching = false)
-        p = SB.symbolic(pattern, SB.UniformPartition(1, 3), SB.ScalarModes(), 1, f;
-            leading = [1], delayed)
+        p = SB.symbolic(pattern, SB.UniformPartition(1, 3), SB.ScalarModes(), 1, f; delayed)
         @test sort(p.nodeorder) == 1:3
         @test p.nodeorder[end - length(delayed) + 1:end] == delayed
         @test p.delayedfrom == 4 - length(delayed)

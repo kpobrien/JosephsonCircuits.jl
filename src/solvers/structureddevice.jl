@@ -678,6 +678,7 @@ mutable struct DeviceFactors{T,V<:AbstractVector{T},I,P,D,S,Y<:Symbolic,TB,A}
     shift::Float64
 end
 Base.eltype(::DeviceFactors{T}) where T = T
+JC.growthpeak(@nospecialize(F::DeviceFactors)) = F.peak
 
 # the schedule's tables on the device: those of the offsets into the
 # buffer `L`, which can pass `typemax(Int32)`, and the permutations `I`
@@ -840,8 +841,7 @@ function deviceprepare!(S::DirectSource{T}, f::StructuredFactorization, phimatri
     original = Dict((Int(st.block.row), Int(st.block.col)) => st.block.diagonal
         for st in plan.stencils)
     input = UniformPartition(m, N)
-    leading, coupled = leadingblocks(f, S, original)
-    roworder, checkmoved = if f.matching
+    roworder = if f.matching
         backend = KernelAbstractions.get_backend(phimatrix)
         ing = ingredients(S, backend)
         lin = linearterms(S.system, backend)
@@ -850,17 +850,16 @@ function deviceprepare!(S::DirectSource{T}, f::StructuredFactorization, phimatri
         # they are all adequate, and every candidate otherwise
         known = devicequalities(S, T, diagonalcandidates(original, N), original, ing, lin,
             rowmax, phimatrix, backend; scratchbytes)
-        if !diagonaladequate(known, N, sqrt(eps(real(T))), coupled)
+        if !diagonaladequate(known, N, sqrt(eps(real(T))); f.paired)
             merge!(known, devicequalities(S, T, othercandidates(original, known), original,
                 ing, lin, rowmax, phimatrix, backend; scratchbytes))
         end
         good = (a, b) -> known[(a, b)]
-        order = matchblocks(good, original, input, T; leading, coupled)
-        order, ownmoves(() -> matchblocks(good, original, input, T; leading), order, coupled)
+        matchblocks(good, original, input, T; f.paired)
     else
-        collect(1:N), false
+        collect(1:N)
     end
-    analyze!(S, f, original, roworder, leading, 1, checkmoved)
+    analyze!(S, f, original, roworder, 1)
     S.inputs = nothing
     return S
 end
@@ -875,9 +874,15 @@ function diagonalcandidates(original, N)
 end
 # whether every diagonal candidate's quality, the smaller of its own and
 # its pivot in its group of `coupled` blocks (`matchblocks`), reaches
-# `threshold`
-function diagonaladequate(known, N, threshold, coupled = Dict{Int,Float64}())
+# `threshold`, but those of the `paired` blocks, whose rows are exchanged
+function diagonaladequate(known, N, threshold; coupled = Dict{Int,Float64}(),
+        paired = Tuple{Int,Int}[])
+    exchanged = falses(N)
+    for (a, b) in paired
+        exchanged[a] = exchanged[b] = true
+    end
     for k in 1:N
+        exchanged[k] && continue
         min(get(known, (k, k), 0.0), get(coupled, k, Inf)) >= threshold || return false
     end
     return true
@@ -1587,7 +1592,7 @@ end
 # --- the numeric phase -------------------------------------------------
 
 launch!(kernel, backend, n, args...) =
-    n > 0 && kernel(backend, 256)(args...; ndrange = n)
+    n > 0 && JC.launch(kernel(backend, 256), args...; ndrange = n)
 
 # the rebinds of a system's values, none for no system
 systemgeneration(sys) = isnothing(sys) ? 0 : sys.generation[]

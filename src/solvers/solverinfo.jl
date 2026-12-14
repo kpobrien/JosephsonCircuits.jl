@@ -426,7 +426,8 @@ A start is not a root by its residual: one which meets the tolerance has
 no step behind it to show that it is near one, and the iteration takes
 its step from it as from any other point ([`tracemet`](@ref) says
 whether it met). Only a residual which is exactly zero ends the
-iteration there, converged.
+iteration there, converged, or refused with the reason `:precision` where
+its equations are not resolved ([`rowsresolved`](@ref)).
 A norm which is not finite, from an entry which is not or from finite
 entries whose norm overflows, scales no relative tolerance and admits no
 step: the iteration ends there, not converged, with the reason
@@ -454,11 +455,9 @@ function tracestart!(tr::NewtonTrace{T}, F, atol, rtol; scale = nothing,
         isfinite(normF) && traceverdict!(tr, F, x, true)
     end
     isfinite(normF) || (tr.reason = :nonfinite; return true)
-    if iszero(normF)
-        tr.converged = true
-        tr.reason = :converged
-    end
-    return tr.converged
+    iszero(normF) || return false
+    traceaccept!(tr)
+    return true
 end
 
 """
@@ -662,8 +661,8 @@ end
 Take the Newton correction which accepted the point `x`
 ([`tracecontracted!`](@ref)), solved for already: `x`, its residual `F`
 and the last entry of the record move to the point `x - correction` where
-its residual is no larger and meets the tolerance, and stay where they are
-otherwise. A tolerance on the residual leaves an error in the state as
+its residual is no larger, meets the tolerance and is resolved
+([`rowsresolved`](@ref)), and stay where they are otherwise. A tolerance on the residual leaves an error in the state as
 much larger as the equations are ill conditioned, on a resonance by its
 quality factor, and the correction is that error to first order. It costs
 the evaluation of one residual and is no step of the budget. `Fnext` and
@@ -675,7 +674,7 @@ function takecorrection!(tr::NewtonTrace, fj!, F, x, correction, Fnext, xnext)
     normF = norm2(Fnext)
     held = normF <= tr.normresidual[end]
     if held && !isnothing(tr.scale)
-        held = rowverdict(tr.scale, Fnext, xnext)[2]::Bool
+        held = rowverdict(tr.scale, Fnext, xnext)[2]::Bool && traceresolved(tr)
         held || rowverdict(tr.scale, F, x)
     end
     if held
@@ -762,7 +761,7 @@ stallmessage(info::IterationInfo) = info.stall === :exact ?
 function stallmessage(reason::Symbol)
     reason === :iterations && return "the Newton iteration budget was spent"
     reason === :work && return "the Krylov work budget (`iterations` restart lengths of Arnoldi steps and preconditioner products) was spent"
-    reason === :precision && return "the rounding of some equations is a large part of the currents they solve for: an element of the circuit, such as a very small resistance or inductance between two nodes, or a very large resistance which alone carries a current, cannot be resolved beside the others in this precision (join nodes rather than link them by a negligible impedance)"
+    reason === :precision && return "the rounding of some equations is a large part of the currents they solve for: an element of the circuit, such as a very small resistance or inductance between two nodes, or a very large resistance which alone carries a current, cannot be resolved beside the others in this precision (join nodes rather than link them by a negligible impedance, and solve in double precision)"
     reason === :linesearch && return "the line search found no sufficient decrease along the Newton direction (a stall)"
     reason === :stagnation && return "the linear solves stagnated against a preconditioner which could not grow, exact already, its escalation refused or turned off, and the steps they left came down too slowly to reach the tolerance within the remaining budget (a stall; a preconditioner with more coupling or a continuation may get further)"
     reason === :progress && return "the residual stopped coming down, or comes down too slowly for the remaining budget or, nearer the tolerance than the start, for as many steps again as the solve has taken, and its rate is not improving, or below the tolerance no step contracted toward a root (a stall; the recovery did not help)"

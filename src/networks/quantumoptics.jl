@@ -150,6 +150,8 @@ function is_positive_semi_definite(M)
     size(M, 2) == n && isapprox(A, A') || return false
     # on a unit diagonal, where no square of a small entry underflows
     d = [abs(A[c, c]) for c in 1:n]
+    # an entry beside a zero of the diagonal is indefinite
+    any(c -> iszero(d[c]) && !(iszero(view(A, :, c)) && iszero(view(A, c, :))), 1:n) && return false
     s = [iszero(x) ? one(x) : sqrt(x) for x in d]
     L = Vector{T}(undef, n*n)
     for c in 1:n, p in c:n

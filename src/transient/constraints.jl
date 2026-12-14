@@ -515,7 +515,7 @@ end
 function couplingconstraints(p::TransientProblem, L::SparseMatrixCSC)
     W, nn, n = p.couplednull, p.Nnodal, length(p)
     nc = size(W, 1)
-    return hcat(sparse(transpose(W))*L[nn .+ (1:nc), 1:nn], spzeros(size(W, 2), n - nn))
+    return hcat(SparseMatrixCSC{Float64,Int}(sparse(transpose(W))*L[nn .+ (1:nc), 1:nn]), spzeros(size(W, 2), n - nn))
 end
 
 # The currents the endpoint reading reads for the perfect couplings, and

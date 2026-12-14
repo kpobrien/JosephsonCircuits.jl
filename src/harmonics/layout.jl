@@ -331,7 +331,7 @@ frequency mode to be the one whose indices are all zero.
 """
 function compositelayout(ml::ModeLayout, modes::AbstractVector{<:Tuple};
         kwargs...)
-    return compositelayout(ml, [all(iszero, m) for m in modes]; kwargs...)
+    return compositelayout(ml, Bool[all(iszero, m) for m in modes]; kwargs...)
 end
 
 """

@@ -338,6 +338,8 @@ saved where a rebuild is cheap, as for the factors of one tone. Its decisions ar
 counts, so two runs take the same path.
 `NewtonKrylov(precision=Float32)` changes iteration precision; it is
 separate from the precision chosen for an approximate factorization.
+Near a circuit's largest pump, solve in double precision: single precision
+may report a solution slightly past the limit.
 
 The linearized sweep can parallelize independent frequencies. Start Julia
 with a deliberate thread budget, for example `julia --threads=4`, and

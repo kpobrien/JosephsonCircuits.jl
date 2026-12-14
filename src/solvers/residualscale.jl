@@ -139,19 +139,24 @@ rowweights!(d, e::ErasedScale) = (rowweights!(d, e.scale); d)
 scalesource!(e::ErasedScale, args...) = (scalesource!(e.scale, args...); e)
 lastratio(e::ErasedScale) = lastratio(e.scale)::Float64
 
-struct HBResidualScale{S}
+# The arrays a verdict reads and writes live where the point of the system
+# does, and every row of them is formed by one item function, run by a
+# loop on the host and by a kernel on a device (`foreachitem!`).
+struct HBResidualScale{S,V<:AbstractVector{Float64},I<:AbstractVector{Int},
+        J<:AbstractVector,M<:AbstractMatrix{Float64},W<:AbstractVector{Float64}}
     sys::S
-    # the magnitudes of the linear terms, the three kinds summed, and each
-    # equation's part to ground, kind by kind in magnitude
-    mag::SparseMatrixCSC{Float64,Int}
-    ground::Vector{Float64}
-    # the magnitudes of the entries of the linear term as stored, and per
-    # unknown the equation which determines it, the one with its largest
-    # coefficient, with that coefficient
-    kabs::SparseMatrixCSC{Float64,Int}
-    pivotrow::Vector{Int}
-    pivot::Vector{Float64}
-    inherited::Vector{Float64}
+    # the rows of the linear term: the magnitudes of the three kinds
+    # summed, and of the entries as stored, and each equation's part to
+    # ground, kind by kind in magnitude
+    rowptr::I
+    colind::I
+    mag::V
+    kabs::V
+    ground::V
+    # per unknown the equation which determines it, the one with its
+    # largest coefficient, and one over that coefficient
+    pivotrow::I
+    invpivot::V
     # the connected part of the circuit each equation belongs to, and
     # their number
     part::Vector{Int}
@@ -160,26 +165,40 @@ struct HBResidualScale{S}
     # elements read differences; the mode count
     nnodal::Int
     nmodes::Int
-    source::Vector{Float64}
+    source::V
     # the junctions each equation sums, with the magnitudes of their
     # coefficients, and the unknowns each slot of a junction's phase reads
-    jptr::Vector{Int}
-    jidx::Vector{Int}
-    jcoef::Vector{Float64}
-    slot1::Vector{Int}
-    slot2::Vector{Int}
-    # per junction: its current and the fluxes its phase is a difference of
-    jcurrent::Vector{Float64}
-    jflux::Vector{Float64}
-    # per equation: its currents, the magnitudes it rounds, its tolerance
-    current::Vector{Float64}
-    rounding::Vector{Float64}
-    tolerance::Vector{Float64}
+    jptr::J
+    jidx::I
+    jcoef::V
+    slot1::J
+    slot2::J
+    # the fluxes the phase of a junction is a difference of, a column of
+    # slots per junction, and per junction their sum and its current
+    slotflux::M
+    jflux::V
+    jcurrent::V
+    # per equation: its currents, the magnitudes its own terms round, those
+    # with what its unknowns inherit, and its tolerance
+    current::V
+    own::V
+    rounding::V
+    tolerance::V
+    # the rounded magnitudes and the tolerance of the equation of each slot
+    # of the real residual, views kept for the check of their indices a
+    # device makes and waits for when one is taken
+    slotrounding::W
+    slottolerance::W
     rtol::Float64
     atol::Float64
     roundoff::Float64
-    # the largest ratio of an equation to its tolerance at the last verdict
+    # at the last verdict: the largest ratio of an equation to its
+    # tolerance, the largest weight of an equation, and whether the
+    # residual of the whole was within the rounding of the whole, without
+    # which no verdict of the parts is
     ratio::Base.RefValue{Float64}
+    top::Base.RefValue{Float64}
+    whole::Base.RefValue{Bool}
 end
 
 """
@@ -199,26 +218,56 @@ function HBResidualScale(sys, nnodal::Integer, nmodes::Integer,
     n = size(sys.Knm, 1)
     n % nmodes == 0 || throw(ArgumentError(
         lazy"the system's $(n) equations are not $(nmodes) to a node or auxiliary unknown."))
-    w, w2 = abs.(Array(sys.wmodesm.diag)), abs.(Array(sys.wmodes2m.diag))
+    plan = sys.nonlineartermplan
+    fd = sys.phimatrix
+    njj = isempty(fd) ? 0 : size(fd, ndims(fd))
+    nslot = njj == 0 ? 1 : length(fd) ÷ njj
+    # measured from host arrays of one type each, not from the system, whose
+    # type holds the transforms of its tones
+    fields = residualmagnitudes(hostsparse(sys.Knm), hostsparse(sys.invLnm),
+        hostsparse(sys.Gnm), hostsparse(sys.Cnm),
+        Vector{Float64}(abs.(Array(sys.wmodesm.diag))),
+        Vector{Float64}(abs.(Array(sys.wmodes2m.diag))),
+        Vector{Int}(Array(plan.bptr)),
+        njj == 0 ? Int[] : Vector{Int}(Array(plan.bsrc)),
+        njj == 0 ? Float64[] : Vector{Float64}(abs.(Array(plan.bcoef))),
+        nslot, sn, Int(nnodal), Int(nmodes))
+    backend = KernelAbstractions.get_backend(sys.x)
+    d = v -> tobackend(backend, v)
+    z = (m...) -> d(zeros(Float64, m...))
+    inv, rounding, tolerance = d(sys.modelayout.inv), z(n), z(n)
+    rs = HBResidualScale(sys, d(fields.rowptr), d(fields.colind), d(fields.mag),
+        d(fields.kabs), d(fields.ground), d(fields.pivotrow), d(fields.invpivot),
+        fields.part, fields.nparts, Int(nnodal), Int(nmodes), z(n), plan.bptr,
+        d(fields.jidx), d(fields.jcoef), plan.cn1, plan.cn2,
+        z(nslot, njj), z(njj), z(njj), z(n), z(n), rounding, tolerance,
+        view(rounding, inv), view(tolerance, inv), Float64(rtol),
+        Float64(atol), Float64(roundoff), Ref(Inf), Ref(0.0), Ref(false))
+    return scalesource!(rs, sys.bnm)
+end
+
+# What an `HBResidualScale` measures of a system's linear term `K`, its
+# three kinds `invL`, `G` and `C` with the magnitudes of their frequencies
+# `w` and `w2`, and its junctions, whose coefficients `jcoef` the equations
+# sum by `jptr` from the entries `source` of the junctions' spectra, `nslot`
+# to a junction: the fields of the same names.
+function residualmagnitudes(K::SparseMatrixCSC, invL, G, C, w::Vector{Float64},
+        w2::Vector{Float64}, jptr::Vector{Int}, source::Vector{Int},
+        jcoef::Vector{Float64}, nslot::Int, sn::Subnetworks, nnodal::Int,
+        nmodes::Int)
+    n = size(K, 1)
     # the three kinds on the pattern of the linear term, which holds
     # every entry of theirs
-    K = hostsparse(sys.Knm)
     kabs = SparseMatrixCSC(n, n, SparseArrays.getcolptr(K), rowvals(K),
         Vector{Float64}(abs.(nonzeros(K))))
     mag = SparseMatrixCSC(n, n, SparseArrays.getcolptr(K), rowvals(K),
         zeros(Float64, nnz(K)))
     ground = zeros(Float64, n)
     sums = zeros(ComplexF64, n)
-    for (A, c) in ((sys.invLnm, nothing), (sys.Gnm, w), (sys.Cnm, w2))
-        kindmagnitudes!(mag, ground, sums, hostsparse(A), c, Int(nnodal))
+    for (A, c) in ((invL, nothing), (G, w), (C, w2))
+        kindmagnitudes!(mag, ground, sums, A, c, nnodal)
     end
-    plan = sys.nonlineartermplan
-    fd = sys.phimatrix
-    njj = isempty(fd) ? 0 : size(fd, ndims(fd))
-    nslot = njj == 0 ? 1 : length(fd) ÷ njj
-    jptr = Vector{Int}(Array(plan.bptr))
-    jidx = njj == 0 ? Int[] : [(Int(q) - 1) ÷ nslot + 1 for q in Array(plan.bsrc)]
-    jcoef = njj == 0 ? Float64[] : Vector{Float64}(abs.(Array(plan.bcoef)))
+    jidx = [(q - 1) ÷ nslot + 1 for q in source]
     # a junction's own coefficient stiffens the equation of its node
     stiffness = zeros(Float64, n)
     for k in 1:min(n, length(jptr) - 1), t in jptr[k]:jptr[k+1]-1
@@ -234,15 +283,11 @@ function HBResidualScale(sys, nnodal::Integer, nmodes::Integer,
         iszero(pivot[j]) && stiffness[j] > 0 &&
             ((pivotrow[j], pivot[j]) = (j, stiffness[j]))
     end
-    slot1, slot2 = Vector{Int}(Array(plan.cn1)), Vector{Int}(Array(plan.cn2))
-    part, nparts = equationparts(kabs, sn.parts, Int(nnodal), Int(nmodes))
-    rs = HBResidualScale(sys, mag, ground, kabs, pivotrow, pivot, zeros(n),
-        part, nparts, Int(nnodal), Int(nmodes),
-        zeros(Float64, n), jptr, jidx, jcoef,
-        slot1, slot2,
-        zeros(njj), zeros(njj), zeros(n), zeros(n), zeros(n), Float64(rtol),
-        Float64(atol), Float64(roundoff), Ref(Inf))
-    return scalesource!(rs, Array(sys.bnm))
+    part, nparts = equationparts(kabs, sn.parts, nnodal, nmodes)
+    magrows, kabsrows = SparseMatrixCSC(transpose(mag)), SparseMatrixCSC(transpose(kabs))
+    return (; rowptr = SparseArrays.getcolptr(kabsrows), colind = rowvals(kabsrows),
+        mag = nonzeros(magrows), kabs = nonzeros(kabsrows), ground, pivotrow,
+        invpivot = 1 ./ pivot, part, nparts, jidx, jcoef)
 end
 
 # The part of every equation, the `nmodes` equations of a node in its
@@ -299,49 +344,121 @@ function scalesource!(rs::HBResidualScale, b::AbstractVector)
 end
 function scalesource!(rs::HBResidualScale, dc::AbstractVector,
         pump::AbstractVector, t::Real)
-    rs.source .= abs.(ComplexF64.(dc) .+ Float64(t) .* ComplexF64.(pump))
+    copyto!(rs.source, abs.(ComplexF64.(dc) .+ Float64(t) .* ComplexF64.(pump)))
     return rs
 end
 
 # an array the host can index: itself, or a copy of a device's
-onhost(a::AbstractArray) = parent(a) isa Array ? a : Array(a)
+onhost(a::AbstractArray{T,N}) where {T,N} =
+    parent(a) isa Array ? a : Base.invokelatest(Array, a)::Array{T,N}
+
+# The modulus of an entry of a state, in double precision: the fluxes and
+# scaled currents of a circuit are far from where the squares overflow,
+# and `abs`, which guards against it, is most of a row's cost
+@inline modulus(z) = sqrt(abs2(ComplexF64(z)))
 
 # The currents and the rounded magnitudes of every equation at the point
 # the system holds
 function rowscales!(rs::HBResidualScale)
     sys = rs.sys
-    x = onhost(sys.x)
-    linearscales!(rs.current, rs.rounding, rs.mag, rs.ground, rs.source,
-        rs.nnodal, x)
+    backend = KernelAbstractions.get_backend(rs.current)
     if !isempty(rs.jcurrent)
+        # a junction's current is the root mean square of its samples
         _ensuresin!(sys)
         td = sys.sintd
         samples = length(td) ÷ length(rs.jcurrent)
-        sums = Array(vec(sum(abs2, td; dims = ntuple(identity, ndims(td) - 1))))
-        junctionscales!(rs.current, rs.rounding, rs.jcurrent, rs.jflux,
-            sums, samples, rs.slot1, rs.slot2, rs.jptr, rs.jidx, rs.jcoef, x,
-            rs.nmodes)
+        sums = vec(sum(abs2, td; dims = ntuple(identity, ndims(td) - 1)))
+        rs.jcurrent .= sqrt.(Float64.(sums) ./ samples)
+        foreachitem!(slotfluxitem!, slotfluxkernel!, backend,
+            length(rs.slotflux), rs.slotflux, rs.slot1, rs.slot2, sys.x)
+        sum!(reshape(rs.jflux, 1, :), rs.slotflux)
     end
+    foreachitem!(rowscaleitem!, rowscalekernel!, backend, length(rs.current),
+        rs.current, rs.own, rs.source, rs.ground, rs.rowptr, rs.colind,
+        rs.mag, sys.x, rs.nnodal, rs.jptr, rs.jidx, rs.jcoef, rs.jcurrent,
+        rs.jflux, rs.nmodes)
     return rs
 end
 
-# the rounding each equation inherits through the unknowns it reads, from
-# the equations which determine them, added to its own; after every term
-# of its own is in
-function inheritrounding!(rs::HBResidualScale)
-    e, h, K = rs.rounding, rs.inherited, rs.kabs
-    rows, vals = rowvals(K), nonzeros(K)
-    fill!(h, 0.0)
-    @inbounds for j in axes(K, 2)
-        p = rs.pivotrow[j]
-        p == 0 && continue
-        d = e[p]/rs.pivot[j]
-        for t in nzrange(K, j)
-            i = rows[t]
-            i == p || (h[i] += vals[t]*d)
-        end
+# the fluxes slot `q` of the junctions' phases is the difference of
+@inline function slotfluxitem!(slotflux, slot1, slot2, x, q)
+    @inbounds begin
+        p1, p2 = slot1[q], slot2[q]
+        slotflux[q] = (iszero(p1) ? 0.0 : modulus(x[p1])) +
+            (iszero(p2) ? 0.0 : modulus(x[p2]))
     end
-    e .+= h
+    return nothing
+end
+@kernel function slotfluxkernel!(slotflux, @Const(slot1), @Const(slot2), @Const(x))
+    q = @index(Global)
+    slotfluxitem!(slotflux, slot1, slot2, x, q)
+end
+
+# equation `i`: the currents of its elements into `s` and the magnitudes
+# of its own terms into `e`; a junction's current goes once to each of the
+# `share` equations of a node, and into the rounding with the fluxes its
+# phase reads
+@inline function rowscaleitem!(s, e, source, ground, rowptr, colind, mag, x,
+        nnodal, jptr, jidx, jcoef, jcurrent, jflux, share, i)
+    @inbounds begin
+        xi = x[i]
+        axi = modulus(xi)
+        a, b = source[i] + ground[i]*axi, source[i]
+        for t in rowptr[i]:rowptr[i+1]-1
+            j, m = colind[t], mag[t]
+            if i == j
+                b += m*axi
+            else
+                xj = x[j]
+                axj = modulus(xj)
+                b += m*axj
+                a += m*(i <= nnodal && j <= nnodal ? modulus(xj - xi) : axj)
+            end
+        end
+        for t in jptr[i]:jptr[i+1]-1
+            j, c = jidx[t], jcoef[t]
+            a += c*jcurrent[j]/share
+            b += c*(jcurrent[j] + jflux[j])
+        end
+        s[i], e[i] = a, b
+    end
+    return nothing
+end
+@kernel function rowscalekernel!(s, e, @Const(source), @Const(ground),
+        @Const(rowptr), @Const(colind), @Const(mag), @Const(x), nnodal,
+        @Const(jptr), @Const(jidx), @Const(jcoef), @Const(jcurrent),
+        @Const(jflux), share)
+    i = @index(Global)
+    rowscaleitem!(s, e, source, ground, rowptr, colind, mag, x, nnodal, jptr,
+        jidx, jcoef, jcurrent, jflux, share, i)
+end
+
+# the rounding of equation `i`, its own magnitudes and what it inherits
+# through the unknowns it reads from the equations which determine them,
+# after every term of every equation's own is in
+@inline function inherititem!(rounding, own, rowptr, colind, kabs, pivotrow,
+        invpivot, i)
+    @inbounds begin
+        h = own[i]
+        for t in rowptr[i]:rowptr[i+1]-1
+            j = colind[t]
+            p = pivotrow[j]
+            (p == 0 || p == i) && continue
+            h += kabs[t]*(own[p]*invpivot[j])
+        end
+        rounding[i] = h
+    end
+    return nothing
+end
+@kernel function inheritkernel!(rounding, @Const(own), @Const(rowptr),
+        @Const(colind), @Const(kabs), @Const(pivotrow), @Const(invpivot))
+    i = @index(Global)
+    inherititem!(rounding, own, rowptr, colind, kabs, pivotrow, invpivot, i)
+end
+function inheritrounding!(rs::HBResidualScale)
+    foreachitem!(inherititem!, inheritkernel!,
+        KernelAbstractions.get_backend(rs.own), length(rs.own), rs.rounding,
+        rs.own, rs.rowptr, rs.colind, rs.kabs, rs.pivotrow, rs.invpivot)
     return rs
 end
 
@@ -349,7 +466,7 @@ end
 # every equation rounds
 function partsquares(rs::HBResidualScale, F)
     over, rounded = zeros(rs.nparts), zeros(rs.nparts)
-    e, inv = rs.rounding, rs.sys.modelayout.inv
+    e, inv = onhost(rs.rounding), rs.sys.modelayout.inv
     @inbounds for c in eachindex(e)
         rounded[rs.part[c]] += e[c]^2
     end
@@ -359,8 +476,13 @@ function partsquares(rs::HBResidualScale, F)
     return over, rounded
 end
 
-rowsatrounding(rs::HBResidualScale, F::AbstractVector{<:Real}) =
-    squaresatrounding(partsquares(rs, onhost(F))..., rs.roundoff)
+# Every part within its rounding has the whole within the sum of theirs, so
+# the parts are summed, on the host, only where the whole is, near the end
+# of an iteration.
+function rowsatrounding(rs::HBResidualScale, F::AbstractVector{<:Real})
+    rs.whole[] || return false
+    return squaresatrounding(partsquares(rs, onhost(F))..., rs.roundoff)
+end
 squaresatrounding(over, rounded, roundoff) =
     all(i -> over[i] <= roundoff^2*rounded[i], eachindex(over))
 
@@ -368,12 +490,13 @@ function rowsresolved(rs::HBResidualScale; maxshare = MAXROUNDINGSHARE)
     largest, rounded = zeros(rs.nparts), zeros(rs.nparts)
     driven = falses(rs.nparts)
     nm = rs.nmodes
-    @inbounds for g in 1:(length(rs.current) ÷ nm)
+    current, rounding, source = onhost(rs.current), onhost(rs.rounding), onhost(rs.source)
+    @inbounds for g in 1:(length(current) ÷ nm)
         a = 0.0
         for k in (g - 1)*nm + 1:g*nm
-            a += rs.current[k]
-            rounded[rs.part[k]] = max(rounded[rs.part[k]], rs.rounding[k])
-            driven[rs.part[k]] |= rs.source[k] > 0
+            a += current[k]
+            rounded[rs.part[k]] = max(rounded[rs.part[k]], rounding[k])
+            driven[rs.part[k]] |= source[k] > 0
         end
         p = rs.part[g*nm]
         largest[p] = max(largest[p], a)
@@ -382,137 +505,107 @@ function rowsresolved(rs::HBResidualScale; maxshare = MAXROUNDINGSHARE)
         rs.roundoff*rounded[p] <= maxshare*largest[p], eachindex(largest))
 end
 
-function linearscales!(s, e, M::SparseMatrixCSC, ground, source, nnodal, x)
-    rows, mags = rowvals(M), nonzeros(M)
-    @inbounds for i in eachindex(s)
-        s[i] = source[i] + ground[i]*abs(x[i])
-        e[i] = source[i]
-    end
-    @inbounds for j in axes(M, 2)
-        xj = x[j]
-        axj = Float64(abs(xj))
-        nodal = j <= nnodal
-        for t in nzrange(M, j)
-            i = rows[t]
-            m = mags[t]
-            e[i] += m*axj
-            i == j && continue
-            s[i] += m*((nodal && i <= nnodal) ? Float64(abs(xj - x[i])) : axj)
-        end
-    end
-    return nothing
-end
-
-# the junctions' terms: each junction's current, the root mean square of
-# its samples over the period, once to each of the `share` equations of a
-# node, and in the rounding with the fluxes its phase reads
-function junctionscales!(s, e, jcurrent, jflux, sums, samples, slot1, slot2,
-        jptr, jidx, jcoef, x, share)
-    nslot = length(slot1) ÷ length(jcurrent)
-    fill!(jflux, 0.0)
-    @inbounds for q in eachindex(slot1)
-        j = (q - 1) ÷ nslot + 1
-        p1, p2 = slot1[q], slot2[q]
-        iszero(p1) || (jflux[j] += abs(x[p1]))
-        iszero(p2) || (jflux[j] += abs(x[p2]))
-    end
-    @inbounds for j in eachindex(jcurrent)
-        jcurrent[j] = sqrt(Float64(sums[j])/samples)
-    end
-    @inbounds for k in eachindex(s), t in jptr[k]:jptr[k+1]-1
-        j, c = jidx[t], jcoef[t]
-        s[k] += c*jcurrent[j]/share
-        e[k] += c*(jcurrent[j] + jflux[j])
-    end
-    return nothing
-end
-
-# each equation's tolerance from its currents: `rtol` of those of its
-# node over the modes, plus `atol`
-function rowtolerances!(rs::HBResidualScale)
-    s, tol, nm = rs.current, rs.tolerance, rs.nmodes
-    @inbounds for g in 1:(length(s) ÷ nm)
-        r = (g - 1)*nm + 1:g*nm
+# the tolerance of the equations of node `g` from their currents: `rtol` of
+# those of the node over the `nm` modes, plus `atol`
+@inline function toleranceitem!(tol, s, rtol, atol, nm, g)
+    @inbounds begin
         a = 0.0
-        for k in r
+        for k in (g - 1)*nm + 1:g*nm
             a += s[k]
         end
-        for k in r
-            tol[k] = rs.rtol*a + rs.atol
+        for k in (g - 1)*nm + 1:g*nm
+            tol[k] = rtol*a + atol
         end
     end
+    return nothing
+end
+@kernel function tolerancekernel!(tol, @Const(s), rtol, atol, nm)
+    g = @index(Global)
+    toleranceitem!(tol, s, rtol, atol, nm, g)
+end
+function rowtolerances!(rs::HBResidualScale)
+    foreachitem!(toleranceitem!, tolerancekernel!,
+        KernelAbstractions.get_backend(rs.current),
+        length(rs.current) ÷ rs.nmodes, rs.tolerance, rs.current, rs.rtol,
+        rs.atol, rs.nmodes)
     return rs
 end
 
-# the verdict of the real residual `F` whose slot `p` is of equation
-# `inv[p]`, folded into `(ratio, met, atfloor)`
-function rowsmet(F, tol, e, inv, roundoff, ratio, met, atfloor)
+# the verdict of a slot of the real residual from its value `F`, the
+# tolerance `t` and the rounded magnitudes `e` of its equation, `(ratio,
+# met, atfloor)` with the squares of the value and of the magnitudes and
+# the weight of the equation, and the fold of two
+@inline function slotverdict(F, t, e, roundoff)
+    r, floor = abs(Float64(F)), roundoff*e
+    iszero(r) && return (0.0, true, true, 0.0, e^2, max(t, floor))
+    floored = r <= floor
+    return (r/t, (r <= t) | floored, floored, r^2, e^2, max(t, floor))
+end
+@inline foldverdict(a, b) =
+    (max(a[1], b[1]), a[2] & b[2], a[3] & b[3], a[4] + b[4], a[5] + b[5],
+        max(a[6], b[6]))
+const CLEARVERDICT = (0.0, true, true, 0.0, 0.0, 0.0)
+
+# the verdict of the real residual `F`
+function rowsmet(rs::HBResidualScale, F)
+    roundoff = rs.roundoff
+    parent(F) isa Array && return hostrowsmet(F, rs.tolerance, rs.rounding,
+        rs.sys.modelayout.inv, roundoff)
+    return mapreduce((f, t, e) -> slotverdict(f, t, e, roundoff), foldverdict,
+        F, rs.slottolerance, rs.slotrounding; init = CLEARVERDICT)
+end
+function hostrowsmet(F, tol, e, inv, roundoff)
+    v = CLEARVERDICT
     @inbounds for p in eachindex(inv)
-        r = abs(Float64(F[p]))
-        iszero(r) && continue
         c = inv[p]
-        t, f = tol[c], roundoff*e[c]
-        ratio = max(ratio, r/t)
-        floored = r <= f
-        met &= (r <= t) | floored
-        atfloor &= floored
+        v = foldverdict(v, slotverdict(F[p], tol[c], e[c], roundoff))
     end
-    return ratio, met, atfloor
+    return v
 end
 
+# The verdict of the residual `F` of the system's equations at the currents
+# and the magnitudes in place, `more` the squares of magnitudes other
+# equations of the circuit round. The squares of an equation's are counted
+# once a slot, which is no less than once.
+function verdict!(rs::HBResidualScale, F, more = 0.0)
+    inheritrounding!(rs)
+    rowtolerances!(rs)
+    ratio, met, atfloor, over, rounded, top = rowsmet(rs, F)
+    rs.ratio[] = ratio
+    rs.top[] = top
+    rs.whole[] = over <= rs.roundoff^2*(rounded + more)
+    return ratio, met, atfloor
+end
 function rowverdict(rs::HBResidualScale, F::AbstractVector{<:Real},
         xr::AbstractVector{<:Real})
     setpoint!(rs.sys, xr)
     rowscales!(rs)
-    inheritrounding!(rs)
-    rowtolerances!(rs)
-    verdict = rowsmet(onhost(F), rs.tolerance, rs.rounding,
-        rs.sys.modelayout.inv, rs.roundoff, 0.0, true, true)
-    rs.ratio[] = first(verdict)
-    return verdict
+    return verdict!(rs, F)
 end
-rowratio(rs::HBResidualScale, r::AbstractVector{<:Real}) =
-    first(rowsmet(onhost(r), rs.tolerance, rs.rounding,
-        rs.sys.modelayout.inv, rs.roundoff, 0.0, true, true))
+rowratio(rs::HBResidualScale, r::AbstractVector{<:Real}) = first(rowsmet(rs, r))
 
-# the entries of the real residual `F`, whose slot `p` is of equation
-# `inv[p]`, within `roundoff` rounding units of the magnitudes `e` that
-# equation rounds, set to zero
-function zerorounded!(F, e, inv, roundoff)
-    @inbounds for p in eachindex(inv)
-        abs(Float64(F[p])) <= roundoff*e[inv[p]] && (F[p] = 0)
-    end
+# the entries of the real residual `F` within the rounding of their
+# equations set to zero
+function roundedrows!(F::AbstractVector{<:Real}, rs::HBResidualScale)
+    f = rs.roundoff
+    F .= ((r, e) -> abs(Float64(r)) <= f*e ? zero(r) : r).(F, rs.slotrounding)
     return F
 end
-function roundedrows!(F::AbstractVector{<:Real}, rs::HBResidualScale)
-    Fh = zerorounded!(copy(onhost(F)), rs.rounding, rs.sys.modelayout.inv,
-        rs.roundoff)
-    return copyto!(F, Fh)
-end
 
-# the weights of the equations of the system, slot by slot, into `w` on
-# the host
-function hostweights!(w, rs::HBResidualScale)
-    tol, e, inv = rs.tolerance, rs.rounding, rs.sys.modelayout.inv
-    @inbounds for p in eachindex(inv)
-        c = inv[p]
-        w[p] = max(tol[c], rs.roundoff*e[c])
-    end
-    return w
-end
-# the weights `w` as fractions of the largest, floored at `span`, into `d`
-function spanweights!(d, w, span)
-    top = maximum(w; init = 0.0)
-    if top > 0 && isfinite(top)
-        w .= max.(w ./ top, span)
-    else
-        fill!(w, 1.0)
-    end
-    copyto!(d, convert(Vector{eltype(d)}, w))
-    return d
-end
+# the weights of the equations of the system at the last verdict, slot by
+# slot, into `d`, as fractions of the largest of them and of `more`,
+# floored at `span`, all one where no weight is positive; returns the
+# largest, zero in that case
 rowweights!(d, rs::HBResidualScale; span = sqrt(eps(real(eltype(d))))) =
-    spanweights!(d, hostweights!(zeros(length(d)), rs), span)
+    (weights!(d, rs, span, 0.0); d)
+function weights!(d, rs::HBResidualScale, span, more)
+    f = rs.roundoff
+    top = max(rs.top[], more)
+    (top > 0 && isfinite(top)) || (fill!(d, 1); return 0.0)
+    d .= ((t, e) -> max(max(t, f*e)/top, span)).(rs.slottolerance,
+        rs.slotrounding)
+    return top
+end
 
 """
     normtolerance(scale, normF, met::Bool)
@@ -537,32 +630,36 @@ lastratio(rs::HBResidualScale) = rs.ratio[]
 # on the components' voltages with the injected current and the block
 # currents which cross a component's boundary; and an equation spent on a
 # reference, which holds one coordinate of the subsystem, to the largest
-# of the subsystem's.
-struct CanonicalResidualScale{R<:HBResidualScale,W}
+# of the subsystem's, with the rounding of that coordinate alone: it sums
+# no currents, and the rounding of its part is none of its.
+struct CanonicalResidualScale{R<:HBResidualScale,W,I<:AbstractVector{Int}}
     inner::R
     work::W
     vcurrent::Vector{Float64}
     vrounding::Vector{Float64}
     # the part of each transport equation, that of its component's nodes
     vpart::Vector{Int}
+    # the equations of the zero frequency entries, where the scale lives
+    dcrows::I
 end
 function CanonicalResidualScale(inner::HBResidualScale, work)
     vpart = [inner.part[(last(nodes) - 2)*inner.nmodes + 1]
         for nodes in work.transport.plan.components]
+    dcrows = tobackend(KernelAbstractions.get_backend(inner.current),
+        inner.sys.modelayout.inv[work.layout.dcpos])
     return CanonicalResidualScale(inner, work, zeros(work.layout.nvdc),
-        zeros(work.layout.nvdc), vpart)
+        zeros(work.layout.nvdc), vpart, dcrows)
 end
 
 scalesource!(cs::CanonicalResidualScale, args...) =
     (scalesource!(cs.inner, args...); cs)
 function rowweights!(d, cs::CanonicalResidualScale; span = sqrt(eps(real(eltype(d)))))
     rs, L = cs.inner, cs.work.layout
-    w = hostweights!(zeros(length(d)), rs)
-    @inbounds for i in 1:L.nvdc
-        w[L.rdim + i] = max(rs.rtol*cs.vcurrent[i] + rs.atol,
-            rs.roundoff*cs.vrounding[i])
-    end
-    return spanweights!(d, w, span)
+    w = [max(transporttolerance(cs, i), rs.roundoff*cs.vrounding[i]) for i in 1:L.nvdc]
+    top = weights!(internalpart(d, L), rs, span, maximum(w; init = 0.0))
+    w .= iszero(top) ? 1.0 : max.(w ./ top, span)
+    copyto!(view(d, voltagerange(L)), convert(Vector{eltype(d)}, w))
+    return d
 end
 lastratio(cs::CanonicalResidualScale) = cs.inner.ratio[]
 # the transport equations sum the currents the equations of the nodes hold
@@ -586,24 +683,25 @@ function pairterms!(s, e, A::SparseMatrixCSC, v, row)
     return nothing
 end
 
-# the canonical terms added to the scales of the inner system, at the
-# canonical state `u` on the host
+# the canonical terms added to the scales of the inner system at the
+# canonical state `u`: those of the zero frequency equations are read to
+# the host and written back, the rest of the system staying where it is
 function canonicalscales!(cs::CanonicalResidualScale, u::AbstractVector)
     rs, work = cs.inner, cs.work
     L = work.layout
-    inv = rs.sys.modelayout.inv
-    s, e = rs.current, rs.rounding
+    s, e = Array(rs.current[cs.dcrows]), Array(rs.own[cs.dcrows])
     t = work.transport
-    v = Float64[u[L.rdim + i] for i in 1:L.nvdc]
+    window = convert(Vector{Float64}, Array(u[work.window]))
+    v = window[L.ndc + 1:end]
     # the resistors' currents in the zero frequency equations of the nodes
     vn = t.plan.lift*v
-    pairterms!(s, e, t.plan.conductance, vn, k -> inv[L.dcpos[k]])
+    pairterms!(s, e, t.plan.conductance, vn, identity)
     # the transport equations
     sv, ev = cs.vcurrent, cs.vrounding
     sv .= t.jscale
     ev .= t.jscale
     pairterms!(sv, ev, t.Y, v, identity)
-    uw(k) = abs(Float64(u[windowindex(L, k)]))
+    uw(k) = abs(window[k])
     br = work.blockrows
     if !isnothing(br)
         for (b, d) in enumerate(br.descriptors)
@@ -612,7 +710,7 @@ function canonicalscales!(cs::CanonicalResidualScale, u::AbstractVector)
             for p in eachindex(idx), q in eachindex(idx)
                 a = abs(d.C0[p, q])*uw(idx[q]) + abs(d.B0[p, q]*br.scale)*
                     abs(_vof(v, sc[q]) - _vof(v, rc[q]))
-                c = inv[L.dcpos[idx[p]]]
+                c = idx[p]
                 s[c] += a
                 e[c] += a
             end
@@ -627,52 +725,46 @@ function canonicalscales!(cs::CanonicalResidualScale, u::AbstractVector)
         idx = work.dclocal
         a = maximum(uw, idx; init = 0.0)
         for j in eachindex(pn.rows)
-            lr = idx[pn.rows[j]]
+            lr, b = idx[pn.rows[j]], uw(idx[pn.cols[j]])
             if lr <= L.ndc
-                c = inv[L.dcpos[lr]]
-                s[c], e[c] = a, a
+                s[lr], e[lr] = a, b
             else
-                sv[lr - L.ndc], ev[lr - L.ndc] = a, a
+                sv[lr - L.ndc], ev[lr - L.ndc] = a, b
             end
         end
     end
+    view(rs.current, cs.dcrows) .= tobackend(KernelAbstractions.get_backend(rs.own), s)
+    view(rs.own, cs.dcrows) .= tobackend(KernelAbstractions.get_backend(rs.own), e)
     return cs
 end
 
+# the residuals of the transport equations, on the host
+transportresidual(cs::CanonicalResidualScale, F) =
+    convert(Vector{Float64}, Array(view(F, voltagerange(cs.work.layout))))
+# the tolerance of transport equation `i`
+transporttolerance(cs::CanonicalResidualScale, i) =
+    cs.inner.rtol*cs.vcurrent[i] + cs.inner.atol
+
 function rowverdict(cs::CanonicalResidualScale, F::AbstractVector{<:Real},
         u::AbstractVector{<:Real})
-    rs = cs.inner
-    L = cs.work.layout
+    rs, L = cs.inner, cs.work.layout
     setpoint!(rs.sys, internalpart(u, L))
     rowscales!(rs)
-    canonicalscales!(cs, onhost(u))
-    inheritrounding!(rs)
-    rowtolerances!(rs)
-    Fh = onhost(F)
-    ratio, met, atfloor = rowsmet(Fh, rs.tolerance, rs.rounding,
-        rs.sys.modelayout.inv, rs.roundoff, 0.0, true, true)
-    @inbounds for i in 1:L.nvdc
-        r = abs(Float64(Fh[L.rdim + i]))
-        iszero(r) && continue
-        t, f = rs.rtol*cs.vcurrent[i] + rs.atol, rs.roundoff*cs.vrounding[i]
-        ratio = max(ratio, r/t)
-        floored = r <= f
-        met &= (r <= t) | floored
-        atfloor &= floored
+    Base.invokelatest(canonicalscales!, cs, u)
+    ratio, met, atfloor = verdict!(rs, internalpart(F, L),
+        sum(abs2, cs.vrounding; init = 0.0))
+    for (i, f) in enumerate(transportresidual(cs, F))
+        a = slotverdict(f, transporttolerance(cs, i), cs.vrounding[i], rs.roundoff)
+        ratio, met, atfloor = max(ratio, a[1]), met & a[2], atfloor & a[3]
     end
     rs.ratio[] = ratio
     return ratio, met, atfloor
 end
 
 function rowratio(cs::CanonicalResidualScale, r::AbstractVector{<:Real})
-    rs = cs.inner
-    L = cs.work.layout
-    rh = onhost(r)
-    ratio = first(rowsmet(rh, rs.tolerance, rs.rounding,
-        rs.sys.modelayout.inv, rs.roundoff, 0.0, true, true))
-    @inbounds for i in 1:L.nvdc
-        ratio = max(ratio, abs(Float64(rh[L.rdim + i]))/
-            (rs.rtol*cs.vcurrent[i] + rs.atol))
+    ratio = rowratio(cs.inner, internalpart(r, cs.work.layout))
+    for (i, f) in enumerate(transportresidual(cs, r))
+        iszero(f) || (ratio = max(ratio, abs(f)/transporttolerance(cs, i)))
     end
     return ratio
 end
@@ -680,14 +772,12 @@ end
 # the canonical equations beyond the system's within the rounding of
 # their own terms set to zero as well
 function roundedrows!(F::AbstractVector{<:Real}, cs::CanonicalResidualScale)
-    rs, L = cs.inner, cs.work.layout
-    Fh = copy(onhost(F))
-    zerorounded!(Fh, rs.rounding, rs.sys.modelayout.inv, rs.roundoff)
-    @inbounds for i in 1:L.nvdc
-        abs(Float64(Fh[L.rdim + i])) <= rs.roundoff*cs.vrounding[i] &&
-            (Fh[L.rdim + i] = 0)
-    end
-    return copyto!(F, Fh)
+    L = cs.work.layout
+    roundedrows!(internalpart(F, L), cs.inner)
+    r = transportresidual(cs, F)
+    r[abs.(r) .<= cs.inner.roundoff .* cs.vrounding] .= 0
+    copyto!(view(F, voltagerange(L)), convert(Vector{eltype(F)}, r))
+    return F
 end
 
 # the transport equations share the rounding of their part, so that one of
@@ -695,13 +785,14 @@ end
 # beside it; one which meets its own tolerance adds no residual
 function rowsatrounding(cs::CanonicalResidualScale, F::AbstractVector{<:Real})
     rs = cs.inner
+    rs.whole[] || return false
     L = cs.work.layout
     Fh = onhost(F)
     over, rounded = partsquares(rs, Fh)
     @inbounds for i in 1:L.nvdc
         r, e = abs(Float64(Fh[L.rdim + i])), cs.vrounding[i]
         rounded[cs.vpart[i]] += e^2
-        r <= max(rs.rtol*cs.vcurrent[i] + rs.atol, rs.roundoff*e) ||
+        r <= max(transporttolerance(cs, i), rs.roundoff*e) ||
             (over[cs.vpart[i]] += r^2)
     end
     return squaresatrounding(over, rounded, rs.roundoff)

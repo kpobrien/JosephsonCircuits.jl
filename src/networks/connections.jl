@@ -2630,7 +2630,8 @@ end
 function solveS_inner!(Se, Si, Ce, Ci, gammaii, See, Sei, Sie, Sii,
             See_indices, Sei_indices, Sie_indices, Sii_indices,
             gammaii_indexmap, Sii_indexmap, scattering_parameters,
-            noise_covariances, batch, factorization, noise, ordering)
+            noise_covariances, batch, @nospecialize(factorization), noise,
+            @nospecialize(ordering))
 
     # make a copy of the scattering matrices for each thread
     See = copy(See)
@@ -2844,7 +2845,7 @@ function solveS!(Se, Si, Ce, Ci, portse, portsi, gammaii, See, Sei, Sie, Sii,
     # each frequency is independent, so the frequencies are split into
     # `nbatches` batches run in parallel, each reusing its own factorization
     # and arrays across its frequencies
-    indices = CartesianIndices(axes(scattering_parameters[1])[3:end])
+    npoints = prod(size(scattering_parameters[1])[3:end])
     # the passive covariances of networks given without noise covariances
     # are computed now, from the values of their scattering parameters as
     # they are, in the type those promote to, before they are taken in the
@@ -2854,12 +2855,18 @@ function solveS!(Se, Si, Ce, Ci, portse, portsi, gammaii, See, Sei, Sie, Sii,
         [halvable(narrowed(S)) for S in scattering_parameters],
         valuesin(eltype(Se), noise_covariances); atol = atol) : noise_covariances)
     scattering_parameters = valuesin(eltype(Se), scattering_parameters)
+    # the batches take every array with its trailing dimensions as one, so
+    # that they compile once for an element type
+    outputs = map(X -> overpoints(X, npoints), (Se, Si, Ce, Ci))
+    S = Array{eltype(Se),3}[networkpoints(X, npoints) for X in scattering_parameters]
+    C = Array{eltype(Se),3}[networkpoints(X, npoints)
+        for X in (noise ? covariances : ())]
     # fewer than one batch is one batch, as for the connections
-    runchunks(batchviews(indices, cld(length(indices), max(nbatches, 1)))) do _, batch
-        solveS_inner!(Se, Si, Ce, Ci, gammaii, See, Sei, Sie, Sii,
+    runchunks(batchviews(1:npoints, cld(npoints, max(nbatches, 1)))) do _, batch
+        solveS_inner!(outputs..., gammaii, See, Sei, Sie, Sii,
             See_indices, Sei_indices, Sie_indices, Sii_indices,
-            gammaii_indexmap, Sii_indexmap, scattering_parameters,
-            covariances, batch, factorization, noise, ordering)
+            gammaii_indexmap, Sii_indexmap, S, C, batch, factorization, noise,
+            ordering)
     end
 
     if noise
@@ -2868,6 +2875,14 @@ function solveS!(Se, Si, Ce, Ci, portse, portsi, gammaii, See, Sei, Sie, Sii,
         return (S=Se, ports=portse, Sinternal=Si, portsinternal = portsi)
     end
 end
+
+# the array `X`, of one matrix a point or empty, with its `npoints` points
+# as its third dimension, sharing its memory; and a network's, which is
+# read only, as an `Array`, a copy of one of another type
+overpoints(X::AbstractArray, npoints::Integer) =
+    reshape(X, size(X, 1), size(X, 2), npoints)
+networkpoints(X::Array, npoints::Integer) = overpoints(X, npoints)
+networkpoints(X::AbstractArray, npoints::Integer) = overpoints(Array(X), npoints)
 
 # the arrays `arrays`, each as it is where it holds numbers of type `T` and
 # otherwise as an `Array` of its values in that type

@@ -1,3 +1,5 @@
+isdefined(Main, :referencesolve) || include(joinpath(@__DIR__, "..", "referenceroutines.jl"))
+
 # A solver which really solves, with failures injected by attempt number.
 #
 # The recovery tests need an attempt which fails at a chosen point and one
@@ -28,7 +30,7 @@ function recovery_solver(; failat = Int[])
                 return u, true
             end
             JosephsonCircuits.hbjacobian!(J, prob, u)
-            u .-= J\F
+            u .-= referencesolve(J, F)
         end
         error("the recovery fixture's Newton solve did not converge")
     end

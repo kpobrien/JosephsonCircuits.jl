@@ -548,7 +548,11 @@ function hbstability(circuit::CompilableCircuit,
                 "without a pump, exact delays need method = ContourIntegral(center, radius)."))
             return Base.invokelatest(densepoles, sys, DenseSpectrum(), method)::HBStabilityResult
         end
-        return Base.invokelatest(polemonodromy, method, psc, circuitdefs, nonlinear, sys,
+        # the transient of the operating point, its pumped blocks converting
+        # as harmonic balance and the polynomial take them, always on
+        p = alwayson(Base.invokelatest(transientproblem, psc, circuitdefs;
+            sources = isnothing(nonlinear) ? TransientSource[] : orbitsources(nonlinear))::TransientProblem)
+        return Base.invokelatest(polemonodromy, method, psc, p, nonlinear, sys,
             only(Nmodulationharmonics), factorization)::HBStabilityResult
     end
     sys = hbpolesystem(psc, circuitdefs, nonlinear, Nmodulationharmonics,
@@ -782,7 +786,7 @@ function densestiffness(L::Matrix{T}, Rn::SparseMatrixCSC{Float64,Int},
     for c in axes(Rn, 2), p in nzrange(Rn, c), i in 1:g
         W[i, c] += nonzeros(Rn)[p]*X[i, rowvals(Rn)[p]]
     end
-    return maxcolumnsum(incidencetransposeproduct(Rn, W))
+    return Base.invokelatest(maxcolumnsum, incidencetransposeproduct(Rn, W))
 end
 
 # An estimate of the 1-norm of `transpose(Rn)*inv(L)*Rn` for a large sparse
@@ -1890,10 +1894,16 @@ HBPoleSystem(Q0, Q1, Q2, fluxmap, commonmap, junctionmap, offsets, modes, nodes,
 function checkorbit(nonlinear::NonlinearHB, psc::CompiledCircuit, values; allowance::Real = 3)
     freq = nonlinear.frequencies
     nm = numericmatrices(psc, values; Nmodes = length(freq.modes))
-    info = nonlinear.solverinfo
-    d = solvemethod(nonlinear.w, nonlinear.sources, freq, fourierindices(freq), psc, nm;
+    d = Base.invokelatest(solvemethod, nonlinear.w, nonlinear.sources, freq, fourierindices(freq), psc, nm;
         x0 = initialguess(nonlinear.nodeflux), method = Newton(), returnsystem = true,
         assemblejacobian = !isempty(psc.couplings), keyedarrays = false, warnnotconverged = false)
+    return Base.invokelatest(checkorbit, nonlinear, psc, values, d; allowance)
+end
+
+# the same of the equations `d` describes, apart so that it compiles for
+# their types
+function checkorbit(nonlinear::NonlinearHB, psc::CompiledCircuit, values, d; allowance::Real)
+    freq, info = nonlinear.frequencies, nonlinear.solverinfo
     layout = d.modelayout
     blockports = countscatteringports(psc)*length(freq.modes)
     # the port currents of the scattering blocks as the solution holds
@@ -1916,31 +1926,17 @@ function checkorbit(nonlinear::NonlinearHB, psc::CompiledCircuit, values; allowa
     # inductors' relations and in Kirchhoff's law at their nodes, and the
     # fluxes do not determine them along a null vector of a perfect
     # coupling's inductance matrix, nor near one beyond its condition. The
-    # solve's own currents met the equations, so these meet them as well.
-    coupled = [slot for k in d.Nnodal + 1:layout.dim - blockports for slot in layout.ptr[k]:layout.ptr[k + 1] - 1]
-    if !isempty(coupled)
-        setpoint!(d.sys, d.xr)
-        jacobian!(d.Jr, d.sys)
-        d.xr[coupled] .-= qr(d.Jr[:, coupled]) \ residual!(similar(d.xr), d.sys)
+    # solve's own currents met the equations, the currents the average
+    # voltages drive among them, so these meet them as well.
+    coupled = Int[]
+    for k in d.Nnodal + 1:layout.dim - blockports
+        append!(coupled, layout.ptr[k]:layout.ptr[k + 1] - 1)
     end
-    F, point = if d.dcexplicit
-        work = d.canonicalwork
-        L = work.layout
-        u = zeros(Float64, canonicaldim(L))
-        gathercanonical!(u, d.xr, L)
-        # each floating component's average voltage, that of any of its
-        # nodes, in the units of the canonical state
-        voltages = real.(initialguess(nonlinear.dcnodevoltage))
-        for (k, nodes) in enumerate(d.dcplan.components)
-            node = findfirst(>(1), nodes)
-            isnothing(node) || (u[voltagerange(L)[k]] = voltages[nodes[node] - 1]/phi0)
-        end
-        problem = HBNonlinearProblem(d.sys, d.modelayout, u, nothing, d;
-            augmentation = DCAugmentation(work, nothing), atol = d.atol)
-        hbresidual!(similar(u), problem, u), u
-    else
-        setpoint!(d.sys, d.xr)
-        residual!(similar(d.xr), d.sys), d.xr
+    F, point = orbitresidual(nonlinear, d)
+    if !isempty(coupled)
+        jacobian!(d.Jr, d.sys)
+        d.xr[coupled] .-= qr(d.Jr[:, coupled]) \ F[1:length(d.xr)]
+        F, point = orbitresidual(nonlinear, d)
     end
     scale = HBResidualScale(d.sys, d.Nnodal, length(freq.modes), subnetworks(psc, values);
         rtol = allowance*info.rtol, atol = allowance*info.atol*currentscale(d.Lscale),
@@ -1949,6 +1945,30 @@ function checkorbit(nonlinear::NonlinearHB, psc::CompiledCircuit, values; allowa
     ratio, met, _ = rowverdict(scale, F, point)
     met || rowsatrounding(scale, F) || throw(ArgumentError(lazy"the operating point `nonlinear` is not a solution of this circuit's harmonic balance equations: an equation's residual here is $(allowance*ratio) times the tolerance it was solved to. Solve the operating point of this circuit, at these component values, with `hbnlsolve`."))
     return nothing
+end
+
+# The residual of the equations `d` describes at its state `d.xr`, with the
+# average voltages of the solution `nonlinear` where the direct current
+# block is explicit, and the point it is taken at.
+function orbitresidual(nonlinear::NonlinearHB, d)
+    if !d.dcexplicit
+        setpoint!(d.sys, d.xr)
+        return residual!(similar(d.xr), d.sys), d.xr
+    end
+    work = d.canonicalwork
+    L = work.layout
+    u = zeros(Float64, canonicaldim(L))
+    gathercanonical!(u, d.xr, L)
+    # each floating component's average voltage, that of any of its
+    # nodes, in the units of the canonical state
+    voltages = real.(initialguess(nonlinear.dcnodevoltage))
+    for (k, nodes) in enumerate(d.dcplan.components)
+        node = findfirst(>(1), nodes)
+        isnothing(node) || (u[voltagerange(L)[k]] = voltages[nodes[node] - 1]/phi0)
+    end
+    problem = HBNonlinearProblem(d.sys, d.modelayout, u, nothing, d;
+        augmentation = DCAugmentation(work, nothing), atol = d.atol)
+    return hbresidual!(similar(u), problem, u), u
 end
 
 function hbpolesystem(psc::CompiledCircuit, circuitdefs, nonlinear,
@@ -2008,12 +2028,12 @@ function hbpolesystem(psc::CompiledCircuit, circuitdefs, nonlinear,
         Cnorm = norm(nm.Cnm, Inf)
         Gnorm = norm(nm.Gnm, Inf) + maximum(b -> maximum(z -> inv(abs(z)), b.definition.zref; init = 0.0),
             psc.scatteringblocks; init = 0.0)
-        Knorm = norm(nm.invLnm, Inf) + sum(abs, inv.(nonzeros(nm.Ljb))) +
-            coupledstiffness(nm.Lc, coupled, psc.topology.Rbn)
+        Knorm = norm(nm.invLnm, Inf) + sum(Float64[abs(inv(l)) for l in nonzeros(nm.Ljb)]) +
+            Base.invokelatest(coupledstiffness, nm.Lc, coupled, psc.topology.Rbn)::Float64
         # with no other stiffness and no damping to set the unit, that of
         # perfectly coupled inductors each alone
-        iszero(Knorm) && iszero(Gnorm) && (Knorm = coupledstiffness(nm.Lc, coupled,
-            psc.topology.Rbn; singular = true))
+        iszero(Knorm) && iszero(Gnorm) && (Knorm = Base.invokelatest(coupledstiffness,
+            nm.Lc, coupled, psc.topology.Rbn; singular = true)::Float64)
         natural = Cnorm > 0 ? max(Gnorm/Cnorm, sqrt(Knorm/Cnorm)) :
             Gnorm > 0 ? Knorm/Gnorm : 1.0
         natural = max(natural, maximum(b -> polefrequency(b.definition),
@@ -2231,7 +2251,7 @@ end
 function summedcolumns(X::SparseMatrixCSC, T::SparseMatrixCSC; margin::Real = 4)
     Y = X*T
     magnitude = abs.(X)*T
-    terms = vec(sum(!iszero, T; dims = 1))
+    terms = Int[count(!iszero, view(nonzeros(T), nzrange(T, j))) for j in axes(T, 2)]
     M = SparseMatrixCSC(size(Y)..., copy(Y.colptr), copy(rowvals(Y)), zeros(Float64, nnz(Y)))
     for j in axes(Y, 2), p in nzrange(Y, j)
         m = magnitude[rowvals(Y)[p], j]
@@ -2247,10 +2267,11 @@ end
 
 # The companion pencil shifted and inverted, `(A - shift*B)^-1 B`, and
 # deflated by the orthonormal columns of `basis`, `P op P` with
-# `P = I - basis*basis'`, where it has any: one type for both, so that
-# the search and its check compile once.
-struct PoleShiftInvert{F}
-    factor::F
+# `P = I - basis*basis'`, where it has any: one type for both and for
+# every factorization, so that the search and its check compile once. A
+# product makes one dynamic call, the solve with `factor`.
+struct PoleShiftInvert
+    factor::Any
     Q1::SparseMatrixCSC{ComplexF64,Int}
     Q2::SparseMatrixCSC{ComplexF64,Int}
     shift::ComplexF64

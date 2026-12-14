@@ -8,7 +8,7 @@ function roundoffproblem(q)
     block = RationalScattering(-a*Matrix{Float64}(I, 2, 2),
         T*(a*Matrix{Float64}(I, 2, 2)), 0.8*[0.0 1.0; 1.0 0.0]/T,
         zeros(2, 2); zref = 50.0)
-    c = Circuit([(:p1, 1, 0, Port(1)), (:p2, 2, 0, Port(2)), (:b, 1, 2, block)])
+    c = Circuit(Any[(:p1, 1, 0, Port(1)), (:p2, 2, 0, Port(2)), (:b, 1, 2, block)])
     return transientproblem(c; sources = [TransientSource(1, t -> 1e-6*sinpi(2*1e9*t)),
         TransientSource(2, 0.0)])
 end
@@ -81,7 +81,7 @@ end
         Lj, C = 1e-9, 1e-12
         wp = 1/sqrt(Lj*C)
         wd = 2wp/3
-        chaos = Circuit([("p1", "1", "0", Port(1; termination = nothing)), ("R", "1", "0", Resistor(2/(wp*C))),
+        chaos = Circuit(Any[("p1", "1", "0", Port(1; termination = nothing)), ("R", "1", "0", Resistor(2/(wp*C))),
             ("C", "1", "0", Capacitor(C)), ("Lj", "1", "0", JosephsonJunction(Lj))])
         ramp(t) = t <= 0 ? 0.0 : t >= 1e-9 ? 1.0 : (1 - cospi(t/1e-9))/2
         drive(t) = 1.5*JosephsonCircuits.phi0/Lj*ramp(t)*cos(wd*t)
@@ -106,7 +106,7 @@ end
     end
 
     @testset "conditions retain their own floor" begin
-        c = Circuit([(:p, 1, 0, Port(1)), (:c, 1, 0, Capacitor(1e-12))])
+        c = Circuit(Any[(:p, 1, 0, Port(1)), (:c, 1, 0, Capacitor(1e-12))])
         weak = transientproblem(c; sources = [TransientSource(1, t -> 1e-12*sinpi(2*1e9*t))])
         strong = transientproblem(weak; sources = [TransientSource(1, t -> 1e-3*sinpi(2*1e9*t))])
         kw = (; dt = 1e-12, rtol = 1e-15, atol = 1e-20)
@@ -120,9 +120,9 @@ end
         # 100 fF: the step of the circuit stops where it does alone, and the
         # tangent and the adjoint stay transposes
         drive(t) = 0.5e-6*sinpi(2*5e9*t)*(t <= 0 ? 0.0 : t >= 0.5e-9 ? 1.0 : sinpi(t/1e-9)^2)
-        core = [(:p, 1, 0, Port(1)), (:c1, 1, 0, Capacitor(100e-15)), (:jj, 1, 0, JosephsonJunction(1e-9)),
+        core = Any[(:p, 1, 0, Port(1)), (:c1, 1, 0, Capacitor(100e-15)), (:jj, 1, 0, JosephsonJunction(1e-9)),
             (:l2, 1, 2, Inductor(1e-9)), (:c2, 2, 0, Capacitor(200e-15))]
-        quiet = [(:cb, 3, 0, Capacitor(1e-7)), (:rb, 3, 0, Resistor(50.0))]
+        quiet = Any[(:cb, 3, 0, Capacitor(1e-7)), (:rb, 3, 0, Resistor(50.0))]
         kw = (; dt = 1e-12, rtol = 1e-9, atol = 1e-30, record = :phases)
         alone = transientsolve(transientproblem(Circuit(core); sources = [TransientSource(1, drive)]), (0.0, 1e-9); kw...)
         beside = transientsolve(transientproblem(Circuit(vcat(core, quiet)); sources = [TransientSource(1, drive)]),
@@ -141,7 +141,7 @@ end
         # the rounding of those terms, at a tolerance below it
         a = 2.3664350033904105e11
         block = RationalScattering(fill(-a, 1, 1), [1.0 -1.0], reshape([-a, a], 2, 1), [1.0 0.0; 0.0 1.0]; zref = 50.0)
-        c = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(9.36898861310785e-14)),
+        c = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:c1, 1, 0, Capacitor(9.36898861310785e-14)),
             (:l4, 1, 2, Inductor(1.5889118921944758e-9)), (:c2, 2, 0, Capacitor(2.552557641888103e-13)),
             (:l5, 2, 3, Inductor(6.027390325677559e-10)), (:b, 3, 2, block)])
         wd = 2.381130574649614e10
@@ -157,7 +157,7 @@ end
         u = [1.0, -1.0]
         block = RationalScattering(fill(-a, 1, 1), reshape(u, 1, 2),
             reshape(-a .* u, 2, 1), Matrix(1.0I, 2, 2); zref = 50.0)
-        c = Circuit([(:p1, 1, 0, Port(1)), (:c1, 1, 0, Capacitor(0.3e-12)), (:blk, 1, 2, block),
+        c = Circuit(Any[(:p1, 1, 0, Port(1)), (:c1, 1, 0, Capacitor(0.3e-12)), (:blk, 1, 2, block),
             (:jj, 2, 0, JosephsonJunction(1e-9)), (:c2, 2, 0, Capacitor(0.5e-12)), (:p2, 2, 0, Port(2))])
         drive(t) = t <= 0 ? 0.0 : 0.3e-6*sinpi(t/1e-9)^2*sinpi(2*3e9*t)
         p = transientproblem(c; sources = [TransientSource(1, drive), TransientSource(2, 0.0)])

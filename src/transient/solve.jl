@@ -46,13 +46,13 @@ pivotingfactorization(sys) = sys.factorization isa BatchedLUFactorization ?
 stepmul!(y, A::SparseMatrixCSC, x) = mul!(y, A, x)
 function stepmul!(y::AbstractVector, A::DeviceValuedSparseMatrix, x::AbstractVector)
     backend = KernelAbstractions.get_backend(A.nzval)
-    devicecsrmulkernel!(backend, 64)(y, rowpointer(A), columnindices(A), A.nzval, x;
+    launch(devicecsrmulkernel!(backend, 64), y, rowpointer(A), columnindices(A), A.nzval, x;
         ndrange = size(A, 1))
     return y
 end
 function stepmul!(Y::AbstractMatrix, A::DeviceValuedSparseMatrix, X::AbstractMatrix)
     backend = KernelAbstractions.get_backend(A.nzval)
-    devicecsrmulmatrixkernel!(backend, (64, 1))(Y, rowpointer(A), columnindices(A), A.nzval, X;
+    launch(devicecsrmulmatrixkernel!(backend, (64, 1)), Y, rowpointer(A), columnindices(A), A.nzval, X;
         ndrange = (size(A, 1), size(X, 2)))
     return Y
 end
@@ -355,7 +355,9 @@ function transientsystem(p::TransientProblem, h::Real, method::AbstractTransient
     mu = complexeigenvalue(tab)
     alpha, beta = real((mu/h)^2), real(mu/h)
     K = spaddkeepzeros(spaddkeepzeros(scaledsparse(alpha, C), scaledsparse(beta, G)), L)
-    checkstage(p, h, alpha, beta)
+    # the blocks' unconverted responses at the stage frequency
+    response = rationalmatrix(p, mu/h, Lscale, Ntot)
+    checkstage(p, h, alpha, beta, response)
     # the junction rows of the incidence matrix and the coefficients
     Ljb = nm.Ljb
     RJ, lmolj = p.RJ, p.lmolj
@@ -400,12 +402,11 @@ function transientsystem(p::TransientProblem, h::Real, method::AbstractTransient
     d = Base.Fix2(devicesparse, backend)
     v = Base.Fix1(tobackend, backend)
     # the imaginary part of the stage matrix, `Im((mu/h)^2) C + Im(mu/h) G`,
-    # and the blocks' unconverted responses at the stage frequency, on the
-    # pattern of the real Jacobian
+    # and the blocks' responses, on the pattern of the real Jacobian
     imvals = patternvalues(imag((mu/h)^2) .* C .+ imag(mu/h) .* G, Jrs, devicej)
     cjacobian = devicej ? DeviceValuedSparseMatrix(Jrs, tobackend(backend, zeros(ComplexF64, nnz(Jrs)))) :
         SparseMatrixCSC(size(Jrs)..., copy(SparseArrays.getcolptr(Jrs)), copy(rowvals(Jrs)), zeros(ComplexF64, nnz(Jrs)))
-    rationalvals = patternvalues(rationalmatrix(p, mu/h, Lscale, Ntot), Jrs, devicej)
+    rationalvals = patternvalues(response, Jrs, devicej)
     stages = rationalstages(p, tab, h)
     coupling = isempty(stages) ? nothing : rationalcoupling(p, stages, tab, h, Lscale, blockgather, blockscatter, backend)
     pumped = any(b -> !isempty(b.modulations), p.blocks)

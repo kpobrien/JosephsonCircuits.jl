@@ -1,6 +1,8 @@
 using Test, JosephsonCircuits, LinearAlgebra, SparseArrays, Random
 
-# a dense factorization which counts its solves
+# a dense factorization which counts its solves, extending `factorize`,
+# whose many methods no compiled caller holds an edge to: a method of
+# `freshfactorization!` would invalidate the image's solvers
 struct CountingFactorization <: JosephsonCircuits.AbstractFactorization
     solves::Base.RefValue{Int}
 end
@@ -8,8 +10,7 @@ struct CountedLU{F}
     factor::F
     solves::Base.RefValue{Int}
 end
-JosephsonCircuits.freshfactorization!(::JosephsonCircuits.FactorizationCache, f::CountingFactorization, A) =
-    CountedLU(lu(Matrix(A)), f.solves)
+JosephsonCircuits.factorize(f::CountingFactorization, A) = CountedLU(lu(Matrix(A)), f.solves)
 function LinearAlgebra.ldiv!(f::CountedLU, b::AbstractVector)
     f.solves[] += 1
     return ldiv!(f.factor, b)
@@ -288,7 +289,7 @@ end
             for g in unique(findall(reach[:, j]) for j in axes(L, 2))
                 1/cond(L[g, g], 1) < length(g)*eps() && continue
                 nodes = findall(!iszero, vec(sum(abs, Rc[g, :]; dims = 1)))
-                best = max(best, opnorm(transpose(Rc[g, nodes])*(big.(L[g, g])\Rc[g, nodes]), 1))
+                best = max(best, opnorm(transpose(Rc[g, nodes])*(lu(big.(L[g, g]))\big.(Rc[g, nodes])), 1))
             end
             return Float64(best)
         end
@@ -593,6 +594,14 @@ end
             end
         end
         @test all(k -> abs(p.poles[k] - exact[k]) <= p.rateerrors[k], eachindex(p.poles))
+        # three nodes whose capacitances to ground reach the stored
+        # polynomial only through sums which round them away: a pole they
+        # set has no finite bound, and the result is not converged
+        p = hbstability(Circuit([(:c12, 1, 2, Capacitor(2.8e-13)), (:l12, 2, 1, Inductor(8.4e-11)),
+            (:c1, 1, 0, Capacitor(1.7e-27)), (:r1, 1, 0, Resistor(110.0)), (:c2, 2, 0, Capacitor(1.6e-28)),
+            (:r2, 2, 0, Resistor(1.2)), (:c3, 3, 0, Capacitor(1.9e-29)), (:r3, 3, 0, Resistor(99.0)),
+            (:l23, 3, 2, Inductor(4.1e-10))]); method = DenseSpectrum())
+        @test !p.converged && !all(isfinite, p.rateerrors)
     end
 
     @testset "a fast pole beside a slow resonator" begin
@@ -1065,6 +1074,17 @@ end
         dense = hbstability(dangling; nonlinear = root, Nmodulationharmonics = (0,), method = DenseSpectrum())
         mapped = hbstability(dangling; nonlinear = root, Nmodulationharmonics = (0,), method = Monodromy(steps = 64, nev = :all))
         @test mapped.converged && closepoles(mapped.poles, dense.poles; tol = 1e-4)
+        # a coil whose current returns through a resistor, coupled to the
+        # loop of a junction: the poles are those of the circuit without
+        # the source, the junction replaced by its inductance at its phase
+        fluxline(I, j) = Circuit([(:i, 0, 1, CurrentSource(I)), (:l1, 1, 2, Inductor(1.0)), (:r, 2, 0, Resistor(1.0)),
+            (:l2, 3, 0, Inductor(1.0)), (:k, :l1, :l2, MutualInductor(0.5)), j,
+            ((Symbol(:c, n), n, 0, Capacitor(1.0)) for n in 1:3)...])
+        line = fluxline(0.3*JC.LjtoIc(1.0), (:j, 3, 0, JosephsonJunction(1.0)))
+        root = hbnlsolve((1.0,), (1,), NamedTuple[], line; dc = true, method = Newton(), rtol = 1e-13, keyedarrays = false)
+        linear = fluxline(0.0, (:j, 3, 0, Inductor(1/cos(real(root.nodeflux[5])))))
+        @test closepoles(hbstability(line; nonlinear = root, Nmodulationharmonics = (0,), method = DenseSpectrum()).poles,
+            hbstability(linear; method = DenseSpectrum()).poles)
         # a driven ideal short carries a current its node fluxes leave
         # undetermined, which the solution holds: its orbit is accepted
         for S in (0.0, -1.0)

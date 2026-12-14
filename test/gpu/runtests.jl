@@ -384,7 +384,7 @@ end
         d = dev(NewtonKrylov(); debugJacobian = true)
         plan = JC.PreconditionerPlan{typeof(d.Amatrixmodes),Nothing}(
             d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, d.Nmodes,
-            d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.leading)
+            d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.paired)
         a = first(JC.resolveautomatic(d.sys, plan, CUDABackend()))
         @test a isa FullJacobian && a.factorization isa StructuredFactorization
         @test a.factorization.precision === Float32
@@ -410,7 +410,7 @@ end
                 pc = JC.ModeCouplingPreconditioner(d.sys, d.Amatrixindicesaliased,
                     d.Amatrixconjindices, d.Rbnm, d.Nmodes, d.Nbranches, d.Nfreq,
                     d.modelayout; spec = JC.Automatic(), Amatrixmodes = d.Amatrixmodes,
-                    leading = d.leading)
+                    paired = d.paired)
                 site === :factorization && JC.updatepreconditioner!(pc, d.xr)
                 @test isnothing(JC.injectedallocationfailure[])
                 @test pc.memoryfallback
@@ -587,6 +587,44 @@ end
         sintd = CUDA.zeros(Float64, 2^16, 8)
         @test hostbytes(() -> JosephsonCircuits.checkjunctiondc(sintd, 1:8,
             Dict{Int,Vector{String}}())) < sizeof(sintd) ÷ 16
+    end
+
+    @testset "the verdict of every equation is the host's on the device" begin
+        # the scales of the equations, the verdict of a residual and what
+        # is read from them, at the same points and residuals on both, with
+        # the direct current equations appended and for two pumps; a
+        # verdict on the device leaves the state and the residual there
+        JC = JosephsonCircuits
+        rng = JC.Random.MersenneTwister(5)
+        dcsrc = vcat(src1, [(mode = (0,), port = 1, current = 1.0e-7)])
+        for (w, N, src, dc) in (((w1,), (8,), dcsrc, true),
+                ((w1, w2), (4, 3), src2, false))
+            h, d = (hbnlsolve(w, N, src, circuit, defs; dc, odd = true,
+                even = dc, backend, returnsystem = true)
+                for backend in (JC.CPU(), CUDABackend()))
+            n = dc ? JC.canonicaldim(h.canonicalwork.layout) : length(h.xr)
+            for size in (1.0, 1e-9, 0.0)
+                x = randn(rng, n)
+                F = size .* randn(rng, length(x))
+                xd, Fd = CuArray(x), CuArray(F)
+                a = JC.rowverdict(h.scale, F, x)
+                b = JC.rowverdict(d.scale, Fd, xd)
+                @test a[1] ≈ b[1] rtol = 1e-12
+                @test a[2:3] == b[2:3]
+                @test JC.rowsatrounding(h.scale, F) == JC.rowsatrounding(d.scale, Fd)
+                @test JC.rowsresolved(h.scale) == JC.rowsresolved(d.scale)
+                @test JC.rowweights!(similar(x), h.scale) ≈
+                    Array(JC.rowweights!(similar(xd), d.scale)) rtol = 1e-12
+                @test JC.roundedrows!(copy(F), h.scale) ==
+                    Array(JC.roundedrows!(copy(Fd), d.scale))
+            end
+        end
+        # with many modes, beside which what the launches allocate is small
+        line = hbnlsolve((w1,), (4096,), src1, circuit, defs;
+            backend = CUDABackend(), returnsystem = true)
+        F = CuArray(ones(length(line.xr)))
+        verdict() = JC.rowverdict(line.scale, F, line.xr)
+        @test hostbytes(verdict) < sizeof(F) ÷ 2
     end
 
     @testset "direct current on the device" begin
@@ -1060,11 +1098,12 @@ end
     end
     @testset "a failed pivot block is delayed on the device" begin
         # perfectly coupled inductors on a chain, the only path of the
-        # direct current of the nodes past them to the port: the nested
-        # dissection eliminates such a node before their currents and meets
-        # a zero pivot. The device's default delays the node and converges
-        # without a promotion or a perturbed pivot, at k = 1 and short of
-        # it, against exact Newton on KLU on the host
+        # direct current of the nodes past them to the port: without a
+        # matching of the rows, the nested dissection eliminates such a node
+        # before their currents and meets a zero pivot. The device's factors
+        # delay the node and converge without a promotion or a perturbed
+        # pivot, at k = 1 and short of it, as they do with the node paired
+        # with a current, against exact Newton on KLU on the host
         nl(L) = NonlinearInductor(L, sin)
         for k in (1.0, 1 - 1e-12)
             c = Circuit(Any[(:cg1, 1, 0, Capacitor(5.41e-15)), (:cg2, 2, 0, Capacitor(9.5e-13)),
@@ -1078,16 +1117,20 @@ end
                 [(mode = (1,), port = 1, current = 1.93e-8)], c; dc = true, odd = true,
                 even = true, keyedarrays = false, method, kw...)
             ref = solve(Newton())
-            sol = solve(NewtonKrylov(); backend = CUDABackend())
-            @test ref.solverinfo.converged && sol.solverinfo.converged
-            st = sol.solverinfo.stages[end]
-            @test !st.promoted && st.perturbedpivots == 0
-            @test Array(sol.nodeflux) ≈ ref.nodeflux rtol = 1e-8
+            @test ref.solverinfo.converged
+            for matching in (false, true)
+                f = JosephsonCircuits.StructuredLU.structuredfactorization(; matching,
+                    precision = Float32)
+                sol = solve(NewtonKrylov(preconditioner = FullJacobian(f)); backend = CUDABackend())
+                st = sol.solverinfo.stages[end]
+                @test sol.solverinfo.converged && !st.promoted && st.perturbedpivots == 0
+                @test Array(sol.nodeflux) ≈ ref.nodeflux rtol = 1e-8
+            end
             # factors which perturb their pivots are not exact: the linear
             # solve they fail escalates them to cuDSS's
             k == 1 || continue
             perturbing = FullJacobian(JosephsonCircuits.StructuredLU.structuredfactorization(;
-                perturb = true))
+                matching = false, perturb = true))
             sol = solve(NewtonKrylov(preconditioner = perturbing); backend = CUDABackend())
             st = sol.solverinfo.stages[end]
             @test sol.solverinfo.converged
@@ -1097,8 +1140,9 @@ end
     end
     @testset "the failed pivot blocks are delayed together on the device" begin
         # sixteen nodes isolated from the direct current but for perfectly
-        # coupled inductors: all their blocks fail in one factorization and
-        # are delayed in one round, without a promotion or a perturbed pivot
+        # coupled inductors: without a matching of the rows, all their blocks
+        # fail in one factorization and are delayed in one round, without a
+        # promotion or a perturbed pivot
         nl = NonlinearInductor(2.2e-10, PolynomialCPR([1.0, 0.0, -0.1886]))
         els = Any[(:p, 1, 0, Port(1; Z0 = 50.0))]
         for i in 1:16
@@ -1113,7 +1157,9 @@ end
             [(mode = (1,), port = 1, current = 2.7e-8)], c; dc = true, odd = true,
             even = true, keyedarrays = false, method, kw...)
         ref = solve(Newton())
-        sol = solve(NewtonKrylov(); backend = CUDABackend())
+        unmatched = FullJacobian(JosephsonCircuits.StructuredLU.structuredfactorization(;
+            matching = false, precision = Float32))
+        sol = solve(NewtonKrylov(preconditioner = unmatched); backend = CUDABackend())
         @test ref.solverinfo.converged && sol.solverinfo.converged
         st = sol.solverinfo.stages[end]
         @test !st.promoted && st.perturbedpivots == 0
@@ -1124,22 +1170,18 @@ end
         dsol = solve(Newton(); backend = CUDABackend())
         @test dsol.solverinfo.converged && dsol.solverinfo.stages[end].perturbedpivots > 0
         @test Array(dsol.nodeflux) ≈ ref.nodeflux rtol = 1e-8
-        # structured factors which perturb their pivots escalate to cuDSS's
-        # with its matching, which keeps those pivots: the record counts
-        # the structured factors' sixteen perturbed pivots, one a block,
-        # and a few of cuDSS's, where cuDSS without the matching replaces
-        # some three hundred
-        perturbing = FullJacobian(JosephsonCircuits.StructuredLU.structuredfactorization(; perturb = true))
-        esol = solve(NewtonKrylov(preconditioner = perturbing); backend = CUDABackend())
-        est = esol.solverinfo.stages[end]
-        @test esol.solverinfo.converged && any(k -> k.escalated, est.krylov)
-        @test est.perturbedpivots <= 2*16
+        # cuDSS with its matching, which structured factors that perturb
+        # their pivots escalate to, keeps those pivots
+        fallback = FullJacobian(JosephsonCircuits.fallbackfactorization(CUDABackend()))
+        esol = solve(NewtonKrylov(preconditioner = fallback); backend = CUDABackend())
+        @test esol.solverinfo.converged && 10*esol.solverinfo.stages[end].perturbedpivots <
+            dsol.solverinfo.stages[end].perturbedpivots
         @test Array(esol.nodeflux) ≈ ref.nodeflux rtol = 1e-8
     end
     @testset "the device names its failed pivot blocks from its own elimination" begin
         # sixteen nodes whose direct current only perfectly coupled inductors
-        # tie to the port: their blocks fail in single precision device
-        # factors, whose statuses name the failed steps of the first level
+        # tie to the port, none paired with a current: their blocks fail in
+        # single precision device factors, whose statuses name the failed steps of the first level
         # where any fails, as the host's elimination of the same analysis
         # finds them, without the host's factors
         JC = JosephsonCircuits
@@ -1158,10 +1200,10 @@ end
             method = Newton(), debugJacobian = true, backend = CUDABackend())
         plan = JC.PreconditionerPlan{typeof(d.Amatrixmodes),Nothing}(
             d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, d.Nmodes,
-            d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.leading)
+            d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.paired)
         JC.setpoint!(d.sys, d.xr)
         f = JC.factorizationlayout(StructuredFactorization(precision = Float32),
-            d.modelayout; backend = CUDABackend(), preconditioner = true, leading = d.leading)
+            d.modelayout; backend = CUDABackend(), preconditioner = true)
         S = first(last(JC.sizedcoupling(plan, FullJacobian(f), d.sys, f; budget = typemax(Int))))
         phimatrix = JC.cosphimatrix(d.sys)
         F = SL.devicefactors(S, CUDABackend())
@@ -1440,7 +1482,7 @@ end
         # precision structured factors
         plan = JosephsonCircuits.PreconditionerPlan{typeof(d.Amatrixmodes),Nothing}(
             d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, d.Nmodes,
-            d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.leading)
+            d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.paired)
         auto(backend) = first(JosephsonCircuits.resolveautomatic(d.sys, plan,
             backend))
         for backend in (CUDABackend(), JosephsonCircuits.CPU())
@@ -2646,6 +2688,32 @@ end
         @test all(>(1), norms[1][2])
     end
 
+    @testset "a device step runs ahead with the corrections the last steps took" begin
+        # junctions driven so hard that every step takes three corrections or
+        # four: the steps run ahead of their reads converge but where the
+        # count rises, instead of each being taken again
+        JC = JosephsonCircuits
+        els = Any[(:p1, 1, 0, Port(1; Z0 = 50.0)), (:p2, 9, 0, Port(2; Z0 = 50.0))]
+        for i in 1:8
+            push!(els, (Symbol(:j, i), i, i + 1, JosephsonJunction(IctoLj(3.4e-6))), (Symbol(:c, i), i + 1, 0, Capacitor(45e-15)))
+        end
+        dt = 1/(40*7e9)
+        problem = transientproblem(Circuit(els); sources = [TransientSource(1, t -> t <= 0 ? 0.0 : 1e-6*sinpi(2*7e9*t))])
+        sys = JC.transientsystem(problem, dt, LobattoIIIA(), CUDABackend(), JC.steppingfactorization(nothing, CUDABackend()))
+        st = JC.batchstepper(sys, [problem], 1e-9, 1e-10, 15, JC.batchfactor(sys, 1))
+        JC.setstate!(st, zeros(9, 1), zeros(9, 1), nothing)
+        JC.advance!(st, 0.0, dt, 1)
+        refused = 0
+        for k in 2:30
+            JC.launchahead!(st, (k - 1)*dt, k*dt, k, 1)
+            JC.deviceendpoint!(st, st.x, st.decided)
+            JC.settleahead!(st, 1) && continue
+            refused += 1
+            JC.retakestep!(st, (k - 1)*dt, k*dt, k)
+        end
+        @test st.newtonwork.corrections[1] >= 3*30
+        @test refused <= 5
+    end
     @testset "a perfect coupling's multiplier read on the device" begin
         # a transformer at k = 1 with a junction on each node and no
         # capacitance: the endpoint reads the current along the null vector
@@ -2988,7 +3056,7 @@ end
         f0 = JC.factorizationlayout(JC.linearizedfactorization(), Int(lsys.Nmodes);
             backend = CUDABackend())
         f = JC.StructuredLU.structuredfactorization(f0.m; order = f0.order, matching = false,
-            modewidths = f0.modewidths, blocksizes = f0.blocksizes, leading = f0.leading)
+            modewidths = f0.modewidths, blocksizes = f0.blocksizes)
         spec = (full = true, rows = Int[])
         ds = JC.devicesolutions(lsys, b, ws, CUDABackend(), spec, spec; factorization = f)
         fixed, persystem = JC.sweepbytes(lsys, size(b, 2), spec, spec, length(ws), ds.factorbytes)
@@ -3210,7 +3278,7 @@ end
                 JC.SparseArrays.rowvals(p),
                 Array(view(ds.batch.nzval, :, 1)))
             @test st.roworder == SL.matchblocks(A1, st.original, st.input, st.layout;
-                st.leading, st.coupled)
+                st.coupled)
             JC.releasesweep!(ds)
             host = hblinsolve(ws, c; keyedarrays = false, factorization = JC.KLUFactorization())
             dev = hblinsolve(ws, c; keyedarrays = false, backend = CUDABackend())
@@ -3280,11 +3348,10 @@ end
         ds = JC.devicesolutions(d.lsys, b, wss, CUDABackend(), spec, spec)
         st = ds.batch.structured
         f = st.factorization
-        frozen = JC.StructuredLU.matchblocks(d.lsys.Asparse, st.original, st.input, st.layout;
-            st.leading)
+        frozen = JC.StructuredLU.matchblocks(d.lsys.Asparse, st.original, st.input, st.layout)
         @test frozen != eachindex(frozen)
         plan = JC.StructuredLU.symbolic(st.original, st.input, st.layout, f.m, f;
-            roworder = frozen, st.leading, st.delayed)
+            roworder = frozen, st.delayed)
         S, replanned = JC.replansweep!(ds, ds.factorization[], plan)
         @test replanned
         copyto!(st.roworder, frozen)

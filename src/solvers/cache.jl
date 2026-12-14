@@ -144,6 +144,7 @@ function hbcache(w::NTuple{N,Any}, Nharmonics::NTuple{N,Int}, sources,
         Nevaluationharmonics::NTuple{N,Int} = map(i -> 2i, Nharmonics),
         maxintermodorder = Inf, frequencywindow = (0, Inf),
         dc::Bool = false, odd::Bool = true, even::Bool = false, kwargs...) where {N}
+    @nospecialize sources circuitdefs kwargs
     checkcachekwargs(kwargs)
     compiled = compile(circuit)
     # a copy, so that the caller's dictionary does not move the cache
@@ -217,10 +218,11 @@ end
 # the definitions with the parameters of the point `p` moved, under every
 # key of each name (see `definitionkeys`); a name the definitions do not
 # hold is refused, since nothing in the circuit could read it
-function definitionsat(definitions::AbstractDict, index::AbstractDict,
-        p::NamedTuple)
+Base.@nospecializeinfer function definitionsat(definitions::AbstractDict,
+        index::AbstractDict, @nospecialize(p::NamedTuple))
     d = copy(definitions)
-    for (name, value) in zip(keys(p), values(p))
+    for k in 1:nfields(p)
+        name, value = fieldname(typeof(p), k), getfield(p, k)
         moved = get(index, name, nothing)
         isnothing(moved) && throwunknownparameter(name, keys(index))
         for key in moved
@@ -373,7 +375,10 @@ a non-solution or from nothing. `warmstart = false` starts cold, is not
 retried, and keeps the stored point, unlike
 [`JosephsonCircuits.reset!`](@ref).
 """
-function hbsolve!(cache::HBCache, p::NamedTuple; warmstart::Bool = true)
+Base.@nospecializeinfer function hbsolve!(@nospecialize(cache::HBCache),
+        @nospecialize(p::NamedTuple); warmstart::Bool = true)
+    # compiled once for every set of options and of parameters: the work is
+    # in the calls below
     definitions = definitionsat(cache.definitions, cache.definitionkeys, p)
     vvn = cachevalues(cache.compiled, definitions)
     # the tone frequencies and the drive at the point, when they move with
@@ -461,7 +466,7 @@ end
 
 # `f()` with its messages held in `held`; an attempt which throws is the
 # outcome, and its messages are released before the error goes on
-function withheld(f, held::HeldMessages)
+function withheld(@nospecialize(f), held::HeldMessages)
     try
         return Base.CoreLogging.with_logger(f, held)
     catch

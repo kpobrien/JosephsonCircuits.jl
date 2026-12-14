@@ -62,10 +62,10 @@ smallkernelwork(::Type{T}, m::Integer, n::Integer) where {T} =
             (planerows(n, real(T)) + TILEROWS)*n) + TILEROWS*TILECOLS
 
 # a tile's rows of a plane, from offset `o`
-@inline tileload(w::Ptr{R}, o::Int) where {R} =
-    unsafe_load(Ptr{NTuple{TILEROWS,R}}(w + sizeof(R)*o))
-@inline tilestore!(w::Ptr{R}, o::Int, x::NTuple{TILEROWS,R}) where {R} =
-    unsafe_store!(Ptr{NTuple{TILEROWS,R}}(w + sizeof(R)*o), x)
+@inline tileload(w::Ptr{R}, o::Int, ::Val{N} = Val(TILEROWS)) where {R,N} =
+    unsafe_load(Ptr{NTuple{N,R}}(w + sizeof(R)*o))
+@inline tilestore!(w::Ptr{R}, o::Int, x::NTuple{N,R}) where {R,N} =
+    unsafe_store!(Ptr{NTuple{N,R}}(w + sizeof(R)*o), x)
 # `c + a*b` for a tile's rows and a broadcast `b`
 @inline tilefma(a::NTuple{N,R}, b::R, c::NTuple{N,R}) where {N,R} =
     ntuple(i -> muladd(a[i], b, c[i]), Val(N))

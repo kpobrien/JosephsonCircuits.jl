@@ -3,6 +3,33 @@
 # frequency, and the maps which refill it.
 
 """
+    FrequencyDependentStamps
+
+The terms of the frequency dependent components of a linearized system
+(see [`FrequencyDependentTerms`](@ref)) placed in its system matrix: for
+each term at each mode, the stored entry it adds to, the mode, and the
+term's kind, sign and function, an index into the distinct functions
+`providers`. Their values at the mode frequencies of a signal frequency
+are a table filled once (see `providertable`), which
+[`assemblesystemmatrix!`](@ref) and the noise waves read.
+"""
+struct FrequencyDependentStamps
+    providers::Vector{Any}
+    Aindex::Vector{Int}
+    mode::Vector{Int}
+    kind::Vector{Int8}
+    sign::Vector{Int8}
+    provider::Vector{Int}
+end
+
+# a linear term matrix of a linearized system, real or complex in double
+# precision, the precision of the system matrix it is added into
+const LinearTermMatrix = Union{SparseMatrixCSC{Float64,Int},
+    SparseMatrixCSC{Complex{Float64},Int}}
+lineartermmatrix(A::SparseMatrixCSC{<:Real}) = convert(SparseMatrixCSC{Float64,Int}, A)
+lineartermmatrix(A::SparseMatrixCSC) = convert(SparseMatrixCSC{Complex{Float64},Int}, A)
+
+"""
     HBLinearizedSystem
 
 Everything needed to assemble the linearized harmonic balance system matrix
@@ -35,7 +62,7 @@ exactly; since the pump modulation contribution is precomputed, assembling
 at a frequency costs about the same as one matrix-vector product would, and
 every product thereafter is a plain sparse matrix-vector product.
 """
-struct HBLinearizedSystem{TinvL,TG,TC,TF}
+struct HBLinearizedSystem
     # sparsity structure of the system matrix, with the pump modulation
     # contribution in its values. per-frequency assembly operates on copies
     # sharing this structure, so this object can be shared across threads.
@@ -51,14 +78,16 @@ struct HBLinearizedSystem{TinvL,TG,TC,TF}
     # components open, and their index maps into Asparse; the stamps of
     # those components (`FrequencyDependentStamps`), or `nothing` without
     # any, in which case the stored values do not change with the
-    # frequency but through the frequency factors
-    invLnm::TinvL
-    Gnm::TG
-    Cnm::TC
+    # frequency but through the frequency factors. Their types are unions
+    # rather than parameters, so that the sweep is compiled once for every
+    # circuit
+    invLnm::LinearTermMatrix
+    Gnm::LinearTermMatrix
+    Cnm::LinearTermMatrix
     invLnmindexmap::Vector{Int}
     Gnmindexmap::Vector{Int}
     Cnmindexmap::Vector{Int}
-    frequencydependent::TF
+    frequencydependent::Union{Nothing,FrequencyDependentStamps}
     # the frequency independent augmentation: the constitutive equations
     # and Kirchhoff current law couplings of the coupled inductor currents
     # and the scattering block port currents, and its index map
@@ -112,8 +141,8 @@ function HBLinearizedSystem(Amatrixindices::Matrix, Ljb::SparseVector,
     end
     # the Josephson map is applied here and by the sensitivities, on the
     # host, so it adopts the matrix's own indices rather than narrow copies
-    Asparse, complexjacobianplan = plancomplexjacobian(Amatrixindices, Ljb,
-        1, Rbnm, Nmodes, Nbranches, prod(size(phimatrix)[1:end-1]),
+    Asparse, complexjacobianplan = Base.invokelatest(plancomplexjacobian, Amatrixindices, Ljb,
+        1, Rbnm, Nmodes, Nbranches, transformlength(phimatrix),
         invLnmpattern, Gnm, Cnm; indextype = Int)
 
     # the stamps of the frequency dependent components, each term at each
@@ -135,29 +164,9 @@ function HBLinearizedSystem(Amatrixindices::Matrix, Ljb::SparseVector,
     AoLjnmnzval = copy(nonzeros(Asparse))
 
     return HBLinearizedSystem(Asparse, complexjacobianplan, AoLjnmnzval,
-        invLnm, Gnm, Cnm, invLnmindexmap, Gnmindexmap,
-        Cnmindexmap, frequencydependent, Amna0,
+        lineartermmatrix(invLnm), lineartermmatrix(Gnm), lineartermmatrix(Cnm),
+        invLnmindexmap, Gnmindexmap, Cnmindexmap, frequencydependent, Amna0,
         Amna0indexmap, wpumpmodes, Nmodes, scattering)
-end
-
-"""
-    FrequencyDependentStamps
-
-The terms of the frequency dependent components of a linearized system
-(see [`FrequencyDependentTerms`](@ref)) placed in its system matrix: for
-each term at each mode, the stored entry it adds to, the mode, and the
-term's kind, sign and function, an index into the distinct functions
-`providers`. Their values at the mode frequencies of a signal frequency
-are a table filled once (see `providertable`), which
-[`assemblesystemmatrix!`](@ref) and the noise waves read.
-"""
-struct FrequencyDependentStamps
-    providers::Vector{Any}
-    Aindex::Vector{Int}
-    mode::Vector{Int}
-    kind::Vector{Int8}
-    sign::Vector{Int8}
-    provider::Vector{Int}
 end
 
 # the terms of the one mode matrices at each of `Nmodes` modes, the mode

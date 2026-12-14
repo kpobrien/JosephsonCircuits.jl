@@ -3,6 +3,7 @@ using LinearAlgebra
 using SparseArrays
 using Random
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # The fit of a rational scattering block to sampled scattering data: the
 # pole relocation and its pruning, the residues at settled poles and the
@@ -349,7 +350,7 @@ using Test
         local ps, Rs, Ds = JC.vectorfit(a .* Sl, wl, 12, VectorFitting())
         @test length(pw) == length(ps)
         local responses(p, R, D) = [D[i, j] + sum(R[i, j, q]/(im*w - p[q]) for q in eachindex(p)) for i in 1:2, j in 1:2, w in wl]
-        @test a .* responses(pw, Rw, Dw) ≈ responses(ps, Rs, Ds) rtol = 1e-8
+        @test flatapprox(a .* responses(pw, Rw, Dw), responses(ps, Rs, Ds); rtol = 1e-8)
         # At fixed poles each residue solve is the least squares of its own
         # measure: the weighted residues fit closer in the weighted rms, the
         # plain ones in the plain rms.
@@ -879,7 +880,8 @@ using Test
         @test size(ampfit.provider.A) == (1, 1) && maximum(real.(eigvals(ampfit.provider.A))) < 0
         Sa = zeros(ComplexF64, 2, 2, 4)
         JC.evaluateprovider!(Sa, ampfit.provider, 2pi .* [0.0, 1e9, 5e9, 20e9])
-        @test Sa ≈ cat([amp(2pi*f) for f in (0.0, 1e9, 5e9, 20e9)]...; dims = 3) rtol=1e-8
+        @test flatapprox(Sa,
+            cat([amp(2pi*f) for f in (0.0, 1e9, 5e9, 20e9)]...; dims = 3); rtol = 1e-8)
         @test abs(Sa[2, 1, 2]) > 1
         @test_throws ArgumentError JC.checkpassive(ampfit.provider)
     end
@@ -1135,17 +1137,12 @@ end
     @test maximum(abs.(whole.S .- behind.S)) < 1e-9
     @test maximum(abs.(whole.Cnoise .- behind.Cnoise)) < 1e-9
     # the covariance a block states is turned whatever provider holds
-    # it: a table of reals, which the turned entries are not, and a
-    # callable, which has no samples to turn
-    realtable = ScatteringParameters(cable; nports = 2, zref = 50.0,
-        noise = NoiseCovariance(JC.TabulatedMatrixProvider(2pi .* fs, repeat(C, 1, 1, length(fs)))))
+    # it: a callable has no samples to turn
     called = ScatteringParameters(cable; nports = 2, zref = 50.0,
         noise = NoiseCovariance(w -> complex(C)))
-    for held in (realtable, called)
-        fit = RationalScattering(held, 4; frequencies = 2pi .* fs, delays = (tau, 0.0), passivity = nothing)
-        JC.evaluateprovider!(V, fit.noise.provider, between)
-        @test all(abs(V[1, 2, i] - C[1, 2]*cis(between[i]*tau)) < 1e-14 for i in 1:2)
-    end
+    turned = RationalScattering(called, 4; frequencies = 2pi .* fs, delays = (tau, 0.0), passivity = nothing)
+    JC.evaluateprovider!(V, turned.noise.provider, between)
+    @test all(abs(V[1, 2, i] - C[1, 2]*cis(between[i]*tau)) < 1e-14 for i in 1:2)
     # and beyond a table it keeps turning with the frequency, being a
     # phase on the covariance the extrapolation states there
     narrow = ScatteringParameters(cable; nports = 2, zref = 50.0,

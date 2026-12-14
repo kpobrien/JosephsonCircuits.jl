@@ -113,40 +113,40 @@ Changes relative to v0.5.4. Julia 1.11 or later is required; on Julia
 ### Performance
 
 Timings on one Julia thread and one BLAS thread, warm calls. v0.6.0 runs at its
-defaults (`atol = 1e-8`); v0.5.4 at its default `ftol = 1e-8` and at `ftol =
+defaults (`rtol = 1e-8`); v0.5.4 at its default `ftol = 1e-8` and at `ftol =
 1e-12`. At its default v0.5.4 stops short of the solution (see the [migration
 guide](docs/src/migration.md)): on the 1024-junction line its scattering
 parameters differ from those at `ftol = 1e-12` by up to 7e-4, while v0.6.0's agree
-with them to 7e-8, so the `ftol = 1e-12` column compares the two at equal
+with them to 5e-8, so the `ftol = 1e-12` column compares the two at equal
 accuracy. GPU timings are on an NVIDIA L40S, in double precision except the
 factors of the pump solve's default preconditioner, which are single precision
 (A100, H100 and H200 cards have several times the L40S's FP64 rate).
 
 | circuit and analysis | v0.5.4 | v0.5.4, `ftol = 1e-12` | v0.6.0 CPU | v0.6.0 GPU |
 |---|---|---|---|---|
-| RPM line, 512 junctions: `hbsolve`, 101 signal points | 0.48 s | 0.49 s | 0.27 s | 0.076 s |
-| the same, pump solve alone | 0.047 s | 0.064 s | 0.038 s | 0.025 s |
-| RPM line, 1024 junctions: `hbsolve` | 1.10 s | 1.18 s | 0.70 s | 0.15 s |
-| the same, pump solve alone | 0.17 s | 0.29 s | 0.12 s | 0.048 s |
-| strong pump (1024 junctions, 2.5 µA) | 0.67 s | 0.89 s | 0.19 s | 0.059 s |
-| two pumps of equal strength, 512 junctions, (8, 4) harmonics | 2.31 s | 3.58 s | 0.82 s | 0.081 s |
-| its linearized sweep, 41 points | 0.48 s | 0.48 s | 0.23 s | 0.065 s |
-| flux-pumped JPA (README example), 1001 points | 0.13 s | not converged | 0.060 s | 0.068 s |
+| RPM line, 512 junctions: `hbsolve`, 101 signal points | 0.47 s | 0.49 s | 0.35 s | 0.081 s |
+| the same, pump solve alone | 0.048 s | 0.065 s | 0.037 s | 0.029 s |
+| RPM line, 1024 junctions: `hbsolve` | 1.11 s | 1.18 s | 1.04 s | 0.16 s |
+| the same, pump solve alone | 0.17 s | 0.29 s | 0.12 s | 0.055 s |
+| strong pump (1024 junctions, 2.5 µA) | 0.67 s | 0.90 s | 0.19 s | 0.069 s |
+| two pumps of equal strength, 512 junctions, (8, 4) harmonics | 2.31 s | 3.58 s | 0.85 s | 0.094 s |
+| its linearized sweep, 41 points | 0.48 s | 0.48 s | 0.36 s | 0.066 s |
+| flux-pumped JPA (README example), 1001 points | 0.13 s | not converged | 0.11 s | 0.072 s |
 
 On the flux-pumped JPA v0.5.4 converges at its default and agrees with v0.6.0 to
-4e-9; at `ftol = 1e-12` it stops at its limit of 1000 iterations, at a residual
+6e-9; at `ftol = 1e-12` it stops at its limit of 1000 iterations, at a residual
 of 1.4e-10.
 
-For one pump, scattering parameters agree with v0.5.4 at `ftol = 1e-12` to 7e-8,
+For one pump, scattering parameters agree with v0.5.4 at `ftol = 1e-12` to 5e-8,
 with |S| up to 4. For two pumps they differ by up to 1.1e-3 at either tolerance,
 which is aliasing on v0.5.4's evaluation grid: solved on that grid
-(`Nevaluationharmonics` equal to the pump harmonics) with `atol = 1e-12`, v0.6.0
+(`Nevaluationharmonics` equal to the pump harmonics) with `rtol = 1e-12`, v0.6.0
 agrees with v0.5.4 at `ftol = 1e-12` to 4e-10.
 
 From a v0.5.4 tuple netlist, loading the package and the first solve of a
-512-junction line take 3.1 s in a new session, as with v0.5.4: loading takes
-1.9 s (1.0 s with v0.5.4), the netlist's conversion to a `Circuit` 0.8 s, most of
-it compilation, and the first solve 0.37 s (2.0 s). Build the `Circuit` directly
+512-junction line take 3.3 s in a new session (3.1 s with v0.5.4): loading takes
+1.9 s (1.1 s), the netlist's conversion to a `Circuit` 0.8 s, most of
+it compilation, and the first solve 0.46 s (2.0 s). Build the `Circuit` directly
 to avoid the conversion.
 
 Costs:
@@ -164,7 +164,8 @@ Costs:
   with the condition of the frequency's system.
   `StructuredFactorization(check = false)` skips the check, faster but
   without the guarantee: its solves can be inaccurate far beyond the system's
-  condition. The sweep times above include the check.
+  condition. The sweep times above include the check; without it the `hbsolve`
+  of the 512 and the 1024-junction line takes 0.27 s and 0.70 s on the CPU.
 - The device batched LU of the transient solver tests the growth of every pivot and
   hands a condition that fails the test to cuDSS. This costs about 1 % of a tangent
   or adjoint solve over 256 conditions.
@@ -172,5 +173,5 @@ Costs:
   equilibrium counts the infinite eigenvalues and their Jordan chains as the host
   check does: 0.31 s for 408 modes beside a 200-cell ladder, against 0.28 s on
   the CPU.
-- The package image is about 296 MB on Julia 1.13, against 51 MB for v0.5.4;
-  precompiling it takes about 133 s (28 s) and loading it 1.9 s (1.0 s).
+- The package image is about 329 MB on Julia 1.13, against 51 MB for v0.5.4;
+  precompiling it takes about 151 s (28 s) and loading it 1.9 s (1.1 s).

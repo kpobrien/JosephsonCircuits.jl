@@ -658,7 +658,7 @@ function junctionstamps(lsys, phimatrix, Ljb, js, Nmodes)
     plan = lsys.complexjacobianplan
     A = lsys.Asparse
     support = plan.junctions.nodesandsigns
-    nodes(j) = (node for (node, _) in support[Ljb.nzind[j]])
+    nodes(j) = supportnodes(support, Ljb.nzind[j])
     groupphi = zero(phimatrix)
     jdim = ndims(phimatrix)
     nzval = zeros(Complex{Float64}, nnz(A))
@@ -670,7 +670,7 @@ function junctionstamps(lsys, phimatrix, Ljb, js, Nmodes)
         addjosephsonterm!(nzval, plan, groupphi)
         for j in group
             I = Int[]; J = Int[]; V = Complex{Float64}[]
-            for c in sort!([(n-1)*Nmodes + m for n in nodes(j) for m in 1:Nmodes])
+            for n in sort!(nodes(j)), c in (n-1)*Nmodes .+ (1:Nmodes)
                 for t in nzrange(A, c)
                     v = nzval[t]
                     iszero(v) && continue

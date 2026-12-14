@@ -26,12 +26,12 @@ end
 # the full circuit width for every response. Incidences contain one list
 # of (physical node row, coefficient) pairs per port.
 function polelocalmaps(fluxrows, commonrows, incidences, extracols = Int[])
-    cols = copy(extracols)
+    cols = copy(extracols)::Vector{Int}
     for entries in incidences, (row, _) in entries, map in (fluxrows, commonrows)
         append!(cols, view(rowvals(map), nzrange(map, row)))
     end
     sort!(unique!(cols))
-    index = Dict(col => j for (j, col) in enumerate(cols))
+    index = Dict{Int,Int}(zip(cols, eachindex(cols)))
     F = zeros(ComplexF64, length(incidences), length(cols))
     V = similar(F)
     fill!(V, 0)
@@ -328,7 +328,7 @@ function polelumpedvalues(psc, values)
         # frequency dependence of their specified drive.
         if kind == :I
             static[k] = 0.0
-        elseif value isa Number && isreal(value) &&
+        elseif value isa Number && poleanalytic(value) &&
                 (isfinite(value) || (kind == :R && value == Inf))
             continue
         elseif kind in (:R, :C, :L) && poleanalytic(value) && !(value isa Number)

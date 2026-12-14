@@ -124,6 +124,8 @@ end
         # plan assembles its linear term alone, which is compared with the
         # real form of `K = invLnm + im*Gnm*wmodesm - Cnm*wmodes2m` formed by
         # `linearterm` and `complex_to_real`, read at every stored entry
+        termbytes(args...) = (JosephsonCircuits.linearterm(args...);
+            @allocated JosephsonCircuits.linearterm(args...))
         for (wp, Nharmonics, sources) in cases
             d = JosephsonCircuits.hbnlsolve(wp, Nharmonics, sources, circuit,
                 circuitdefs; debugJacobian = true)
@@ -133,6 +135,10 @@ end
             L2, G2, C2 = moved(d.invLnm), moved(d.Gnm), moved(d.Cnm)
             K = JosephsonCircuits.linearterm(L2, G2, C2, sys.wmodesm,
                 sys.wmodes2m)
+            # the term's own arrays and the scaled frequencies, and nothing
+            # for each entry it merges
+            @test termbytes(L2, G2, C2, sys.wmodesm, sys.wmodes2m) <=
+                2048 + 32*(nnz(L2) + nnz(G2) + nnz(C2)) + 64*size(K, 2)
             Kr = sparse_complex_to_real(K, ml, ml)
             # the coefficients' shape, read at the starting point: the
             # system holds no point until one is set

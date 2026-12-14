@@ -1,5 +1,6 @@
 using JosephsonCircuits, LinearAlgebra
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # The linearized sweep: what it assembles at each signal frequency and what
 # it accepts.
@@ -21,7 +22,7 @@ using Test
         end
         L1 = 1e-9*(1 - 0.05im)
         ws = 2*pi*(4.5:0.25:5.0)*1e9
-        close(a, b; rtol) = norm(a - b) <= rtol*norm(a)
+        close(a, b; rtol) = size(a) == size(b) && norm(flat(a) - flat(b)) <= rtol*norm(a)
 
         # the sweep about a pump, whose idlers are at negative frequencies
         wp = (2*pi*4.75001e9,)
@@ -40,7 +41,7 @@ using Test
         for c in (jpa(L1), jpa(L1; K = 0.3))
             p = hblinsolve(collect(ws), c; sonly...)
             n = hblinsolve(-collect(ws), c; sonly...)
-            @test close(p.S, conj.(n.S); rtol = 1e-13)
+            @test close(p.S, conj(n.S); rtol = 1e-13)
         end
         # and its noise outputs are refused, the default ones included
         @test_throws ArgumentError hblinsolve(collect(ws), jpa(L1; K = 0.3))
@@ -87,7 +88,7 @@ using Test
             adjoint = sweep()
             both = sweep(returnnodeflux = true)
             for q in (:S, :Snoise, :QE, :QEideal, :CM, :nbar)
-                @test getproperty(adjoint, q) ≈ getproperty(both, q) rtol = 1e-10
+                @test flatapprox(getproperty(adjoint, q), getproperty(both, q); rtol = 1e-10)
             end
         end
     end
@@ -114,6 +115,24 @@ using Test
         # GHz at -4.78, 4.72 and 14.22 GHz
         @test channels([4.6e9]) == ["C2"]
         @test isempty(channels([4.72e9]))
+    end
+
+    @testset "modes without a pump scatter alone" begin
+        # the junction at rest is its inductance, so every retained mode of
+        # any number of tones scatters into itself as a single mode does
+        circuit = Circuit([("p", "1", "0", Port(1; Z0 = 50.0)),
+            ("c", "1", "2", Capacitor(1e-13)), ("cj", "2", "0", Capacitor(1e-12)),
+            ("j", "2", "0", JosephsonJunction(1e-9))])
+        ws = 2pi .* [5e9, 6e9]
+        one = hblinsolve(ws, circuit; keyedarrays = false).S
+        for N in ((2,), (2, 2), (2, 0))
+            S = hblinsolve(ws, circuit; Nmodulationharmonics = N,
+                keyedarrays = false).S
+            @test size(S, 1) > 1
+            for k in eachindex(ws)
+                @test S[:, :, k] ≈ only(one[:, :, k])*I(size(S, 1)) rtol = 1e-12
+            end
+        end
     end
 
     @testset "a reference impedance shared by the ports" begin
@@ -158,7 +177,7 @@ using Test
             @test refuses(() -> sweep(load(FrequencyDependent(w -> z))))
         end
         z = 50.0 + 20.0im
-        @test sweep(load(FrequencyDependent(w -> z))) ≈ sweep(load(z)) rtol = 1e-12
+        @test flatapprox(sweep(load(FrequencyDependent(w -> z))), sweep(load(z)); rtol = 1e-12)
         @test only(sweep(load(z))) ≈ (100 - conj(z))/(100 + z) rtol = 1e-12
     end
 
@@ -365,8 +384,8 @@ using Test
         sweep(; k...) = hblinsolve(ws, c; keyedarrays = false, returnVout = true, k...)
         sol = sweep()
         ref = sweep(factorization = JosephsonCircuits.KLUFactorization())
-        @test sol.S ≈ ref.S rtol = 1e-12
-        @test sol.Vout ≈ ref.Vout rtol = 1e-12
+        @test flatapprox(sol.S, ref.S; rtol = 1e-12)
+        @test flatapprox(sol.Vout, ref.Vout; rtol = 1e-12)
         SL = JosephsonCircuits.StructuredLU
         d = hblinsolve(ws, c; debuglsys = true, keyedarrays = false)
         f = JosephsonCircuits.factorizationlayout(JosephsonCircuits.linearizedfactorization(),
@@ -499,7 +518,7 @@ using Test
                 rhs = zeros(T, n)
                 p > 0 && (rhs[p] = 1)
                 q > 0 && (rhs[q] = -1)
-                v = Y\rhs
+                v = lu(Y)\rhs
                 Z = (p > 0 ? v[p] : 0) - (q > 0 ? v[q] : 0)
                 return ComplexF64((Z - Z0)/(Z + Z0))
             end
@@ -511,11 +530,10 @@ using Test
         # KLU's sweep's error or 1e-12: the circuits are conditioned so that
         # KLU's own error reaches 3e-9, and its routes, a sweep's or a
         # recovery's refined solve, differ in their rounding
-        function sweep(comps, k, p, q, Z0, ws;
-                factorization = JosephsonCircuits.linearizedfactorization())
+        function sweep(comps, k, p, q, Z0, ws)
             c = oneport(comps, k, p, q, Z0)
             d = hblinsolve(ws, c; debuglsys = true, keyedarrays = false)
-            f = JosephsonCircuits.factorizationlayout(factorization,
+            f = JosephsonCircuits.factorizationlayout(JosephsonCircuits.linearizedfactorization(),
                 Int(d.lsys.Nmodes); backend = JosephsonCircuits.CPU())
             plan = JosephsonCircuits.factorizationplan(f, d.lsys.Asparse)
             A = JosephsonCircuits.factorizationmatrix(plan, d.lsys.Asparse)
@@ -532,7 +550,7 @@ using Test
                 push!(fallbacks, cache.factorization.fallback)
             end
             ref = [reference(comps, k, p, q, Z0, w) for w in ws]
-            S = hblinsolve(ws, c; keyedarrays = false, nbatches = 1, factorization).S[1, 1, :]
+            S = hblinsolve(ws, c; keyedarrays = false, nbatches = 1).S[1, 1, :]
             logs, Sklu = Test.collect_test_logs(min_level = Base.CoreLogging.Warn) do
                 hblinsolve(ws, c; keyedarrays = false,
                     factorization = JosephsonCircuits.KLUFactorization()).S[1, 1, :]
@@ -543,20 +561,18 @@ using Test
             accurate = all(abs.(S .- ref) .<= bound)
             return cache.factorization, fallbacks, accurate
         end
-        # a pair coupled at k = 1 - 1.1e-7 among capacitors and resistors,
-        # its solves unchecked (`check = false`) but for those of singular
-        # node blocks: several frequencies recover by a plan of their own,
-        # which one search makes for all of them
-        comps = [(:e1, 1, 0, :L, 4.269692794875797e-12), (:e2, 2, 1, :L, 3.593593215265347e-9),
-            (:e3, 3, 2, :R, 1.1550839463209506), (:e4, 4, 2, :L, 2.2362936958150996e-9),
-            (:e5, 5, 3, :C, 1.6462243790465543e-8), (:e6, 0, 1, :C, 3.2026201163803054e-15),
-            (:e7, 0, 2, :L, 3.3982304828010525e-7), (:e8, 5, 3, :C, 3.0474376575386335e-10),
-            (:e9, 4, 3, :C, 9.98210902301181e-11), (:e10, 2, 5, :R, 0.06771143687322471)]
-        ws = [4.2118070538586907e9, 7.815620770788527e7, 3.1944037867827783e11,
-            3.404820594394398e11, 1.7827938122706187e8, 3.2442254404552986e10]
-        F, fallbacks, accurate = sweep(comps, (:e2, :e1, 0.9999998892309387), 3, 2,
-            3.8688013336230234, ws;
-            factorization = JosephsonCircuits.StructuredFactorization(check = false))
+        # a coupled pair among capacitors, inductors and resistors: several
+        # frequencies recover by a plan of their own, which one search
+        # makes for all of them
+        comps = [(:e1, 1, 0, :L, 5.0354906076806235e-11),
+            (:e2, 2, 1, :L, 4.3822604985291055e-12),
+            (:e3, 3, 1, :L, 3.007598980852292e-7), (:e4, 4, 2, :R, 1.0098388844455637),
+            (:e5, 5, 2, :R, 39.29273168523506), (:e6, 6, 0, :R, 133.02619855601475),
+            (:e7, 6, 1, :C, 3.1550090629772785e-12), (:e8, 1, 0, :R, 76.06465314140176)]
+        ws = [9.77997715488914e8, 3.316406649890928e8, 1.386452519775719e8,
+            2.114722021621458e8, 2.8734505066995472e10, 3.8049794314290136e8,
+            2.0749587048956357e11, 1.0201761799253944e9]
+        F, fallbacks, accurate = sweep(comps, (:e2, :e1, 0.9999999951852759), 6, 0, 50.0, ws)
         searched = filter(G -> G isa SL.Factors, fallbacks)
         @test length(searched) >= 2 && all(G -> G === F.rematched, searched)
         @test accurate
@@ -646,7 +662,7 @@ using Test
             Y = inc*Yb*transpose(inc)
             stamp(a, b, y) = (Y[a, a] += y; Y[b, b] += y; Y[a, b] -= y; Y[b, a] -= y)
             stamp(1, 2, s*C2); stamp(1, 4, 1/T(R4)); stamp(2, 4, 1/(s*T(L5)))
-            v = Y\T[0, -1, 0, 1]
+            v = lu(Y)\T[0, -1, 0, 1]
             Z = v[4] - v[2]
             return ComplexF64((Z - 50)/(Z + 50))
         end
@@ -682,7 +698,7 @@ using Test
         sol = hblinsolve(ws, c; keyedarrays = false)
         ref = hblinsolve(ws, c; keyedarrays = false,
             factorization = JosephsonCircuits.KLUFactorization())
-        @test maximum(abs.(sol.S .- ref.S)) <= 1e-7
+        @test maximum(abs, flat(sol.S) .- flat(ref.S)) <= 1e-7
     end
 
     @testset "a refinement which stalls on rows of rounding goes on by row" begin
@@ -705,7 +721,7 @@ using Test
         ref = hblinsolve(ws, c; keyedarrays = false,
             factorization = JosephsonCircuits.KLUFactorization())
         @test sol.solverinfo == JosephsonCircuits.RefinementInfo(checked = 1)
-        @test maximum(abs.(sol.S .- ref.S)) <= 1e-9
+        @test maximum(abs, flat(sol.S) .- flat(ref.S)) <= 1e-9
     end
 
     @testset "a row joined to the solution by the rounding of a coefficient" begin
@@ -736,7 +752,7 @@ using Test
             S, info = scattering(0, factorization)
             Sref, _ = scattering(5, factorization)
             @test info == JosephsonCircuits.RefinementInfo(checked = 1)
-            @test maximum(abs.(S .- Sref)) <= 1e-10
+            @test maximum(abs, flat(S) .- flat(Sref)) <= 1e-10
         end
     end
 
@@ -779,7 +795,7 @@ using Test
             stamp(a, b, y) = (a > 0 && (Y[a, a] += y); b > 0 && (Y[b, b] += y);
                 a > 0 && b > 0 && (Y[a, b] -= y; Y[b, a] -= y))
             stamp(0, 1, 1/T(R1)); stamp(1, 3, s*C3); stamp(0, 2, s*C6); stamp(4, 0, s*C8)
-            Z = (Y\T[0, 0, 1, 0])[3]
+            Z = (lu(Y)\T[0, 0, 1, 0])[3]
             return ComplexF64((Z - 50)/(Z + 50))
         end
         ref = closedform.(ws)
@@ -805,7 +821,7 @@ using Test
         ref = sweep(JosephsonCircuits.KLUFactorization())
         @test sol.solverinfo.recovered == 0
         for f in (:S, :Snoise, :QE)
-            @test maximum(abs.(getfield(sol, f) .- getfield(ref, f))) < 1e-12*maximum(abs.(getfield(ref, f)))
+            @test maximum(abs, flat(getfield(sol, f)) .- flat(getfield(ref, f))) < 1e-12*maximum(abs, getfield(ref, f))
         end
     end
 
@@ -833,7 +849,7 @@ using Test
                 keyedarrays = false, kw...)
             sol = sweep()
             ref = sweep(factorization = JC.KLUFactorization())
-            @test maximum(abs.(sol.S .- ref.S)) < 1e-11*maximum(abs.(ref.S))
+            @test maximum(abs, flat(sol.S) .- flat(ref.S)) < 1e-11*maximum(abs, ref.S)
             d = sweep(debuglsys = true)
             f = JC.factorizationlayout(d.factorization, Int(d.Nmodes); backend = JC.CPU(),
                 currents = (d.Nnodes - 1) .+ eachindex(d.coupledbranches))
@@ -872,11 +888,11 @@ using Test
         sol = hblinsolve(ws, c; keyedarrays = false)
         ref = hblinsolve(ws, c; keyedarrays = false, factorization = JosephsonCircuits.KLUFactorization())
         @test sol.solverinfo == JosephsonCircuits.RefinementInfo(checked = length(ws))
-        @test maximum(abs.(sol.S .- ref.S)) < 1e-12*maximum(abs.(ref.S))
+        @test maximum(abs, flat(sol.S) .- flat(ref.S)) < 1e-12*maximum(abs, ref.S)
         unchecked = hblinsolve(ws, c; keyedarrays = false,
             factorization = StructuredFactorization(check = false))
         @test unchecked.solverinfo == JosephsonCircuits.RefinementInfo()
-        @test maximum(abs.(unchecked.S .- ref.S)) < 1e-12*maximum(abs.(ref.S))
+        @test maximum(abs, flat(unchecked.S) .- flat(ref.S)) < 1e-12*maximum(abs, ref.S)
         d = hblinsolve(ws, c; debuglsys = true, keyedarrays = false)
         f = JosephsonCircuits.factorizationlayout(d.factorization, Int(d.Nmodes);
             backend = JosephsonCircuits.CPU(), currents = (d.Nnodes - 1) .+ eachindex(d.coupledbranches))
@@ -946,7 +962,7 @@ using Test
         v11 = (S11^2 + 1 - S11^2 - S21^2)/2 + S21^2*sigma
         @test a.portterminated == [true, true]
         @test b.portterminated == [true, false]
-        @test b.S ≈ a.S rtol = 1e-14
+        @test flatapprox(b.S, a.S; rtol = 1e-14)
         @test real(a.Vout[1, 1, 1]) ≈ v11 rtol = 1e-12
         @test real(b.Vout[1, 1, 1]) ≈ v11 rtol = 1e-12
         @test b.nbar[1, 1] ≈ a.nbar[1, 1] rtol = 1e-10

@@ -134,16 +134,13 @@ matrix is regular, where its node's direct current is tied to the rest
 of the circuit only through the promoted currents of perfectly coupled
 inductors: the elimination of the blocks after it makes it regular. The
 delay is decided by the pivots the factorization meets, so factors whose
-pivots all pass are those of the order of the analysis. The promoted currents of a
-pump solve's coupled inductors which alone tie a group of nodes to the
-circuit at zero frequency, whose node blocks are singular there until
-the currents are eliminated, are eliminated first, each with its own row
-block ([`leadingcurrents`](@ref JosephsonCircuits.leadingcurrents)), and
-the nodes in the order of the graph that leaves: the nodal formulation,
-with the inverse inductances on those nodes' diagonals. A group of them
-whose inductance matrix is singular in the factors' precision, perfectly
-coupled, is eliminated with the nodes ([`symbolic`](@ref)), and the node
-blocks this leaves singular are delayed. A preconditioner's factors are
+pivots all pass are those of the order of the analysis. A group of nodes
+of a pump solve which coupled inductors alone tie to the circuit at zero
+frequency has singular node blocks there in any order of its nodes: the
+row block of one of them is exchanged with that of the promoted current of
+the inductor which ties the group ([`pairedcurrents`](@ref
+JosephsonCircuits.pairedcurrents)), whatever the blocks' values, and the
+matching takes the other blocks. A preconditioner's factors are
 solved as they are, without a check:
 the Krylov iteration takes their inaccuracy, and a singular block which
 a delay does not make regular has single precision factors factorized
@@ -204,7 +201,7 @@ struct StructuredFactorization <: JC.AbstractFactorization
     modewidths::Union{Nothing,Vector{Int}}
     blocksizes::Union{Nothing,Vector{Int}}
     perturb::Bool
-    leading::Vector{Int}
+    paired::Vector{Tuple{Int,Int}}
     currents::Vector{Int}
 end
 StructuredFactorization(; precision = nothing,
@@ -220,7 +217,7 @@ checksdirectsolves(f::StructuredFactorization) = something(f.check, true)
     structuredfactorization(m = 0; order = :host, dense = false,
         matching = true, check = nothing, precision = nothing,
         modewidths = nothing, blocksizes = nothing, perturb = false,
-        leading = Int[], currents = Int[])
+        paired = Tuple{Int,Int}[], currents = Int[])
     structuredfactorization(layout::ModeLayout; nscalar = 0, kwargs...)
 
 The [`StructuredFactorization`](@ref) with its internal options, which a
@@ -241,29 +238,27 @@ unknowns; the second form takes both from a real mode layout with
 ([`PIVOTPERTURBATION`](@ref JosephsonCircuits.PIVOTPERTURBATION)), which
 only a preconditioner's recovery from a singular pivot in the iteration's
 precision asks for ([`refactorize!`](@ref JosephsonCircuits.refactorize!)).
-`leading` are blocks eliminated before all others, each matched to its own
-row block: promoted currents of coupled inductors, whose elimination
-leaves the nodal formulation's node blocks ([`symbolic`](@ref)), which the
-solve gives ([`leadingcurrents`](@ref JosephsonCircuits.leadingcurrents)).
-`currents` are the blocks of the promoted currents of coupled inductors
-which are not eliminated first: the matching judges the diagonal block of
-each by its pivot in the inductance matrix of its group too
-([`coupledblocks`](@ref)), as it does the leading blocks it does not admit,
-and a sweep's matching keeps a row move that judgment makes only where the
-plan of the matching by the blocks' own pivots needs it
+`paired` are pairs of blocks whose row blocks the matching exchanges
+whatever their values: a node and the promoted current of a coupled
+inductor, which the solve gives ([`pairedcurrents`](@ref
+JosephsonCircuits.pairedcurrents)). `currents` are the blocks of the
+promoted currents of a sweep's coupled inductors: the matching judges the
+diagonal block of each by its pivot in the inductance matrix of its group
+too ([`coupledblocks`](@ref)), and keeps a row move that judgment makes only
+where the plan of the matching by the blocks' own pivots needs it
 ([`coupledmoves`](@ref)).
 """
 function structuredfactorization(m::Integer = 0; order = :host, dense = false,
         matching = true, check = nothing, precision = nothing,
         modewidths = nothing, blocksizes = nothing, perturb = false,
-        leading = Int[], currents = Int[])
+        paired = Tuple{Int,Int}[], currents = Int[])
     precision === nothing || precision === Float32 || precision === Float64 ||
         throw(ArgumentError(
             "structured factor precision must be nothing, Float32 or Float64"))
     return StructuredFactorization(m, order, dense, matching, check, precision,
         isnothing(modewidths) ? nothing : Int.(modewidths),
         isnothing(blocksizes) ? nothing : Int.(blocksizes), perturb,
-        sort!(unique!(Int.(leading))), sort!(unique!(Int.(currents))))
+        Tuple{Int,Int}[paired...], sort!(unique!(Int.(currents))))
 end
 JC.factorizationprecision(f::StructuredFactorization) = f.precision
 JC.exactpivots(f::StructuredFactorization) = !f.perturb
@@ -272,7 +267,7 @@ JC.withprecision(f::StructuredFactorization, ::Type{T}) where {T<:AbstractFloat}
     structuredfactorization(f.m; order = f.order, dense = f.dense,
         matching = f.matching, check = f.check, precision = T,
         modewidths = f.modewidths, blocksizes = f.blocksizes,
-        perturb = f.perturb, leading = f.leading, currents = f.currents)
+        perturb = f.perturb, paired = f.paired, currents = f.currents)
 # the same factorization with perturbed pivots (`PIVOTPERTURBATION`), the
 # last step of a preconditioner's recovery from a singular pivot in the
 # iteration's precision; `nothing` for one which perturbs already
@@ -280,7 +275,7 @@ JC.perturbedpivots(f::StructuredFactorization) = f.perturb ? nothing :
     structuredfactorization(f.m; order = f.order, dense = f.dense,
         matching = f.matching, check = f.check, precision = f.precision,
         modewidths = f.modewidths, blocksizes = f.blocksizes, perturb = true,
-        leading = f.leading, currents = f.currents)
+        paired = f.paired, currents = f.currents)
 
 function checkfactorprecision(f::StructuredFactorization, A)
     isnothing(f.precision) || real(eltype(A)) === f.precision ||
@@ -422,11 +417,11 @@ end
 
 """Numeric factors and scratch owned by one concurrent solve."""
 # The buffers of a checked solve in the check precision `T`: the planes of
-# `componentwisebackward!`, the original blocks a directly assembled
-# source's check reads (`Am`, `nothing` for a sparse matrix), and those
-# of a refinement, the residual, the correction, the trial iterate and
-# each right-hand side's scale, empty until a solve first needs a
-# correction (`refinementbuffers!`).
+# `componentwisebackward!`, the entries by rows of a sparse matrix or the
+# original blocks of a directly assembled source, which its check reads
+# (`Am`), and those of a refinement, the residual, the correction, the
+# trial iterate and each right-hand side's scale, empty until a solve
+# first needs a correction (`refinementbuffers!`).
 mutable struct CheckWorkspace{T,R,D,P}
     R::Matrix{T}
     correction::Matrix{T}
@@ -482,7 +477,7 @@ end
 
 # `S` is the order of the blocks' dense kernels: one for scalar factors,
 # the width of every block where the fixed order kernels take them (two to
-# `FIXEDWIDTH`), and zero where worker `w`'s work of the small dense
+# `fixedwidth`), and zero where worker `w`'s work of the small dense
 # kernels, `W`, or BLAS and LAPACK take them. The source of the
 # values (a sparse matrix or a direct assembly), the recovery's KLU
 # factorization and the check workspace are held untyped: the elimination
@@ -1622,6 +1617,43 @@ end
     end
     return X
 end
+# the updates of the panel of step `k` by the couplings `panels[range]`
+@inline function panelupdates!(F::Factors, panels::Vector{Panel}, range, k, transposed)
+    @inbounds for pi in range
+        p = panels[pi]
+        panelupdate!(F.work, k, p.node, F, p.slot, p.diagonal, transposed)
+    end
+    return nothing
+end
+# The substitutions of `rawsolve!` on the work of the factors, which holds
+# the right-hand side by steps and is left holding the solution: they read
+# the factors alone, so they compile once for them, whatever the arrays of
+# the solve.
+function substitute!(F::Factors)
+    N = length(F.symbolic.steps)
+    @inbounds for k in 1:N
+        panelupdates!(F, F.symbolic.forwardlower,
+            F.symbolic.lowerstart[k]:F.symbolic.lowerstart[k + 1] - 1, k, false)
+    end
+    @inbounds for k in N:-1:1
+        panelupdates!(F, F.symbolic.upper, F.symbolic.steps[k].upper, k, false)
+        pivotsolve!(workpanel(F.work, F.symbolic.partition, k), F, k, false)
+    end
+    return nothing
+end
+# and those of the transposed solve
+function transposedsubstitute!(F::Factors)
+    N = length(F.symbolic.steps)
+    @inbounds for k in 1:N
+        panelupdates!(F, F.symbolic.forwardupper,
+            F.symbolic.upperstart[k]:F.symbolic.upperstart[k + 1] - 1, k, true)
+        pivotsolve!(workpanel(F.work, F.symbolic.partition, k), F, k, true)
+    end
+    @inbounds for k in N:-1:1
+        panelupdates!(F, F.symbolic.lower, F.symbolic.steps[k].lower, k, true)
+    end
+    return nothing
+end
 @inline subtractkernel!(Y, M, X, diagonal, transposed, localmode, kern) =
     blocksubtract!(Y, M, X, diagonal, transposed, kern, localmode)
 @inline pivotsolve!(X, D, piv, R, rk, transposed, kern::Val) =
@@ -1728,61 +1760,53 @@ Full normal or nonconjugating-transpose solve with the scaled factors.
 function rawsolve!(X, F::Factors{T,S}, B; transposed = false) where {T,S}
     size(B, 1) == F.symbolic.n && size(X) == size(B) ||
         throw(DimensionMismatch("incompatible right-hand side or output"))
-    N = length(F.symbolic.steps)
     nrhs = size(B, 2)
     size(F.work, 2) == nrhs || (F.work = zeros(T, workshape(F.symbolic.partition, nrhs)))
     S == 1 && 1 <= nrhs <= 4 && return scalarsolve!(X, F, B, Val(nrhs), Val(transposed))
-    W = F.work
-    if !transposed
-        @inbounds for (k, st) in enumerate(F.symbolic.steps)
-            Y = workpanel(W, F.symbolic.partition, k)
-            for j in 1:nrhs, i in 1:blockwidth(F.symbolic.partition, k)
-                p = F.symbolic.rowperm[blockstart(F.symbolic.partition, k) + i - 1]
-                Y[i, j] = divide(B[p, j], F.rowmax[p], F.inverserowmax[p])
-            end
-            for pi in F.symbolic.lowerstart[k]:F.symbolic.lowerstart[k + 1] - 1
-                p = F.symbolic.forwardlower[pi]
-                panelupdate!(W, k, p.node, F, p.slot, p.diagonal, false)
-            end
-        end
-        @inbounds for k in N:-1:1
-            st = F.symbolic.steps[k]
-            Y = workpanel(W, F.symbolic.partition, k)
-            for pi in st.upper
-                p = F.symbolic.upper[pi]
-                panelupdate!(W, k, p.node, F, p.slot, p.diagonal, false)
-            end
-            pivotsolve!(Y, F, k, false)
-            for j in 1:nrhs, i in 1:blockwidth(F.symbolic.partition, k)
-                X[F.symbolic.perm[blockstart(F.symbolic.partition, k) + i - 1], j] = Y[i, j]
-            end
-        end
+    (; perm, rowperm) = F.symbolic
+    (; rowmax, inverserowmax) = F
+    # the transposed substitutions, which adjoint solves make, behind a
+    # barrier: the solves of a preconditioner do not compile them
+    if transposed
+        gatherwork!(F.work, perm, B, nothing, nothing)
+        Base.inferencebarrier(transposedsubstitute!)(F)
+        scatterwork!(X, F.work, rowperm, rowmax, inverserowmax)
     else
-        @inbounds for (k, st) in enumerate(F.symbolic.steps)
-            Y = workpanel(W, F.symbolic.partition, k)
-            for j in 1:nrhs, i in 1:blockwidth(F.symbolic.partition, k)
-                Y[i, j] = B[F.symbolic.perm[blockstart(F.symbolic.partition, k) + i - 1], j]
-            end
-            for pi in F.symbolic.upperstart[k]:F.symbolic.upperstart[k + 1] - 1
-                p = F.symbolic.forwardupper[pi]
-                panelupdate!(W, k, p.node, F, p.slot, p.diagonal, true)
-            end
-            pivotsolve!(Y, F, k, true)
+        gatherwork!(F.work, rowperm, B, rowmax, inverserowmax)
+        substitute!(F)
+        scatterwork!(X, F.work, perm, nothing, nothing)
+    end
+    return X
+end
+# The rows `rows` of `B` in the work `W`, whose dimensions are the rows of a
+# block, the columns of the right-hand side and the blocks, and the work back
+# in the rows of `X`, each divided by its scale `d`, of reciprocal `r`, or as
+# it is where they are `nothing`. A single column is one block.
+workblocks(W) = size(W, 2) == 1 ? (length(W), 1, 1) : size(W)
+function gatherwork!(W, rows, B, d, r)
+    m, columns, blocks = workblocks(W)
+    @inbounds for k in 1:blocks, j in 1:columns
+        row, at = (k - 1)*m, ((k - 1)*columns + j - 1)*m
+        for i in 1:m
+            q = rows[row + i]
+            W[at + i] = scaled(B[q, j], d, r, q)
         end
-        @inbounds for k in N:-1:1
-            Y = workpanel(W, F.symbolic.partition, k)
-            for pi in F.symbolic.steps[k].lower
-                p = F.symbolic.lower[pi]
-                panelupdate!(W, k, p.node, F, p.slot, p.diagonal, true)
-            end
-            for j in 1:nrhs, i in 1:blockwidth(F.symbolic.partition, k)
-                p = F.symbolic.rowperm[blockstart(F.symbolic.partition, k) + i - 1]
-                X[p, j] = divide(Y[i, j], F.rowmax[p], F.inverserowmax[p])
-            end
+    end
+    return W
+end
+function scatterwork!(X, W, rows, d, r)
+    m, columns, blocks = workblocks(W)
+    @inbounds for k in 1:blocks, j in 1:columns
+        row, at = (k - 1)*m, ((k - 1)*columns + j - 1)*m
+        for i in 1:m
+            q = rows[row + i]
+            X[q, j] = scaled(W[at + i], d, r, q)
         end
     end
     return X
 end
+@inline scaled(v, ::Nothing, ::Nothing, q) = v
+Base.@propagate_inbounds scaled(v, d, r, q) = divide(v, d[q], r[q])
 
 asmatrix(X::AbstractVector) = reshape(X, :, 1)
 asmatrix(X::AbstractMatrix) = X
@@ -1806,8 +1830,9 @@ checkprecision(::Type{ComplexF32}) = ComplexF64
 # postpone sparse storage until recovery.
 checkoperator(F::Factors) = checkoperator(F.source)
 checkoperator(source::MatrixSource) = originalmatrix(source)
-checkdata(A::SparseMatrixCSC, T) = nothing
-refreshcheckdata!(::Nothing, A::SparseMatrixCSC, T) = nothing
+# The entries by rows depend on the pattern alone, which the factors keep.
+checkdata(A::SparseMatrixCSC, T) = JC.RowEntries(A)
+refreshcheckdata!(rows::JC.RowEntries, A::SparseMatrixCSC, T) = rows
 function checkworkspace(F::Factors{T}, X, B) where T
     A = checkoperator(F)
     Tc = checkprecision(promote_type(eltype(A), eltype(X), eltype(B)))
@@ -1837,7 +1862,7 @@ end
 # makes other factors, else by KLU (`klurecover!`).
 function recover!(F)
     F.refinement = JC.mergerefinement(F.refinement, JC.RefinementInfo(recovered = 1))
-    rematch!(F, F.source) || klurecover!(F)
+    Base.invokelatest(rematch!, F, F.source)::Bool || klurecover!(F)
     return F
 end
 function klurecover!(F)
@@ -1925,8 +1950,8 @@ function searchrematch!(F::Factors, source::MatrixSource)
     input, layout = matrixpartition(A, f)
     # every solve of a recovery is checked, as a device checks the systems
     # it factorizes again
-    q, G = searchedplan(A, input, layout, f; workers = F.symbolic.workers, rematch = false,
-        checkall = true)
+    q, G = Base.inferencebarrier(searchedplan)(A, input, layout, f;
+        workers = F.symbolic.workers, rematch = false, checkall = true)
     plan, p = q.symbolic, F.symbolic
     if plan.rowperm == p.rowperm && plan.perm == p.perm && plan.delayedfrom == p.delayedfrom
         F.rematched = false
@@ -1985,19 +2010,20 @@ function checkedsolve!(X, F, B; transposed = false)
         recover!(F)
     end
     # the structured factors of the recovery's own plan, and KLU's where
-    # their solve fails its check
+    # their solve fails its check, whose types are not inferred: the calls
+    # on them are behind barriers
     G = F.fallback
     if G isa Factors
-        rawsolve!(X, G, saved; transposed)
+        Base.invokelatest(rawsolve!, X, G, saved; transposed)
         unchecked(G, X) && return X
         checked || (F.refinement = JC.mergerefinement(F.refinement,
             JC.RefinementInfo(checked = 1)))
         checked = true
-        refined(G) <= tolerance && return X
+        Float64(Base.invokelatest(refined, G))::Float64 <= tolerance && return X
         klurecover!(F)
     end
     checked || (F.refinement = JC.mergerefinement(F.refinement, JC.RefinementInfo(checked = 1)))
-    err = refined(F.fallback)
+    err = Float64(Base.invokelatest(refined, F.fallback))::Float64
     err <= tolerance || throw(JC.BlockSolveError(err, tolerance, transposed, NaN))
     return X
 end
@@ -2087,12 +2113,12 @@ function acceptediterate!(X, Y, err, tol)
     Y === X || copyto!(X, Y)
     return all(isfinite, X) ? err : oftype(err, Inf)
 end
-# The componentwise backward error of the solution `X`, its residual left
-# in the planes of `w`: `tol` itself for a solution within it, which takes
-# no division.
+# The componentwise backward error of the solution `X`: `tol` itself for a
+# solution within it, which takes no division, else the error, its residual
+# left in the planes of `w`.
 function checkederror!(w, A, X, B, transposed, tol)
-    JC.checkresidual!(w.planes, A, w.Am, asmatrix(X), asmatrix(B), transposed)
-    JC.planeswithin(w.planes, tol) && return eltype(w.planes.scale)(tol)
+    JC.checkwithin!(w.planes, A, w.Am, asmatrix(X), asmatrix(B), transposed, tol) &&
+        return eltype(w.planes.scale)(tol)
     return JC.planeerror(w.planes)
 end
 # the first iterate: the structured factors' solution, or KLU's solve into
@@ -2236,10 +2262,11 @@ end
 # (`CheckWorkspace`), which a factorization allocates at the first solve it
 # checks: the blocks, the pivots, the inverses of the scalar pivots, the
 # row scales, the small dense kernels' work, the planes of the
-# componentwise backward error and the residual, correction and trial
-# solution of a refinement, and the scales and the candidate block of the
-# judgement of its matched pivots (`unsuited`). The analysis and the
-# matrix's pattern are shared by the workers and not counted.
+# componentwise backward error, the matrix's entries by rows, the residual,
+# correction and trial solution of a refinement, and the scales and the
+# candidate block of the judgement of its matched pivots (`unsuited`). The
+# analysis and the matrix's pattern are shared by the workers and not
+# counted.
 function factorbytes(p::MatrixPlan, ::Type{T}, nrhs::Integer) where T
     s = p.symbolic
     n = s.n
@@ -2247,12 +2274,13 @@ function factorbytes(p::MatrixPlan, ::Type{T}, nrhs::Integer) where T
     factors = (values + prod(inverseshape(s.partition)) +
         prod(workshape(s.partition, nrhs)))*sizeof(T) +
         n*(2sizeof(Float64) + sizeof(LinearAlgebra.BlasInt)) +
-        max(s.workers, 1)*smallkernelbytes(T, smallwidth(s))
+        max(s.workers, 1)*smallkernelbytes(T, smallwidth(s, T))
     Tc = checkprecision(T)
     check = n*nrhs*(5sizeof(Tc) + sizeof(real(Tc))) + nrhs*sizeof(real(Tc))
     w = maximum(k -> blockwidth(s.partition, k), eachindex(s.steps); init = 0)
     judge = 3n*sizeof(Float64) + (any(p.pivots.judged) && w > 1 ? w*w*sizeof(T) : 0)
-    return factors + check + judge
+    rows = (n + 1)*sizeof(Int) + n + 2length(p.mapping.rowval)*sizeof(Int32)
+    return factors + check + rows + judge
 end
 # a worker's copy of the matrix shares the analysis's pattern
 JC.sweepfactorbytes(::StructuredFactorization, p::MatrixPlan, A::SparseMatrixCSC,
@@ -2277,7 +2305,8 @@ using .StructuredLU: StructuredFactorization
 
 """
     factorizationlayout(f::AbstractFactorization, layout; nscalar = 0,
-        backend = CPU(), preconditioner = false, leading = Int[], currents = Int[])
+        backend = CPU(), preconditioner = false, paired = Tuple{Int,Int}[],
+        currents = Int[])
 
 The factorization `f` configured for the solve whose layout is `layout`:
 a [`StructuredFactorization`](@ref) takes its node block width and its
@@ -2289,19 +2318,19 @@ true`, and by the linearized sweep of a complex one, whatever `check`, and
 eliminates in the nested dissection of the node graph where `f` asks for
 the host's order. On the host the sweep's `check = nothing` becomes
 `true`, every solve checked.
-`leading` are the node blocks of the promoted currents of coupled
-inductors which a structured factorization eliminates first
-([`leadingcurrents`](@ref)), `currents` those of every coupled inductor of a
+`paired` are the node blocks and the blocks of the promoted currents whose
+rows a structured factorization exchanges ([`pairedcurrents`](@ref)),
+`currents` those of every coupled inductor of a
 linearized sweep, which its matching judges by their inductance matrix
 ([`StructuredLU.coupledblocks`](@ref)) where its plan needs it
 ([`StructuredLU.coupledmoves`](@ref)).
 Any other factorization is returned as it is.
 """
 factorizationlayout(f::AbstractFactorization, layout; nscalar = 0, backend = CPU(),
-    preconditioner::Bool = false, leading = Int[], currents = Int[]) = f
+    preconditioner::Bool = false, paired = Tuple{Int,Int}[], currents = Int[]) = f
 function factorizationlayout(f::StructuredFactorization, layout::ModeLayout;
         nscalar = 0, backend = CPU(), preconditioner::Bool = false,
-        leading = f.leading, currents = f.currents)
+        paired = f.paired, currents = f.currents)
     order = f.order
     if !(backend isa CPU)
         preconditioner && iszero(nscalar) || throw(ArgumentError(
@@ -2315,7 +2344,7 @@ function factorizationlayout(f::StructuredFactorization, layout::ModeLayout;
         "the factorization block width does not match the pump layout"))
     configured = StructuredLU.structuredfactorization(layout; nscalar, order,
         dense = f.dense, matching = f.matching, check = f.check, precision = f.precision,
-        perturb = f.perturb, leading, currents)
+        perturb = f.perturb, paired, currents)
     isnothing(f.modewidths) || f.modewidths == configured.modewidths ||
         throw(DimensionMismatch("the real mode widths do not match the pump layout"))
     isnothing(f.blocksizes) || f.blocksizes == configured.blocksizes ||
@@ -2324,7 +2353,7 @@ function factorizationlayout(f::StructuredFactorization, layout::ModeLayout;
 end
 function factorizationlayout(f::StructuredFactorization, m::Integer;
         nscalar = 0, backend = CPU(), preconditioner::Bool = false,
-        leading = f.leading, currents = f.currents)
+        paired = f.paired, currents = f.currents)
     order = f.order
     # a device sweep refines and measures every solve whatever `check` says
     order === :host && !(backend isa CPU) && (order = :dissection)
@@ -2338,5 +2367,5 @@ function factorizationlayout(f::StructuredFactorization, m::Integer;
     check = backend isa CPU ? something(f.check, true) : nothing
     return StructuredLU.structuredfactorization(m; order, dense = f.dense,
         matching = f.matching, check, precision = f.precision,
-        perturb = f.perturb, leading, currents)
+        perturb = f.perturb, paired, currents)
 end

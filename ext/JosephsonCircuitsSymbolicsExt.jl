@@ -9,8 +9,13 @@ their variables substituted; the matrices of a circuit as expressions
 """
 module JosephsonCircuitsSymbolicsExt
 
-using Symbolics, SymbolicUtils
+# Loading Symbolics discards the part of the package's compiled code which
+# looked up, for a value of unknown type, a function Symbolics and its
+# dependencies add methods to. It is compiled once more into this
+# extension's image rather than in each session
 import JosephsonCircuits
+using JosephsonCircuits.PrecompileTools: @recompile_invalidations
+@recompile_invalidations using Symbolics, SymbolicUtils
 const JC = JosephsonCircuits
 
 const SymAny = Union{Num,SymbolicUtils.BasicSymbolic}

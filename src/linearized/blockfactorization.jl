@@ -168,34 +168,57 @@ end
     end
     return nothing
 end
-# the same update of row `to` by two entries, `a1` of column `f1` and `a2`
-# of column `f2`, the row read and written once
-@inline function subtractproducts!(rt, s, xt, to, f1, a1, m1, f2, a2, m2, W)
-    T = eltype(rt)
-    @inbounds if size(rt, 1) == W
-        p, q = T(real(a1)), T(real(a2))
-        @simd ivdep for k in 1:W
-            x = xt[k, f1]
-            y = xt[k, f2]
-            rt[k, to] = muladd(-q, y, muladd(-p, x, rt[k, to]))
-            s[k, to] = muladd(m2, abs(y), muladd(m1, abs(x), s[k, to]))
-        end
-    else
-        pr, pim, qr, qim = T(real(a1)), T(imag(a1)), T(real(a2)), T(imag(a2))
-        @simd ivdep for k in 1:W
-            x1 = xt[k, f1]
-            x2 = xt[k + W, f1]
-            y1 = xt[k, f2]
-            y2 = xt[k + W, f2]
-            rt[k, to] = muladd(-qr, y1, muladd(qim, y2,
-                muladd(-pr, x1, muladd(pim, x2, rt[k, to]))))
-            rt[k + W, to] = muladd(-qr, y2, muladd(-qim, y1,
-                muladd(-pr, x2, muladd(-pim, x1, rt[k + W, to]))))
-            s[k, to] = muladd(m2, abs(y1) + abs(y2),
-                muladd(m1, abs(x1) + abs(x2), s[k, to]))
+"""
+    RowEntries(A::SparseMatrixCSC)
+
+The stored entries of `A` by rows, of which the check of a solve
+([`checkresidual!`](@ref)) forms one row of the residual at a time: those
+of row `i` are `ptr[i]:ptr[i + 1] - 1`, entry `q` in column `col[q]` with
+the value `nonzeros(A)[pos[q]]`. A transposed system's rows are the
+columns of `A`. `sources` marks the rows of the right-hand sides with an
+entry which is not zero ([`sourcerows!`](@ref)). A mutable type, so that
+reading it from a workspace whose type is not inferred copies nothing.
+"""
+mutable struct RowEntries
+    const ptr::Vector{Int}
+    const col::Vector{Int32}
+    const pos::Vector{Int32}
+    const sources::Vector{Bool}
+end
+function RowEntries(A::SparseMatrixCSC)
+    n, rows = size(A, 1), rowvals(A)
+    ptr = zeros(Int, n + 1)
+    for p in 1:nnz(A)
+        ptr[rows[p] + 1] += 1
+    end
+    ptr[1] = 1
+    cumsum!(ptr, ptr)
+    next = ptr[1:n]
+    col = Vector{Int32}(undef, nnz(A))
+    pos = similar(col)
+    for j in axes(A, 2), p in nzrange(A, j)
+        q = next[rows[p]]
+        next[rows[p]] += 1
+        col[q], pos[q] = j, p
+    end
+    return RowEntries(ptr, col, pos, zeros(Bool, n))
+end
+
+"""
+    sourcerows!(sources, B)
+
+Mark in `sources` the rows of `B` with an entry which is not zero: a
+sweep's right-hand sides have few, and the check reads `B` in those alone.
+"""
+function sourcerows!(sources::Vector{Bool}, B::AbstractMatrix)
+    fill!(sources, false)
+    @inbounds for k in axes(B, 2)
+        @simd ivdep for i in eachindex(sources)
+            b = B[i, k]
+            sources[i] |= (real(b) != 0) | (imag(b) != 0)
         end
     end
-    return nothing
+    return sources
 end
 
 # the columns of the solution copied into the planes at a time
@@ -212,18 +235,16 @@ dimension, so that each entry's products run over every right-hand side
 in contiguous memory: one pass over the stored entries, the magnitudes of
 `A`'s values taken as they are read. The residual stays in `c`;
 [`planeswithin`](@ref) and [`planeerror`](@ref) judge it and
-[`planeresidual!`](@ref) copies it out for a correction. `Am` is `nothing`
-for a sparse `A`; a [`StructuredFactorization`](@ref)'s directly assembled
-source passes its original blocks, which its own `residualplanes!` reads.
+[`planeresidual!`](@ref) copies it out for a correction. `Am` is the
+pattern of a sparse `A` by rows ([`RowEntries`](@ref)), `nothing` to take
+it here; a [`StructuredFactorization`](@ref)'s directly assembled source
+passes its original blocks, which its own `residualplanes!` reads.
 """
 function checkresidual!(c::NamedTuple, A, Am, X::AbstractMatrix,
     B::AbstractMatrix, transposed::Bool)
     xt, rt, s = c.x, c.r, c.scale
     W, n = size(s)
-    # the solution a few columns at a time, each read in order
-    @inbounds for k0 in 1:PLANECOLUMNS:W, j in 1:n, k in k0:min(k0 + PLANECOLUMNS - 1, W)
-        setplane!(xt, W, k, j, X[j, k])
-    end
+    solutionplanes!(xt, X, W)
     # the right-hand sides, of which a sweep's sources fill few entries
     fill!(rt, zero(eltype(rt)))
     fill!(s, zero(eltype(s)))
@@ -239,6 +260,59 @@ function checkresidual!(c::NamedTuple, A, Am, X::AbstractMatrix,
         residualplanes!(rt, s, xt, A, Am, Val(false))
     end
     return c
+end
+checkresidual!(c::NamedTuple, A::SparseMatrixCSC, ::Nothing, X::AbstractMatrix,
+    B::AbstractMatrix, transposed::Bool) =
+    checkresidual!(c, A, RowEntries(A), X, B, transposed)
+function checkresidual!(c::NamedTuple, A::SparseMatrixCSC, Am::RowEntries,
+    X::AbstractMatrix, B::AbstractMatrix, transposed::Bool)
+    sourcerows!(Am.sources, B)
+    solutionplanes!(c.x, X, size(c.scale, 1))
+    residualrows!(c, A, Am, B, transposed, nothing)
+    return c
+end
+
+"""
+    checkwithin!(c, A, Am, X, B, transposed, tol)
+
+Whether every entry of the residual of `X` ([`checkresidual!`](@ref)) is
+within `tol` of its scale ([`planeswithin`](@ref)). Where one is not, the
+residual and its scale are on the work `c`. The rows of a sparse `A` are
+judged as they are formed, and the residual is kept only once one fails.
+"""
+checkwithin!(c::NamedTuple, A, Am, X::AbstractMatrix, B::AbstractMatrix,
+    transposed::Bool, tol::Real) =
+    planeswithin(checkresidual!(c, A, Am, X, B, transposed), tol)
+function checkwithin!(c::NamedTuple, A::SparseMatrixCSC, Am::RowEntries,
+    X::AbstractMatrix, B::AbstractMatrix, transposed::Bool, tol::Real)
+    sourcerows!(Am.sources, B)
+    solutionplanes!(c.x, X, size(c.scale, 1))
+    residualrows!(c, A, Am, B, transposed, tol) && return true
+    residualrows!(c, A, Am, B, transposed, nothing)
+    return false
+end
+
+# the products of the check of a directly assembled source, subtracted from
+# the residual's planes a block at a time (`subtractproduct!`)
+function residualplanes! end
+
+# the solution `X` into its planes `xt`, a few columns at a time, each read
+# in order
+function solutionplanes!(xt, X, W)
+    split = size(xt, 1) != W
+    @inbounds for k0 in 1:PLANECOLUMNS:W, j in axes(xt, 2)
+        ks = k0:min(k0 + PLANECOLUMNS - 1, W)
+        if split
+            @simd ivdep for k in ks
+                xt[k, j], xt[k + W, j] = reim(X[j, k])
+            end
+        else
+            @simd ivdep for k in ks
+                xt[k, j] = X[j, k]
+            end
+        end
+    end
+    return xt
 end
 
 """
@@ -265,18 +339,19 @@ backward error within `tol`, without a division: false too where a
 residual or a scale is not finite.
 """
 function planeswithin(c::NamedTuple, tol::Real)
-    rt, s = c.r, c.scale
-    W, n = size(s)
+    W, n = size(c.scale)
+    return all(i -> rowwithin(c.r, c.scale, W, i, tol), 1:n)
+end
+# whether the entries of row `i` of the residual are
+@inline function rowwithin(rt, s, W, i, tol)
     R = eltype(s)
     t = R(tol)
     split = size(rt, 1) != W
     fails = false
-    @inbounds for i in 1:n
-        @simd for k in 1:W
-            r = split ? abs(rt[k, i]) + abs(rt[k + W, i]) : abs(rt[k, i])
-            d = s[k, i]
-            fails |= !(r <= t*d) | (d == R(Inf))
-        end
+    @inbounds @simd for k in 1:W
+        r = split ? abs(rt[k, i]) + abs(rt[k + W, i]) : abs(rt[k, i])
+        d = s[k, i]
+        fails |= !(r <= t*d) | (d == R(Inf))
     end
     return !fails
 end
@@ -351,10 +426,12 @@ row's coefficients ([`floorscale`](@ref)), and on a row which reads only
 the rounding of zero, the error by row `|R_ik|/(‖A_i‖₁ ‖X_k‖∞ + |B_ik|)`, with
 `|z| = |re| + |im|`, `‖A_i‖₁` the sum of the magnitudes of row `i` and
 `‖X_k‖∞` the largest magnitude of right-hand side `k`'s solution, both
-of the system with its columns equilibrated: each column divided by its
-largest entry of the rows scaled to a largest entry of one, the unknowns
-an elimination rounds, so that the unknowns of every kind, fluxes and
-currents, are compared on one scale. A row reads only the rounding of
+of the system with each column divided by its largest entry, so that the
+unknowns of every kind, fluxes and currents, are compared by what they
+contribute to the equations. The rows are not scaled first: a current
+which only equations between currents read would then be compared with
+the fluxes by its coefficients of one, and the rounding of a node's
+currents taken for a signal. A row reads only the rounding of
 zero where the entries of the solution it multiplies, each times
 `‖A_i‖₁`, its right-hand side and its residual are within `level` of
 its scale by row: its exact solution reads zero entries, the computed
@@ -364,7 +441,7 @@ entries themselves are compared with the solution's largest, not their
 products with the row's coefficients, so a row which reads entries above
 the rounding through small coefficients keeps the componentwise error.
 It is `NaN` where an error cannot be judged. A device sweep judges the
-same rows by row (`rowomega`). Three passes over the stored entries of
+same rows by row (`rowomega`). Two passes over the stored entries of
 `A`, taken only for a solve whose refinement stalled.
 """
 function floorerror(c::NamedTuple, A::SparseMatrixCSC, B::AbstractMatrix,
@@ -375,16 +452,10 @@ function floorerror(c::NamedTuple, A::SparseMatrixCSC, B::AbstractMatrix,
     rows, vals = rowvals(A), nonzeros(A)
     # the row and the column of the solved system an entry of `A` is in
     position(p, j) = transposed ? (j, rows[p]) : (rows[p], j)
-    rowmax = zeros(R, n)
-    @inbounds for j in axes(A, 2), p in nzrange(A, j)
-        to, _ = position(p, j)
-        rowmax[to] = max(rowmax[to], R(magnitude(vals[p])))
-    end
     colmax = zeros(R, n)
     @inbounds for j in axes(A, 2), p in nzrange(A, j)
-        to, from = position(p, j)
-        am = R(magnitude(vals[p]))
-        iszero(am) || (colmax[from] = max(colmax[from], am/rowmax[to]))
+        _, from = position(p, j)
+        colmax[from] = max(colmax[from], R(magnitude(vals[p])))
     end
     xnorm = zeros(R, W)
     @inbounds for j in 1:n, k in 1:W
@@ -419,42 +490,90 @@ function floorerror(c::NamedTuple, A::SparseMatrixCSC, B::AbstractMatrix,
     return worst
 end
 
-# the products of the check over the stored entries of `A`: entry `(i, j)`
-# subtracted from row `i` of the residual times row `j` of the solution, and
-# its magnitude added to the scale times the solution's magnitudes
-function residualplanes!(rt, s, xt, A::SparseMatrixCSC, ::Nothing, ::Val{false})
-    W = size(s, 1)
-    rows, vals = rowvals(A), nonzeros(A)
-    P = promote_type(eltype(xt), eltype(vals))
-    @inbounds for j in axes(A, 2), p in nzrange(A, j)
-        a = vals[p]
-        # the magnitude in the residual's precision, as the scale holds it
-        subtractproduct!(rt, s, xt, rows[p], j, a, magnitude(convert(P, a)), W)
+# the rows whose residuals the check forms together, a tile of right-hand
+# sides at a time: the additions of a narrow tile wait for each other, and
+# the tiles of neighboring rows run beside each other meanwhile
+const CHECKROWS = 8
+
+# the residual of the system of `A`, or of its transpose, `CHECKROWS` rows
+# at a time, the solution in the planes of `c`: every row kept there, or,
+# with a `tol`, each formed in the place of one of the first rows and
+# judged, and whether all are within `tol` of their scale
+function residualrows!(c, A, rows::RowEntries, B, transposed::Bool, tol)
+    split = size(c.x, 1) != size(c.scale, 1) ? Val(true) : Val(false)
+    return transposed ?
+        residualrows!(c, nonzeros(A), SparseArrays.getcolptr(A), rowvals(A),
+            eachindex(nonzeros(A)), rows.sources, B, tol, split) :
+        residualrows!(c, nonzeros(A), rows.ptr, rows.col, rows.pos,
+            rows.sources, B, tol, split)
+end
+function residualrows!(c, vals, ptr, col, pos, sources, B, tol, split::Val)
+    W, n = size(c.scale)
+    xt, rt, s = c.x, c.r, c.scale
+    # the planes are read and written through their pointers
+    size(xt) == size(rt) == (split isa Val{true} ? 2W : W, n) && size(B) == (n, W) &&
+        length(ptr) == n + 1 && length(sources) == n && length(col) == length(pos) == length(vals) ||
+        throw(DimensionMismatch("the work of the check is not that of its system and right-hand sides."))
+    GC.@preserve xt rt s begin
+        planes = (pointer(xt), pointer(rt), pointer(s))
+        for i0 in 0:CHECKROWS:n - 1
+            rows = (i0 + 1):min(i0 + CHECKROWS, n)
+            # row `i` is stored in row `i - shift`
+            shift = isnothing(tol) ? 0 : i0
+            rowtiles!(planes, W, 0, rows, shift, vals, ptr, col, pos, sources, B,
+                split, Val(TILEROWS))
+            isnothing(tol) || all(i -> rowwithin(rt, s, W, i - shift, tol), rows) ||
+                return false
+        end
     end
+    return true
+end
+# the rows `rows` of the residual and of its scale, the right-hand sides from
+# `k + 1` in tiles of `N` held in registers over the entries of a row, the
+# rest in tiles of half the width
+@inline function rowtiles!(planes, W, k, rows, shift, vals, ptr, col, pos, sources, B,
+    split, v::Val{N}) where {N}
+    while k + N <= W
+        @inbounds for i in rows
+            rowtile!(planes, W, k, i, i - shift, vals, col, pos,
+                Int(ptr[i]):Int(ptr[i + 1]) - 1, sources[i], B, split, v)
+        end
+        k += N
+    end
+    return N == 1 ? nothing : rowtiles!(planes, W, k, rows, shift, vals, ptr, col, pos,
+        sources, B, split, Val(N ÷ 2))
+end
+@inline function rowtile!((x, r, s)::NTuple{3,Ptr{R}}, W, k, i, to, vals, col, pos, qs,
+    source, B, ::Val{split}, v::Val{N}) where {R,split,N}
+    ld = split ? 2W : W
+    r1 = r2 = d = ntuple(_ -> zero(R), v)
+    @inbounds if source
+        b = ntuple(l -> B[i, k + l], v)
+        r1 = ntuple(l -> R(real(b[l])), v)
+        r2 = ntuple(l -> R(imag(b[l])), v)
+        d = tilemagnitude(r1, r2)
+    end
+    @inbounds for q in qs
+        a = vals[pos[q]]
+        ar, ai = R(real(a)), R(imag(a))
+        o = (Int(col[q]) - 1)*ld + k
+        x1 = tileload(x, o, v)
+        x2 = split ? tileload(x, o + W, v) : ntuple(_ -> zero(R), v)
+        if split
+            r1 = tilefma(x2, ai, r1)
+            r2 = tilefma(x2, -ar, tilefma(x1, -ai, r2))
+        end
+        r1 = tilefma(x1, -ar, r1)
+        d = tilefma(tilemagnitude(x1, x2), abs(ar) + abs(ai), d)
+    end
+    o = (to - 1)*ld + k
+    tilestore!(r, o, r1)
+    split && tilestore!(r, o + W, r2)
+    tilestore!(s, (to - 1)*W + k, d)
     return nothing
 end
-# the transposed system's: the entries of column `j` update row `j`, two
-# at a time
-function residualplanes!(rt, s, xt, A::SparseMatrixCSC, ::Nothing, ::Val{true})
-    W = size(s, 1)
-    rows, vals = rowvals(A), nonzeros(A)
-    P = promote_type(eltype(xt), eltype(vals))
-    @inbounds for j in axes(A, 2)
-        r = nzrange(A, j)
-        p = first(r)
-        while p < last(r)
-            a1, a2 = vals[p], vals[p + 1]
-            subtractproducts!(rt, s, xt, j, rows[p], a1, magnitude(convert(P, a1)),
-                rows[p + 1], a2, magnitude(convert(P, a2)), W)
-            p += 2
-        end
-        if p == last(r)
-            a = vals[p]
-            subtractproduct!(rt, s, xt, j, rows[p], a, magnitude(convert(P, a)), W)
-        end
-    end
-    return nothing
-end
+@inline tilemagnitude(x::NTuple{N,Real}, y::NTuple{N,Real}) where {N} =
+    ntuple(l -> abs(x[l]) + abs(y[l]), Val(N))
 
 # the record of the checked and recovered solves a factorization has made:
 # none for a factorization which checks none

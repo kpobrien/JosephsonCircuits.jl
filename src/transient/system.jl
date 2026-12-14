@@ -35,13 +35,14 @@ returns the physical waveform, not a Fourier coefficient, and it must be
 deterministic, since the tangent and the adjoint evaluate it again on the
 recorded grid.
 """
-struct TransientSource{F}
+struct TransientSource
     target::Union{Int,String}
-    current::F
+    # untyped, so that sources are one type whatever their waveforms: the
+    # drives bound from them step through wrappers
+    current::Any
+    TransientSource(target::Integer, @nospecialize(current)) = new(Int(target), current)
+    TransientSource(target::Union{AbstractString,Symbol}, @nospecialize(current)) = new(String(target), current)
 end
-TransientSource(target::Integer, current) = TransientSource{typeof(current)}(Int(target), current)
-TransientSource(target::AbstractString, current) = TransientSource{typeof(current)}(String(target), current)
-TransientSource(target::Symbol, current) = TransientSource(String(target), current)
 
 # A bound drive: the column of the injection matrix it scales, the port it
 # drives (zero for a named source, whose current does not enter a port
@@ -676,7 +677,7 @@ function transientscale(psc::CompiledCircuit, vvn::Vector, nm::CircuitMatrices)
     Lscale = real(calcsolverscale((0.0,), psc.componenttypes, vvn, nm.portimpedances, nm.Lmean))
     isfinite(Lscale) && Lscale > 0 && any(t -> t in (:L, :Lj), psc.componenttypes) && return Lscale
     Z0 = real(calcsolverscale((1.0,), psc.componenttypes, vvn, nm.portimpedances, 1.0))
-    caps = [Float64(vvn[k]) for k in eachindex(psc.componenttypes) if psc.componenttypes[k] == :C && vvn[k] > 0]
+    caps = Float64[vvn[k] for k in eachindex(psc.componenttypes) if psc.componenttypes[k] == :C && vvn[k] > 0]
     return isempty(caps) ? Z0*1e-12 : Z0^2*exp(sum(log, caps)/length(caps))
 end
 
@@ -876,7 +877,7 @@ function transientclassification(sn::Subnetworks, G::SparseMatrixCSC, L::SparseM
     rowst = nullcombinations(rs, islands, auxrows, n)
     leak = sparse(transpose(rowst))*G
     leakt = sparse(transpose(leak))
-    atol = rtol*max(norm(G, Inf), floatmin(Float64))
+    atol = Float64(rtol*max(norm(G, Inf), floatmin(Float64)))::Float64
     cr, cc, cv = Int[], Int[], Float64[]
     f = 0
     at = zeros(Int, n)
@@ -1015,7 +1016,7 @@ function ratesystem(G::SparseMatrixCSC, L::SparseMatrixCSC, Z0::SparseMatrixCSC,
         rtol = RATESYSTEMRTOL, maxdense::Integer = 64, hidden::SparseMatrixCSC = spzeros(0, size(G, 1)),
         extra::SparseMatrixCSC = spzeros(0, size(G, 1)))
     Q = vcat(sparse(transpose(hcat(Z0, Ea))), extra)
-    own = dropzeros!(hcat(Q*G*Z0, Q*L*Ea))
+    own = dropzeros!(hcat(SparseMatrixCSC{Float64,Int}(Q*G*Z0), SparseMatrixCSC{Float64,Int}(Q*L*Ea)))
     K = size(hidden, 1) > 0 ? dropzeros!(vcat(own, hcat(hidden*Z0, spzeros(size(hidden, 1), size(Ea, 2))))) : own
     m, nk = size(K)
     # the columns balanced by the system's own rows: a hidden row, of unit
@@ -1239,8 +1240,10 @@ end
 # of its own ties yields a pivot of no more than that part, whatever the
 # order. A node whose flux or voltage the row of an auxiliary current
 # reads is held by that row, and is left out as held, as is one at a port
-# of a block with states, which answer within the step; an ideal open,
-# whose row holds its current alone at zero, holds nothing. A subnetwork
+# which the states of its block answer over the step, as `response`, the
+# blocks' matrix at the stage frequency (see `rationalmatrix`), has it; an
+# ideal open, whose row holds its current alone at zero, holds nothing,
+# whatever states its block is written with. A subnetwork
 # no element connects to ground is not such a group: its common flux is
 # the gauge's, so one of its nodes is left out as the reference of the
 # others, the one of the smallest diagonal entry. Were it inside such a group, every node across
@@ -1249,16 +1252,20 @@ end
 # depends on the elements, not on the names of the nodes. The part it
 # needs is half the digits, `STAGERESOLUTION`, since the step's
 # recurrence carries the rounding over many steps.
-function checkstage(p::TransientProblem, h::Real, alpha::Real, beta::Real;
-        rtol::Float64 = STAGERESOLUTION)
+function checkstage(p::TransientProblem, h::Real, alpha::Real, beta::Real,
+        response::SparseMatrixCSC; rtol::Float64 = STAGERESOLUTION)
     nn = p.Nnodal
     nn == 0 && return nothing
     held = falses(nn)
     for A in (p.G, p.L), i in 1:nn, q in nzrange(A, i)
         rowvals(A)[q] > nn && !iszero(nonzeros(A)[q]) && (held[i] = true)
     end
-    for b in p.blocks, i in (b.signal..., b.ref...)
-        i > 0 && !isempty(b.A) && (held[i] = true)
+    for b in p.blocks, (q, r) in enumerate(b.auxbase .+ eachindex(b.signal))
+        # the states' reflection at the port, above its rounding
+        abs(response[r, r]) > ALGEBRAICDROPTOL*sqrt(b.R[q]) || continue
+        for i in (b.signal[q], b.ref[q])
+            i > 0 && (held[i] = true)
+        end
     end
     nodal = 1:nn
     RJ = p.RJ[:, nodal]
@@ -1554,9 +1561,6 @@ end
 # wave a delay earlier, `2 q / sqrt(Z)` in Amperes, for the waves `q`
 # arriving at the ports
 lineforcing(p::TransientProblem, q) = [2q[k]/sqrt(p.lines[(k + 1) ÷ 2].Z) for k in eachindex(q)]
-# the waves arriving at the ports before the start: the far ports'
-# initial waves, which the lines carry unchanged
-arrivingwaves(p::TransientProblem, waves) = [waves[isodd(k) ? k + 1 : k - 1] for k in eachindex(waves)]
 
 # The waves arriving at the line ports at the start of a solve from a
 # state's own history at its own step: the far

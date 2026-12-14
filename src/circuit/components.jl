@@ -1948,7 +1948,7 @@ end
 # the data determines it, and in its zero frequency model. The noise
 # model and the negative frequency rule are ones the solvers read.
 @noinline function checkedblock(provider, n::Int, zref::Vector{Float64}, grounded::Bool,
-        noise, negative_frequency, derivatives, dcmodel, atol::Real; normtested::Bool = false)
+        @nospecialize(noise), negative_frequency, derivatives, dcmodel, atol::Real; normtested::Bool = false)
     checkatol(atol)
     noise isa Union{Passive,Lossless,ThermalEquilibrium,NoiseCovariance} || throw(ArgumentError(
         lazy"the noise model of a scattering block is Passive(), Lossless(), ThermalEquilibrium(T) or NoiseCovariance(V), not $(repr(noise))."))
@@ -2482,16 +2482,16 @@ end
 # product
 function addgrouped!(dest::AbstractArray{<:Any,3}, g::PoleGroups, D::Matrix{Float64},
         ws::AbstractVector, c::Number; tile::Int = 64, add::Bool = true)
-    n, N, L = size(D, 1), length(g.poles), min(tile, length(ws))
+    n, N, L = size(D, 1), length(g.poles), min(tile, length(ws)::Int)
     phi, basis, out = zeros(ComplexF64, N), zeros(N, 2L), zeros(n*n, 2L)
-    for lo in 1:tile:length(ws)
-        ids = lo:min(lo + tile - 1, length(ws))
+    for lo in 1:tile:length(ws)::Int
+        ids = lo:min(lo + tile - 1, length(ws)::Int)
         m = length(ids)
         # the basis's real parts in the first `m` columns and its
         # imaginary parts in the next, so that one product reads the
         # coefficients once for both
         for (j, i) in enumerate(ids)
-            basisat!(phi, g.poles, ws[i])
+            basisat!(phi, g.poles, Float64(ws[i])::Float64)
             basis[:, j] .= real.(phi)
             basis[:, m + j] .= imag.(phi)
         end
@@ -2886,7 +2886,7 @@ end
 # `normtested` is for a fit whose passivity the fitter has tested on its
 # residues (see fitsampled), which the validation would repeat; its
 # feedthrough is still checked.
-function rationalblock(A, B, C, D; zref, grounded::Bool, noise, atol::Real,
+function rationalblock(A, B, C, D; zref, grounded::Bool, @nospecialize(noise), atol::Real,
         normtested::Bool = false)
     Am, Bm, Cm, Dm = realizationmatrices(A, B, C, D)
     n = size(Dm, 1)
@@ -3015,7 +3015,7 @@ function checkbeyondsamples(block::ScatteringParameters; normtested::Bool = fals
         (noise isa Lossless && !losslessnorms(p; atol = atol)) && throw(ArgumentError(lazy"noise = Lossless() says the scattering matrix is unitary at every frequency, but this rational block's smallest singular value falls below sqrt(1 - atol) on the frequency axis, infinite frequency included, for its atol of $(atol). Use the default Passive() noise model, which gives a dissipative block the noise its loss requires."))
     elseif noise isa Lossless && isstored(p)
         bound = unitaritybound(p)
-        bound <= atol || throw(ArgumentError(lazy"noise = Lossless() says the scattering matrix is unitary at every frequency, but this block's data is unitary only at its samples: $(beyondsamples(p, bound, atol)). Use the default Passive() noise model, which gives a dissipative block the noise its loss requires."))
+        bound <= atol || throw(ArgumentError(lazy"noise = Lossless() says the scattering matrix is unitary at every frequency, but this block's data is unitary only at its samples: $(beyondsamples(p, bound, atol)). A block which dissipates takes the default noise model, Passive(), which gives it the noise its loss requires."))
     end
     return nothing
 end
@@ -3025,7 +3025,7 @@ function beyondsamples(p, bound, atol)
     p isa PiecewiseTabulatedProvider && return "between and beyond its bands it is zero, which absorbs everything"
     p.extrapolation == :zero && return "beyond its knots it is zero, which absorbs everything"
     p.extrapolation == :linear && return "beyond its knots it is continued linearly, which bounds nothing"
-    return "between its knots its interpolant may depart from unitary by up to $(bound) in an entry of I - S S', above its atol of $(atol); a table sampled more finely is bounded more tightly"
+    return "between its knots its interpolant may depart from unitary by up to $(bound) in an entry of I - S S', above its atol of $(atol). Sample the table more finely, or state its accuracy as `atol`"
 end
 
 """
@@ -3051,21 +3051,28 @@ function evaluatesignedprovider!(dest, provider, rule, ws, absbuffer)
     if rule isa Native
         evaluateprovider!(dest, provider, ws)
     else
-        absws = if isnothing(absbuffer)
-            abs.(ws)
-        else
-            resize!(absbuffer, length(ws))
-            @inbounds for i in eachindex(ws)
-                absbuffer[i] = abs(ws[i])
-            end
-            absbuffer
-        end
-        evaluateprovider!(dest, provider, absws)
-        for i in eachindex(ws)
-            if ws[i] < 0
-                dv = view(dest,:,:,i)
-                dv .= conj.(dv)
-            end
+        evaluateprovider!(dest, provider, absolutefrequencies!(absbuffer, ws))
+        conjugatenegative!(dest, ws)
+    end
+    return dest
+end
+# the two halves of `ConjugateSymmetry`, apart from the provider so that
+# they compile once for every provider: the absolute frequencies of `ws`,
+# in the buffer where one is passed, and the conjugation of the matrices
+# of the negative ones
+absolutefrequencies!(::Nothing, ws) = abs.(ws)
+function absolutefrequencies!(absbuffer::Vector{Float64}, ws)
+    resize!(absbuffer, length(ws))
+    @inbounds for i in eachindex(ws)
+        absbuffer[i] = abs(ws[i])
+    end
+    return absbuffer
+end
+function conjugatenegative!(dest, ws)
+    for i in eachindex(ws)
+        if ws[i] < 0
+            dv = view(dest,:,:,i)
+            dv .= conj.(dv)
         end
     end
     return dest
@@ -3735,7 +3742,7 @@ end
 # holding frequencies of both signs is held to it at each of its knots
 # whose negative it also holds, to `atol` of its largest entry, or of one
 # for entries below one. A callable is taken as given.
-function checkrealresponse(p::AbstractMatrixProvider, atol::Float64)
+function checkrealresponse(@nospecialize(p::AbstractMatrixProvider), atol::Float64)
     if p isa ConstantMatrixProvider
         d = maximum(x -> abs(imag(x)), p.A; init = 0.0)
         d <= atol*max(1.0, maximum(abs, p.A; init = 0.0)) || throw(ArgumentError(lazy"a constant unconverted response H_0 is that of a real system, H_0(-nu) = conj(H_0(nu)), only if it is real, and this one has an imaginary part of $(d); state a response which depends on frequency as a table or a callable."))

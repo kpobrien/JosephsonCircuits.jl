@@ -406,9 +406,9 @@ valid residual (`w === nothing`), the product is taken.
 function meritslope!(Jv, jvp, p, F, ϕ0, w)
     if isnothing(w)
         mul!(Jv, jvp, p)
-        return real(dot(F, Jv))
+        return oftype(ϕ0, real(dot(F, Jv)))::typeof(ϕ0)
     end
-    return real(dot(F, w)) - 2ϕ0
+    return oftype(ϕ0, real(dot(F, w)) - 2ϕ0)::typeof(ϕ0)
 end
 
 abstract type AbstractHBLinearSolver end
@@ -618,9 +618,12 @@ whatever they are handed, and a
 `precision` of its own holds its factors in that
 ([`factorizationprecision`](@ref)). An equation is met at the rounding of
 its own terms in that precision, as `rtol` describes, which in single
-precision can lie above its tolerance. A solve which does not converge returns the last
-iterate its line search accepted, the start when there was none (see
-[`hbnlsolve`](@ref)).
+precision can lie above its tolerance. Near the largest drive a circuit
+has a solution at, that rounding can exceed what separates a solution from
+none: a solve in single precision may report convergence slightly past the
+limit, and one in double precision decides it. A solve which does not
+converge returns the last iterate its line search accepted, the start when
+there was none (see [`hbnlsolve`](@ref)).
 
 The forcing sequence (Eisenstat-Walker choice 2 clamped to
 `[forcingminimum(precision), 0.9]`, whose lower end is `1e-10` in double
@@ -915,8 +918,10 @@ end
     external Krylov solver used inside a Newton loop wants its absolute
     tolerance set to zero and its stopping left to the relative one.
 """
-struct ExternalSolver{F} <: AbstractHBNonlinearSolver
-    f::F
+struct ExternalSolver <: AbstractHBNonlinearSolver
+    # untyped: it is called once a solve, which is compiled once for every
+    # solver handed in
+    f::Any
 end
 
 # === the canonical forms of the solver inputs ===

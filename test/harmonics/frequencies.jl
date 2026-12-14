@@ -340,7 +340,7 @@ isdefined(Main, :hbconjmatind) || include(joinpath(@__DIR__, "..", "referencerou
                 Nbranches,
             )
 
-            @test all(phimatrix .== phimatrix1)
+            @test phimatrix == phimatrix1
         end
 
         begin

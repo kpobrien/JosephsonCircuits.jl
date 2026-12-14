@@ -18,7 +18,7 @@ XicTools_jll = "05e36573-c726-5118-99be-97aa17437f28"
 
 [compat]
 Aqua = "0.8"
-AxisKeys = "0.2"
+AxisKeys = "0.2.12"
 Documenter = "1"
 ForwardDiff = "1"
 Graphs = "1"

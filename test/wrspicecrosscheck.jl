@@ -33,7 +33,7 @@ gridphases(sol) = Matrix(JosephsonCircuits.transientsystem(sol.problem, sol.dt, 
         ts = (0.0, 5e-9)
 
         @testset "a driven JPA" begin
-            circuit = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+            circuit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
                 (:cc, 1, 2, Capacitor(100e-15)),
                 (:jj, 2, 0, JosephsonJunction(1000e-12)),
                 (:cj, 2, 0, Capacitor(1000e-15))])
@@ -97,7 +97,7 @@ gridphases(sol) = Matrix(JosephsonCircuits.transientsystem(sol.problem, sol.dt, 
             # its node named 3 of three nets: the netlist takes the
             # capacitance wherever it is listed, and numbers the phase node
             # past the nets rather than onto one
-            circuit = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+            circuit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
                 (:cc, 1, 3, Capacitor(100e-15)),
                 (:cj, 3, 0, Capacitor(1000e-15)),
                 (:jj, 3, 0, JosephsonJunction(1000e-12))])
@@ -122,7 +122,7 @@ gridphases(sol) = Matrix(JosephsonCircuits.transientsystem(sol.problem, sol.dt, 
             # the 50 ohm port and the junction; the package steps the
             # line by the method of characteristics and WRSPICE by its
             # lossless line element
-            circuit = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+            circuit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
                 (:line, 1, 2, TransmissionLine(30.0, 0.1e-9*3e8; vp = 3e8)),
                 (:cc, 2, 3, Capacitor(100e-15)),
                 (:jj, 3, 0, JosephsonJunction(1000e-12)),
@@ -146,7 +146,7 @@ gridphases(sol) = Matrix(JosephsonCircuits.transientsystem(sol.problem, sol.dt, 
             # one junction written against the branch orientation, one
             # junction between two unearthed nodes, and a ramped current
             # through a named source
-            circuit = Circuit([(:p1, 1, 0, Port(1; Z0 = 50.0)),
+            circuit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = 50.0)),
                 (:cc, 1, 2, Capacitor(100e-15)),
                 (:jj1, 2, 3, JosephsonJunction(500e-12)),
                 (:cj1, 2, 3, Capacitor(300e-15)),

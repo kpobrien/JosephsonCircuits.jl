@@ -490,7 +490,7 @@ function checkcoincidentmodes(modes::Vector{NTuple{N,Int}}, w::NTuple{N,Real};
     relation = conjugates && signbit(wa) != signbit(wb) ? a .+ b : a .- b
     # in lowest terms, with its first tone counted positively
     relation = relation .÷ gcd(relation...)
-    relation[findfirst(!iszero, relation)] < 0 && (relation = .-relation)
+    relation < zero.(relation) && (relation = .-relation)
     throw(ArgumentError(lazy"The modes $(a) and $(b) are at the same frequency, $(max(abs(wa), abs(wb))) rad/s, for the tone frequencies $(w) rad/s: the tones are commensurate, their combination $(relation) vanishing to rounding, so harmonic balance over independent tones would carry one frequency as two unknowns. Write commensurate tones as one tone at their common fundamental frequency with a source on each driven harmonic, a one tone solve when all of them are, or offset a tone."))
 end
 
@@ -656,7 +656,7 @@ function phivectortomatrix!(phivector::AbstractVector, phimatrix::AbstractArray,
         Nvector = length(phivector)÷ Nbranches
     end
 
-    Nmatrix = prod(size(phimatrix)[1:end-1])
+    Nmatrix = transformlength(phimatrix)
 
     # fill the matrix with zeros
     fill!(phimatrix,0)

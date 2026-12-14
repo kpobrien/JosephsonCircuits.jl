@@ -1126,25 +1126,32 @@ end
         # itself is accepted, which its componentwise error, 5e-15, is not,
         # and one off by 1e-3 is not accepted. With a = 1e-12 the row keeps
         # its componentwise error
-        rowptr, colind = [1, 2, 4], [1, 1, 2]
-        eq = JC.planequilibration(rowptr, colind, 2, 1, CPU())
-        function rowerrors(a, d)
-            A = sparse([1, 2, 2], [1, 1, 2], ComplexF64[1, a, 1])
-            X = reshape(ComplexF64[1, -a*(1 + d)], 2, 1)
-            B = reshape(ComplexF64[1, 0], 2, 1)
-            device = only(JC.backwarderrors!(zeros(2, 1), zeros(1), zeros(1),
-                reshape(ComplexF64[1, a, 1], 3, 1), rowptr, colind, eq,
-                [1, 2, 2], reshape(X, 2, 1, 1), reshape(B, 2, 1, 1), CPU()))
-            work = JC.checkplanes(ComplexF64, 1, 2)
-            JC.checkresidual!(work, A, nothing, X, B, false)
-            return device, JC.floorerror(work, A, B, false)
+        function rowerrors(A, x, b)
+            rowof, colind, values = findnz(sparse(transpose(A)))[[2, 1, 3]]
+            n = length(x)
+            rowptr = [searchsortedfirst(rowof, i) for i in 1:n+1]
+            X, B = ComplexF64.(reshape(x, n, 1)), ComplexF64.(reshape(b, n, 1))
+            device = only(JC.backwarderrors!(zeros(n, 1), zeros(1), zeros(1),
+                reshape(ComplexF64.(values), :, 1), rowptr, colind,
+                JC.planequilibration(rowptr, colind, n, 1, CPU()),
+                rowof, reshape(X, n, 1, 1), reshape(B, n, 1, 1), CPU()))
+            work = JC.checkplanes(ComplexF64, 1, n)
+            C = SparseMatrixCSC{ComplexF64, Int}(A)
+            JC.checkresidual!(work, C, nothing, X, B, false)
+            return device, JC.floorerror(work, C, B, false)
         end
         for (a, d, expected) in ((1e-17, 1e-14, 1e-31/eps()), (1e-17, 1e-3, 1e-20/eps()),
                 (1e-12, 1e-3, 1e-3/2.001))
-            for e in rowerrors(a, d)
+            for e in rowerrors(sparse([1 0; a 1]), [1, -a*(1 + d)], [1, 0])
                 @test e ≈ expected rtol = 0.05
             end
         end
+        # on the host, whose system is not equilibrated, a flux x1 = 1 whose
+        # equation has the coefficient 1e10, and the currents x2 and x3 of
+        # a node between two inductors, which no other equation reads: at
+        # 1e-9 they are within the rounding of the first equation, and
+        # theirs are judged by row
+        @test last(rowerrors(sparse([1e10 0 0; 0 1 1; 0 1 -1]), [1, 1e-9, -1e-9], [1e10, 0, 0])) <= 1e-18
     end
 
     @testset "the structured factors are held to the sweep's budget" begin
@@ -1236,14 +1243,14 @@ end
             @test [SL.storedentry(E, q, j) for j in axes(first, 2) for q in nzrange(first, j)] ==
                 bt.nzval[:, 1]
             matched(k) = SL.matchblocks(SparseMatrixCSC(size(p)..., SparseArrays.getcolptr(p),
-                rowvals(p), bt.nzval[:, k]), st.original, st.input, st.layout; st.leading,
+                rowvals(p), bt.nzval[:, k]), st.original, st.input, st.layout;
                 st.coupled)
             for k in eachindex(ws)
                 @test JC.devicematching(bt, st, bt.nzval, k) == matched(k)
             end
             m = JC.matchedsystem!(ds, 2)
             plan = SL.symbolic(st.original, st.input, st.layout, f.m, f; roworder = matched(2),
-                st.leading, st.delayed)
+                st.delayed)
             @test m.factorization.factors.schedule.rowperm ==
                 SL.sweepschedule(p, st.input, st.layout, plan).rowperm
             # the first batch's matching: scaled, the diagonal blocks are
@@ -1259,7 +1266,7 @@ end
                 S = JC.matchsweep!(ds, S)
                 @test st.roworder == matched(1) != eachindex(st.roworder)
                 plan = SL.symbolic(st.original, st.input, st.layout, f.m, f; roworder = matched(1),
-                    st.leading, st.delayed)
+                    st.delayed)
                 @test ds.factorization[] === S && S.factors.schedule.rowperm ==
                     SL.sweepschedule(p, st.input, st.layout, plan).rowperm
             end
@@ -1289,13 +1296,13 @@ end
         JC.equilibrate!(bt.nzval, bt.equil, CPU())
         p = st.pattern
         matched(k) = SL.matchblocks(SparseMatrixCSC(size(p)..., SparseArrays.getcolptr(p),
-            rowvals(p), bt.nzval[:, k]), st.original, st.input, st.layout; st.leading,
+            rowvals(p), bt.nzval[:, k]), st.original, st.input, st.layout;
             st.coupled)
         @test matched(2) != matched(3)
         for k in (2, 3)
             m = JC.matchedsystem!(ds, k)
             plan = SL.symbolic(st.original, st.input, st.layout, f.m, f; roworder = matched(k),
-                st.leading, st.delayed)
+                st.delayed)
             @test m.factorization.factors.schedule.rowperm ==
                 SL.sweepschedule(p, st.input, st.layout, plan).rowperm
         end

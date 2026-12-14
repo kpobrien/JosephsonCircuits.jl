@@ -1,4 +1,5 @@
 using Test, JosephsonCircuits, LinearAlgebra, SparseArrays, Random
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 @testset "Pole component coverage" begin
     JC = JosephsonCircuits
@@ -673,7 +674,7 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays, Random
         @test only(unit.poles) ≈ -1.8 rtol = 1e-5
         @test scaled.poles ≈ unit.poles
         @test !any(unit.internalonly) && !any(scaled.internalonly)
-        @test abs.(scaled.nodevoltage) ≈ abs.(unit.nodevoltage)
+        @test flatapprox(abs.(flat(scaled.nodevoltage)), abs.(flat(unit.nodevoltage)))
         @test norm(unit.nodevoltage) > 0
     end
 
@@ -724,7 +725,7 @@ using Test, JosephsonCircuits, LinearAlgebra, SparseArrays, Random
         for s in ([isodd(i) ? 1e12 : 1e-12 for i in 1:8], 10.0 .^ (8 .* (2 .* rand(rng, 8) .- 1)))
             scaled = JC.RationalScatteringProvider(Diagonal(s)*A*Diagonal(1 ./ s), Diagonal(s)*B,
                 C*Diagonal(1 ./ s), D)
-            @test maximum(abs, response(scaled) .- response(unit)) < 1e-12
+            @test maximum(abs, flat(response(scaled)) .- flat(response(unit))) < 1e-12
             @test JC.polefrequency(scaled) ≈ JC.polefrequency(unit) rtol = 1e-12
             @test JC.polefrequency(unit) ≈ 2.3 rtol = 0.01
         end

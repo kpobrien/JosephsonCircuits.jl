@@ -233,9 +233,8 @@ function batchjacobian!(bf::SparseBatchFactor, sys::TransientSystem, phi, cosphi
     return factorvalues!(bf, sys, askedcolumns; fresh)
 end
 
-# a device batch's values, which `stagevalues!` writes, and their
-# factorization of the columns `asked`
-batchvalues(bf::SparseBatchFactor) = bf.jacobians
+# the factorization of a device batch's values, which `stagevalues!`
+# writes, in the columns `asked`
 factorvalues!(bf::SparseBatchFactor, sys::TransientSystem, asked; fresh::Bool = false) =
     chunkfactorize!(bf, sys, asked, solverkwargs(sys.factorization); fresh)
 
@@ -367,7 +366,7 @@ function batchtransform!(d, r, bf::AbstractBatchFactor, tab::LobattoCoefficients
         stage(d, 1) .= 2 .* real.(tab.t11 .* zc)
         stage(d, 2) .= 2 .* real.(tab.t21 .* zc)
     else
-        stagerealkernel!(KernelAbstractions.get_backend(d), 64)(d, zc, tab.t11, tab.t21; ndrange = size(zc))
+        launch(stagerealkernel!(KernelAbstractions.get_backend(d), 64), d, zc, tab.t11, tab.t21; ndrange = size(zc))
     end
     return d
 end
@@ -609,13 +608,13 @@ function stagefactorsteps!(sf::StageFactor, sys::TransientSystem, window, k::Int
     bf = sf.factors[1]::StaticBatchFactor
     fresh && (bf.moved = Int[]; bf.rescue = nothing)
     ahead = plan.constant ? 1 : bf.ncolumns ÷ N
-    run = sf.adjoint ? (max(first(window.steps), k - ahead + 1):k) : (k:min(last(window.steps), k + ahead - 1))
+    run::UnitRange{Int} = sf.adjoint ? (max(first(window.steps), k - ahead + 1):k) : (k:min(last(window.steps), k + ahead - 1))
     for (b, s) in enumerate(run)
         window.phases!(phi, s)
         stagestiffness!(sf, sys, phi, isnothing(weights) ? nothing : weights(s))
         stageassemble!(view(bf.values, :, (b - 1)*N + 1:b*N), sf, sys)
     end
-    conds = [c for c in 1:length(run)*N if !insorted(mod1(c, N), bf.moved)]
+    conds = Int[c for c in 1:length(run)*N if !insorted(mod1(c, N), bf.moved)]
     try
         staticfactorize!(bf, sys.backend, conds)
     catch e
@@ -853,7 +852,8 @@ end
 # the largest residual of each column of `res` over its row's tolerance
 # `tol` in a row where it exceeds that row's rounding bound, zero where
 # every row is within its bound, on the host
-residualexcess(res, bound, tol) = vec(Array(maximum(ifelse.(abs.(res) .> bound, abs.(res) ./ tol, 0.0); dims = (1, 3))))
+residualexcess(res, bound, tol) = vec(Array(maximum(ifelse.(abs.(res) .> bound, abs.(res) ./ tol, 0.0);
+    dims = (1, 3), init = 0.0)))
 
 # the steepest slope of the junctions' relations at the stage phases,
 # `(nj, N, 2)`: one for the sinusoidal relation, and the largest
@@ -897,8 +897,8 @@ directions(c::TangentCurrents) = size(c.grid, 3)
 function tangentcurrents(currents, nq::Int, nt::Int, ndir::Int, ns::Int)
     isnothing(currents) && return TangentCurrents(zeros(nq, 1, ndir), zeros(nq, ns, 0, ndir), false, true, false, Int[])
     staged = ndims(currents) == 4
-    grid = reshape(Float64.(collect(staged ? selectdim(currents, 2, 1) : currents)), nq, nt, ndir)
-    stages = staged ? reshape(Float64.(collect(selectdim(currents, 2, 2:1 + ns))), nq, ns, nt, ndir) : zeros(nq, ns, 0, ndir)
+    grid = reshape(hostvalues(staged ? selectdim(currents, 2, 1) : currents), nq, nt, ndir)
+    stages = staged ? reshape(hostvalues(selectdim(currents, 2, 2:1 + ns)), nq, ns, nt, ndir) : zeros(nq, ns, 0, ndir)
     return TangentCurrents(grid, stages, staged, false, ndims(currents) == 2, Int[])
 end
 # currents already in this form, the noise's, which `currentshape` checked
@@ -961,8 +961,8 @@ function tangentinitial(initialstate, n::Int, ndir::Int, N::Int, nl2::Int, npre:
     Nc = percondition ? N : 1
     (length(px) == n*ndir*Nc && length(pv) == n*ndir*Nc) || throw(DimensionMismatch(
         lazy"the initial perturbation has one column per direction ($(ndir))."))
-    flux = reshape(Float64.(collect(px)), n, ndir, Nc)
-    rate = reshape(Float64.(collect(pv)), n, ndir, Nc)
+    flux = reshape(hostvalues(px), n, ndir, Nc)
+    rate = reshape(hostvalues(pv), n, ndir, Nc)
     waves = zeros(nl2, columns, ndir, 0)
     if length(initialstate) >= 3 && nl2 > 0 && !isnothing(initialstate[3])
         pw0 = initialstate[3]
@@ -972,7 +972,7 @@ function tangentinitial(initialstate, n::Int, ndir::Int, N::Int, nl2::Int, npre:
         Nw = ndims(pw0) == 4 ? size(pw0, 4) : 1
         (Nw == 1 || Nw == N) && length(pw0) == nl2*columns*ndir*Nw || throw(DimensionMismatch(
             lazy"give one initial line history for every condition, or one per condition ($(N)) as the trailing dimension, with one column per direction ($(ndir))."))
-        waves = reshape(Float64.(collect(pw0)), nl2, columns, ndir, Nw)
+        waves = reshape(hostvalues(pw0), nl2, columns, ndir, Nw)
     end
     states = zeros(nz, ndir, 0)
     if length(initialstate) >= 4 && nz > 0
@@ -981,7 +981,7 @@ function tangentinitial(initialstate, n::Int, ndir::Int, N::Int, nl2::Int, npre:
         Nz = ndims(pz) == 3 ? size(pz, 3) : 1
         (Nz == 1 || Nz == N) && length(pz) == nz*ndir*Nz || throw(DimensionMismatch(
             lazy"give one initial block state for every condition, or one per condition ($(N)) as the trailing dimension, with one column per direction ($(ndir))."))
-        states = reshape(Float64.(collect(pz)), nz, ndir, Nz)
+        states = reshape(hostvalues(pz), nz, ndir, Nz)
     end
     return TangentInitial(flux, rate, waves, zeros(nl2, ndir, 0), states, true)
 end
@@ -1060,12 +1060,13 @@ function adjointweights(weights, np::Int, nt::Int)
     ndims(weights) in (2, 3) && size(weights, 1) == np && size(weights, 2) == nt || throw(DimensionMismatch(
         lazy"weights must have one row per port ($(np)), one column per recorded time ($(nt)) and optionally a third dimension of objectives."))
     all(isfinite, weights) || throw(ArgumentError("the weights must be finite."))
-    return reshape(Float64.(collect(weights)), np, nt, :)
+    return reshape(hostvalues(weights), np, nt, :)
 end
 
 # an array of a solution, untyped there, as a host matrix of a known type
 # for the setup of a response
-hostmatrix(a, n::Int, N::Int) = reshape(Float64.(collect(a)), n, N)::Matrix{Float64}
+hostmatrix(a, n::Int, N::Int) = reshape(hostvalues(a), n, N)
+hostvalues(a) = Float64.(collect(a))::Array{Float64}
 # the columns and the spacing of the history of the waves each
 # condition's state carried, `(2, condition)`, or nothing for a solution
 # without them
@@ -3830,7 +3831,9 @@ end
 # correction reads and writes in turn (see `acceptdecidekernel!`), the
 # first set active at the step's start, and its corrections in the third
 # column, with two host buffers for their reads, the reads' handles (see
-# `readlater!`) and the corrections each read follows; each condition's
+# `readlater!`) and the corrections each read follows; the most
+# corrections a condition took in each of the last two steps, which the
+# next launches before its read (see `launchnewton!`); each condition's
 # weighted norm at its base point, in two columns read and written in
 # turn; the evaluation at the base point, and at the trial and the
 # correction for each column of states, each skipping the conditions not
@@ -3846,6 +3849,7 @@ struct DeviceNewton{I, V, F, R, T, U, M, A}
     hostflags::NTuple{2, Matrix{Int32}}
     reads::Vector{Any}
     launched::Vector{Int}
+    taken::Vector{Int}
     norms::F
     base!::R
     trial!::NTuple{2, T}
@@ -3881,7 +3885,7 @@ function devicenewton(sys::TransientSystem, tab::LobattoCoefficients, N::Int, x,
     s = stagecount(tab)
     bound = (s*a2*cs + s*a1*gs + ls, ls, jr, js*relationslope(sys, nothing, nothing))
     hostflags = (pinnedhost(sys.backend, zeros(Int32, N, 3)), pinnedhost(sys.backend, zeros(Int32, N, 3)))
-    return DeviceNewton(flags, status, view(flags, :, 3), hostflags, Any[readhandle(sys.backend) for _ in 1:2], [0, 0],
+    return DeviceNewton(flags, status, view(flags, :, 3), hostflags, Any[readhandle(sys.backend) for _ in 1:2], [0, 0], [1, 1],
         backendzeros(sys.backend, Float64, N, 2), base!, trial!, map(s -> BatchSolve(bf, sys, tab, rc, zc, cell, s), status),
         bound, similar(x), similar(x), similar(X), similar(x))
 end
@@ -3982,12 +3986,12 @@ function constraintdrive!(gb, gbabs, pr::ConstraintProjection, drive, driveabs, 
     mul!(gbabs, pr.Zcinjabs, driveabs)
     gbabs .+= abs.(pr.Zcconstant)
     if !isnothing(linedrive)
-        mul!(gb, pr.Zcline, linedrive, 1.0, 1.0)
-        mul!(gbabs, pr.Zclineabs, abs.(linedrive), 1.0, 1.0)
+        mul!(gb, pr.Zcline, linedrive::AbstractVecOrMat, 1.0, 1.0)
+        mul!(gbabs, pr.Zclineabs, abs.(linedrive)::AbstractVecOrMat, 1.0, 1.0)
     end
     if !isnothing(resting)
-        mul!(gb, pr.Zcblock, resting, 1.0, 1.0)
-        mul!(gbabs, pr.Zcblockabs, abs.(resting), 1.0, 1.0)
+        mul!(gb, pr.Zcblock, resting::AbstractVecOrMat, 1.0, 1.0)
+        mul!(gbabs, pr.Zcblockabs, abs.(resting)::AbstractVecOrMat, 1.0, 1.0)
     end
     return gb, gbabs
 end
@@ -3996,8 +4000,8 @@ end
 function readdrive!(gq, pr::ConstraintProjection, drive, @nospecialize(linedrive), @nospecialize(resting))
     mul!(gq, pr.Qinj, drive)
     gq .+= pr.Qconst
-    isnothing(linedrive) || mul!(gq, pr.Qline, linedrive, 1.0, 1.0)
-    isnothing(resting) || mul!(gq, pr.Qblock, resting, 1.0, 1.0)
+    isnothing(linedrive) || mul!(gq, pr.Qline, linedrive::AbstractVecOrMat, 1.0, 1.0)
+    isnothing(resting) || mul!(gq, pr.Qblock, resting::AbstractVecOrMat, 1.0, 1.0)
     return gq
 end
 
@@ -4299,8 +4303,8 @@ end
 # The Newton iteration of a step decided on a device, for the common
 # case: the conditions whose corrections are each accepted at the full
 # step on the kept factorization, as `newtonsolve!` decides it, with the
-# same rules on the same norms. The base point's residual and
-# `DEVICEAHEAD` corrections are launched (see `launchnewton!`), then the
+# same rules on the same norms. The base point's residual and the
+# corrections the last steps took are launched (see `launchnewton!`), then the
 # conditions' states are read in one copy, and while a condition is active
 # and the budget allows, one more correction and its read. A condition the device
 # cannot decide alone is handed to the host: its base point or a trial
@@ -4322,6 +4326,7 @@ function devicenewton!(st::BatchStepper, dn::DeviceNewton)
         readlater!(dn.reads[1], dn.hostflags[1], dn.flags)
     end
     flags, k = dn.hostflags[1], statuscolumn(launched)
+    notetaken!(dn, flags)
     handed = false
     for j in 1:st.N
         if flags[j, k] == NEWTONDONE
@@ -4342,21 +4347,27 @@ end
 # the column of a device's Newton states after `launched` corrections
 statuscolumn(launched::Int) = isodd(launched) ? 2 : 1
 
-# the corrections a device launches before it reads the conditions'
-# states (see `devicenewton!`)
-const DEVICEAHEAD = 2
-
 # The launches of a step's Newton iteration on a device, every condition
 # active from the step's start (see `stepbeginkernel!`): the base point's
-# residual, `DEVICEAHEAD` corrections (see `launchcorrections!`) and the
-# read of the conditions' states into host buffer `b`, which the host
-# awaits later (`awaitread`). Returns the corrections launched.
+# residual, as many corrections as either of the last two steps took (see
+# `launchcorrections!`) and the read of the conditions' states into host
+# buffer `b`, which the host awaits later (`awaitread`). A step run ahead
+# which needs one more is taken again with the step after it, where one too
+# many skips the conditions which converged; the count changes within a
+# period of the drive, and the larger of two follows it. Returns the
+# corrections launched.
 function launchnewton!(st::BatchStepper, dn::DeviceNewton, b::Int)
     dn.base!(st.residual, st.delta)
-    launched = launchcorrections!(st, dn, 0, DEVICEAHEAD)
+    launched = launchcorrections!(st, dn, 0, max(1, maximum(dn.taken)))
     readlater!(dn.reads[b], dn.hostflags[b], dn.flags)
     dn.launched[b] = launched
     return launched
+end
+
+# the most corrections a condition took in the step read into `flags`
+function notetaken!(dn::DeviceNewton, flags)
+    dn.taken[1], dn.taken[2] = dn.taken[2], maximum(view(flags, :, 3))
+    return nothing
 end
 
 # `count` more corrections of the active conditions, within the budget,
@@ -4498,6 +4509,7 @@ function settleahead!(st::BatchStepper, b::Int)
     awaitread(dn.reads[b])
     flags, k = dn.hostflags[b], statuscolumn(dn.launched[b])
     all(j -> flags[j, k] == NEWTONDONE, 1:st.N) || return false
+    notetaken!(dn, flags)
     for j in 1:st.N
         st.newtonwork.corrections[j] += flags[j, 3]
     end
@@ -4827,7 +4839,9 @@ function batchintegrate(sys::TransientSystem, problems, t0, tf, nsteps, initials
         recover), chunks, queueworkers(sys.backend, length(chunks)))
     stats = Vector{NamedTuple}(undef, length(problems))
     for (ch, s) in zip(chunks, each)
-        stats[ch] = s
+        for (c, j) in zip(ch, eachindex(s))
+            stats[c] = s[j]
+        end
     end
     checkendpoint(out.finalflux, out.finalrate, nsteps, Float64(tf))
     isnothing(reuse) || (reuse.factor = factors)
@@ -5141,7 +5155,7 @@ function responsewindows(sol::TransientBatchSolution, sys::TransientSystem, forw
     # `recovery!`)
     moves = [s.recoverystep for s in sol.conditionstats]
     recovery!(st.bf, rsys, true)
-    setstate!(st, view(cps.flux, :, 1, :), view(cps.rate, :, 1, :), nothing; fresh = true)
+    Base.invokelatest(setstate!, st, view(cps.flux, :, 1, :), view(cps.rate, :, 1, :), nothing; fresh = true)
     atstart = Ref(true)
     nl = 2length(sys.problem.lines)
     npre = st.npre
@@ -5166,7 +5180,7 @@ function responsewindows(sol::TransientBatchSolution, sys::TransientSystem, forw
             # conditions the setup moved, as the solve's first window does
             if c > 1 || !atstart[]
                 recovery!(st.bf, rsys, true, findall(s -> 0 < s < kstart, moves))
-                setstate!(st, view(cps.flux, :, c, :), view(cps.rate, :, c, :), lastdelta; fresh = c == 1)
+                Base.invokelatest(setstate!, st, view(cps.flux, :, c, :), view(cps.rate, :, c, :), lastdelta; fresh = c == 1)
             end
             atstart[] = false
             isnothing(st.rw) || (st.rw.z .= view(cps.states, :, c, :))

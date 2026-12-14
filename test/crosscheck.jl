@@ -203,7 +203,7 @@ end
 
     @testset "two attenuators, passive" begin
         Sa, Sb = attS(3.0), attS(6.0)
-        circuit = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)),
+        circuit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)),
             (:a, 1, 2, ScatteringParameters(Sa; nports = 2, zref = Z0)),
             (:b, 2, 3, ScatteringParameters(Sb; nports = 2, zref = Z0)),
             (:p2, 3, 0, Port(2; Z0 = Z0))])
@@ -231,7 +231,7 @@ end
         # port's vacuum through S
         lossy = CASES[findfirst(c -> c.name == "4WM JPA with loss", CASES)]
         R = 2.0e5
-        ported = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)),
+        ported = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)),
             (:cc, 1, 2, Capacitor(100e-15)),
             (:jj, 2, 0, JosephsonJunction(1000e-12)),
             (:cj, 2, 0, Capacitor(1000e-15)), (:p2, 2, 0, Port(2; Z0 = R))])
@@ -311,7 +311,7 @@ end
         Lj = 1.0e-9; Ls = 1.0e-13
         Ic = phi0/Lj
         eps = Ls*Ic/phi0
-        circuit = Circuit([(:p1, 1, 0, Port(1; Z0 = Z0)),
+        circuit = Circuit(Any[(:p1, 1, 0, Port(1; Z0 = Z0)),
             (:ls, 1, 0, Inductor(Ls)), (:jj, 1, 0, JosephsonJunction(Lj))])
         w = 2*pi*5.0e9
         for phip in (0.4, 1.2)

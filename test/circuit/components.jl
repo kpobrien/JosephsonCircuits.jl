@@ -2,6 +2,7 @@ using JosephsonCircuits
 using JosephsonCircuits: ComponentNotSupportedError, elaborate
 using LinearAlgebra
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 @testset verbose=true "component models" begin
 
@@ -303,12 +304,14 @@ using Test
                 file("z2.s1p", v2("Z", 25, ["100.0 0.0"])),
                 file("y2.s1p", v2("Y", 25, ["0.01 0.0"])),
                 file("z2db.s1p", replace(v2("Z", 25, ["40.0 0.0"]), "RI" => "DB")))
-            @test loaded((:x, 1, ScatteringParameters(path))) ≈ loaded((:x, 1, 0, Resistor(100.0))) atol = 1e-12
+            @test flatapprox(loaded((:x, 1, ScatteringParameters(path))),
+                loaded((:x, 1, 0, Resistor(100.0))); atol = 1e-12)
         end
         series(x) = hblinsolve([wt], Circuit([(:p1, 1, 0, Port(1)), (:x, 1, 2, x),
             (:p2, 2, 0, Port(2))]); keyedarrays = false).S
         yseries = file("y2.s2p", v2("Y", 50, ["0.01 0.0 -0.01 0.0 -0.01 0.0 0.01 0.0"]))
-        @test series(ScatteringParameters(yseries)) ≈ series(Resistor(100.0)) atol = 1e-12
+        @test flatapprox(series(ScatteringParameters(yseries)),
+            series(Resistor(100.0)); atol = 1e-12)
         # an open circuit written as an admittance reflects everything
         dopen = zeros(ComplexF64, 1, 1, 1)
         JosephsonCircuits.evaluatescattering!(dopen, ScatteringParameters(
@@ -346,17 +349,17 @@ using Test
             "[End]\n"
         version1(p, v) = "# GHz $(p) RI R 50\n" * join("$(f) " * join(("$(x) 0" for x in v), " ") * "\n" for f in (1.0, 2.0))
         twoport(text) = circuit(ports(2)..., (:x, 1, 2, ScatteringParameters(file("hybrid.ts", text))))
-        @test twoport(version2("H", [30, 1, -1, 1/120])) ≈ hseries atol = 1e-12
-        @test twoport(version2("G", [1/30, -1, 1, 120])) ≈ gseries atol = 1e-12
+        @test flatapprox(twoport(version2("H", [30, 1, -1, 1/120])), hseries; atol = 1e-12)
+        @test flatapprox(twoport(version2("G", [1/30, -1, 1, 120])), gseries; atol = 1e-12)
         h1 = version1("H", [30/50, -1, 1, 50/120])
         g1 = version1("G", [50/30, 1, -1, 120/50])
-        @test twoport(h1) ≈ hseries atol = 1e-12
-        @test twoport(g1) ≈ gseries atol = 1e-12
+        @test flatapprox(twoport(h1), hseries; atol = 1e-12)
+        @test flatapprox(twoport(g1), gseries; atol = 1e-12)
         zdb = "# GHz Z DB R 50\n" * join("$(f) $(20log10(2)) 0.0\n" for f in (1.0, 2.0))
         ydb = "# GHz Y DB R 50\n" * join("$(f) $(20log10(0.5)) 0.0\n" for f in (1.0, 2.0))
         for text in (zdb, ydb)
-            @test loaded((:x, 1, ScatteringParameters(file("db.s1p", text)))) ≈
-                loaded((:x, 1, 0, Resistor(100.0))) atol = 1e-12
+            @test flatapprox(loaded((:x, 1, ScatteringParameters(file("db.s1p", text)))),
+                loaded((:x, 1, 0, Resistor(100.0))); atol = 1e-12)
         end
         # mixed-mode data are converted to single-ended data (Touchstone
         # 2.0, Appendix A), and each file reproduces its circuit: a series
@@ -372,15 +375,15 @@ using Test
             "[Mixed-Mode Order] $(join(order, " "))\n[Network Data]\n" *
             join("$(f) " * join(("$(x) 0" for x in values), " ") * "\n" for f in (1.0, 2.0)) * "[End]\n"
         smixed = file("smixed.ts", mixed("S", ["D1,2", "C1,2"], "50 50", [0.2, 0, 0, 1]))
-        @test circuit(ports(2)..., (:x, 1, 2, ScatteringParameters(smixed))) ≈
-            circuit(ports(2)..., (:x, 1, 2, Resistor(150.0))) atol = 1e-12
+        @test flatapprox(circuit(ports(2)..., (:x, 1, 2, ScatteringParameters(smixed))),
+            circuit(ports(2)..., (:x, 1, 2, Resistor(150.0))); atol = 1e-12)
         ymixed = file("ymixed.ts", mixed("Y", ["D1,2", "S3", "C1,2"], "50 50 50",
             [1/150, 0, 0, 0, 1/75, 0, 0, 0, 0]))
-        @test circuit(ports(3)..., (:x, 1, 2, 3, ScatteringParameters(ymixed))) ≈
-            circuit(ports(3)..., (:x, 1, 2, Resistor(150.0)), (:y, 3, 0, Resistor(75.0))) atol = 1e-12
+        @test flatapprox(circuit(ports(3)..., (:x, 1, 2, 3, ScatteringParameters(ymixed))),
+            circuit(ports(3)..., (:x, 1, 2, Resistor(150.0)), (:y, 3, 0, Resistor(75.0))); atol = 1e-12)
         zmixed = file("zmixed.ts", mixed("Z", ["D2,1", "C2,1"], "50 50", [150, 45, 45, 37.5]))
-        @test circuit(ports(2)..., (:x, 1, 2, ScatteringParameters(zmixed))) ≈
-            circuit(ports(2)..., (:x, 1, 0, Resistor(30.0)), (:y, 2, 0, Resistor(120.0))) atol = 1e-12
+        @test flatapprox(circuit(ports(2)..., (:x, 1, 2, ScatteringParameters(zmixed))),
+            circuit(ports(2)..., (:x, 1, 0, Resistor(30.0)), (:y, 2, 0, Resistor(120.0))); atol = 1e-12)
         # values at the edge of double precision: a frequency whose angular
         # frequency overflows, and mixed-mode data whose single-ended
         # conversion overflows, are errors which name the file
@@ -422,7 +425,7 @@ using Test
         Tv = [0 0 -1 1 0; 0 0 0 0 1; 0.5 0.5 0 0 0; -1 1 0 0 0; 0 0 0.5 0.5 0]
         Ti = inv(transpose(Tv))
         Tw = Diagonal([1/sqrt(2), 1, sqrt(2), 1/sqrt(2), sqrt(2)]) * Tv
-        single = [complex(i + 2j, i*j - 3) for i in 1:5, j in 1:5]
+        single = [complex(i + 2.0j, i*j - 3.0) for i in 1:5, j in 1:5]
         for (p, mm) in (("s", Tw * single / Tw), ("y", Ti * single / Tv), ("z", Tv * single / Ti))
             N = reshape(mm, 5, 5, 1)
             JosephsonCircuits.mixedmodetosingleended!(N, p, order, [50.0, 50, 75, 75, 60], "data")

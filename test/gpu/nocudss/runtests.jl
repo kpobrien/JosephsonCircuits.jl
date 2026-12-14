@@ -47,7 +47,7 @@ isdefined(Main, :testchaincircuit) || include(joinpath(@__DIR__, "..", "..", "te
     d = dev(debugJacobian = true)
     plan = JC.PreconditionerPlan{typeof(d.Amatrixmodes),Nothing}(
         d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, d.Nmodes,
-        d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.leading)
+        d.Nbranches, d.Nfreq, d.modelayout, d.Amatrixmodes, nothing, d.paired)
     @test first(JC.resolveautomatic(d.sys, plan, CUDABackend())) isa JC.FullJacobian
     @test first(JC.resolveautomatic(d.sys, plan, CUDABackend(); budget = 0)) isa JC.Clusters
     @test_throws ArgumentError JC.ModeCouplingPreconditioner(d.sys,

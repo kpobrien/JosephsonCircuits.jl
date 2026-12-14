@@ -212,7 +212,7 @@ function algebraiccompletion(sys::TransientSystem, sol, n::Int, nn::Int, nz::Int
     p = sys.problem
     C, G, L = hostsparse(sys.C), hostsparse(sys.G), hostsparse(sys.L)
     cr = capacitiverange(p)
-    lined = isempty(p.lines) ? falses(n) : vec(sum(abs, hostsparse(sys.lineinjection); dims = 2)) .> 0
+    lined = isempty(p.lines) ? falses(n) : occupiedrows(hostsparse(sys.lineinjection))
     # the left null space of the capacitance, orthonormal columns
     zero = filter(i -> !lined[i], cr.zero)
     islands = filter(island -> !any(lined[island]), cr.islands)
@@ -275,7 +275,7 @@ end
 # that in a mode the steps resolve; `rescale` is the factor of the
 # directions the map is formed from a second time, no power of two, so
 # that its roundings are others than the first's.
-function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, nonlinear,
+function polemonodromy(method::Monodromy, psc::CompiledCircuit, p::TransientProblem, nonlinear,
         sys::HBPoleSystem, H::Int, factorization; chunk::Int = 16, devicechunk::Int = 1024,
         tracking::Float64 = 0.5, ruleorder::Int = orderof(LobattoIIIA()), points::Int = 12, rescale::Float64 = 3.0)
     omega, scale = sys.pumpfrequency, sys.scale
@@ -285,9 +285,6 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     # which each needs its own
     2H + 1 <= N || throw(ArgumentError(
         lazy"the profiles' $(2H + 1) harmonics, Nmodulationharmonics = ($(H),), need as many samples of the period, and Monodromy(steps = $(N)) takes $(N); give steps >= $(2H + 1) or fewer harmonics."))
-    # the transient of the operating point, its pumped blocks converting
-    # as harmonic balance and the polynomial take them, always on
-    p = alwayson(transientproblem(psc, circuitdefs; sources = isnothing(nonlinear) ? TransientSource[] : orbitsources(nonlinear)))
     # a step reads a line's accepted history only
     for line in p.lines
         line.delay >= T/N || throw(ArgumentError(
@@ -357,13 +354,16 @@ function polemonodromy(method::Monodromy, psc::CompiledCircuit, circuitdefs, non
     # other rate constraints.
     pivots = Ref((; piv = Int[], X = zeros(0, 0)))
     coupled = orthonormalcolumns(Matrix(transpose(couplingconstraints(p, p.L)[:, 1:nn])))
-    complete! = algebraiccompletion(rec.constraints, rec.sol, n, nn, nz)
+    # held untyped, one dynamic call a chunk, so that the closures over it
+    # are compiled once for a circuit with algebraic directions and without
+    complete! = Ref{Any}(algebraiccompletion(rec.constraints, rec.sol, n, nn, nz))
     function constrained!(W, rec)
         if size(coupled, 2) > 0
             X = view(W, 1:nn, :)
             X .-= coupled*(transpose(coupled)*X)
         end
-        return complete!(readpivots!(W, dynamic, pivots[]))
+        complete![](readpivots!(W, dynamic, pivots[]))
+        return W
     end
     # the tangent of the directions `W` along the record `rec`, its final
     # states stacked on the host, on the record's system, which each

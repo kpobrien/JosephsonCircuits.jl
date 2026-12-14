@@ -2569,18 +2569,20 @@ computecapability(device) = (c = CUDA.capability(device); "sm_$(c.major)$(c.mino
 # linearized sweep on the structured factors the sweep takes by default
 # (`linearizedfactorization`), and the transient's default method; the
 # sweep factorized by cuDSS (`factorization = CUDSSFactorization()`) is not
-# the default and compiles at its first call
+# the default and compiles at its first call. The line is long enough that
+# a reduction over its unknowns takes two passes, as a device's does, each
+# a kernel of its own
 function deviceworkload()
     JC = JosephsonCircuits
     net = Any[("P1", "1", "0", JC.Port(1; Z0 = 50.0))]
-    for i in 1:12
+    for i in 1:32
         a, b, r = string(i), string(i + 1), "r$(i)"
         push!(net, ("J$(i)", a, b, JC.JosephsonJunction(JC.IctoLj(3.4e-6))),
             ("Cj$(i)", a, b, JC.Capacitor(55e-15)), ("Cg$(i)", b, "0", JC.Capacitor(30e-15)),
             ("Cc$(i)", b, r, JC.Capacitor(15e-15)), ("Cr$(i)", r, "0", JC.Capacitor(2.8e-12)),
             ("Lr$(i)", r, "0", JC.Inductor(170e-12)))
     end
-    push!(net, ("P2", "13", "0", JC.Port(2; Z0 = 50.0)))
+    push!(net, ("P2", "33", "0", JC.Port(2; Z0 = 50.0)))
     sources = [(mode = (1, 0), port = 1, current = 1.1e-6), (mode = (0, 1), port = 1, current = 1.1e-6)]
     line = JC.Circuit(net)
     pump = JC.hbnlsolve((2pi*7.12e9, 2pi*6.4e9), (3, 2), sources, line; dc = true, odd = true,

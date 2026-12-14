@@ -291,6 +291,26 @@ function nonlinearkw(kw::NamedTuple)
         odd = get(kw, :fourwavemixing, true))
 end
 
+# --- comparisons of arrays ---------------------------------------------------
+
+# An array as a vector of its entries, for a comparison or a difference: a
+# broadcast over three or more dimensions takes Julia 1.11 seconds to compile
+# under checked bounds, for every number of dimensions anew.
+flat(x::AbstractArray) = vec(convert(Array, x))
+
+# `isapprox` of two arrays of the same size, and of the same keys where both
+# are keyed, through `flat`
+function flatapprox(a::AbstractArray, b::AbstractArray; kw...)
+    return size(a) == size(b) && isapprox(flat(a), flat(b); kw...)
+end
+function flatapprox(a::JosephsonCircuits.AxisKeys.KeyedArray, b::JosephsonCircuits.AxisKeys.KeyedArray; kw...)
+    return JosephsonCircuits.AxisKeys.axiskeys(a) == JosephsonCircuits.AxisKeys.axiskeys(b) &&
+        flatapprox(convert(Array, a), convert(Array, b); kw...)
+end
+
+# the difference of two arrays over `2h`
+centraldifference(up, down, h) = reshape((flat(up) .- flat(down))./(2h), size(up))
+
 # --- the structure of the real Jacobian -------------------------------------
 
 # The sparsity structure of the real Jacobian restricted to the mode

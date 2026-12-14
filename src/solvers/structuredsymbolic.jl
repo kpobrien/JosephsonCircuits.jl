@@ -1,7 +1,7 @@
 """
     symbolic(original, input, layout, m, f::StructuredFactorization;
-        roworder = 1:N, workers = 1, leading = f.leading, delayed = Int[],
-        hint = nothing, checkmoved = roworder != 1:N)
+        roworder = 1:N, workers = 1, delayed = Int[], hint = nothing,
+        checkmoved = roworder != 1:N)
 
 The elimination schedule of the node blocks `original` (row node, column
 node) => whether the block is diagonal in its modes, of the partition
@@ -16,17 +16,6 @@ elimination on the workers takes less time for ([`eliminationtime`](@ref));
 `:klu` takes KLU's order and
 `:linearfirst` the same with the nodes no nonlinear term couples first;
 a permutation is taken as it is.
-
-Except under a permutation, the blocks `leading` are eliminated first,
-in their own order, and the others in the order taken of the graph their
-elimination leaves ([`leadinggraph`](@ref)). These are the promoted
-currents of coupled inductors, matched to their own rows
-(`matchblocks`): their pivots are the inductance matrix, and
-their elimination leaves the node blocks of the nodal formulation, with
-the inverse inductances on their diagonals. The node blocks of a group of
-nodes which only coupled inductors tie to the rest of the circuit would
-otherwise be singular at zero frequency until the currents are
-eliminated, a pivot which no order of the nodes avoids.
 
 The blocks `delayed`, whose pivot blocks a factorization in the order
 without them met singular ([`delay!`](@ref)), are eliminated after all
@@ -44,18 +33,18 @@ pivots moves one too (`ownmoves`).
 """
 function symbolic(original, input::BlockPartition, layout::ModeBlocks, m,
         f::StructuredFactorization; roworder = collect(1:blockcount(input)),
-        workers::Integer = 1, leading = f.leading, delayed = Int[],
+        workers::Integer = 1, delayed = Int[],
         hint::Union{Nothing,Symbolic} = nothing,
         checkmoved::Bool = any(k -> roworder[k] != k, eachindex(roworder)))
     # the arguments in their concrete types, so that the analysis compiles
     # once a partition and a layout whatever its callers pass
     return symbolic(convert(Dict{Tuple{Int,Int},Bool}, original), input, layout, Int(m), f,
-        convert(Vector{Int}, roworder), Int(workers), convert(Vector{Int}, leading),
+        convert(Vector{Int}, roworder), Int(workers),
         convert(Vector{Int}, delayed), hint, checkmoved)
 end
 function symbolic(original::Dict{Tuple{Int,Int},Bool}, input::BlockPartition, layout::ModeBlocks,
         m::Int, f::StructuredFactorization, roworder::Vector{Int}, workers::Int,
-        leading::Vector{Int}, delayed::Vector{Int}, hint::Union{Nothing,Symbolic}, checkmoved::Bool)
+        delayed::Vector{Int}, hint::Union{Nothing,Symbolic}, checkmoved::Bool)
     order = f.order
     N = blockcount(input)
     n = sum(blockwidth(input, k) for k in 1:N)
@@ -73,32 +62,25 @@ function symbolic(original::Dict{Tuple{Int,Int},Bool}, input::BlockPartition, la
     graph = [sort!(collect(a)) for a in adj]
     order isa Vector || order in (:host, :klu, :linearfirst, :dissection) ||
         throw(ArgumentError("unknown ordering"))
-    all(k -> 1 <= k <= N && roworder[k] == k, leading) ||
-        throw(ArgumentError("leading blocks must be blocks matched to their own rows"))
-    # the blocks after the leading ones, and the graph of those their
-    # elimination leaves
     all(k -> 1 <= k <= N, delayed) && allunique(delayed) ||
         throw(ArgumentError("delayed blocks must be distinct blocks"))
-    lead = order isa Vector ? Int[] : leading
-    rest, reduced = leadinggraph(graph, lead)
     # the whole order first, the linear nodes ahead of the others under
     # `:linearfirst`, and the delayed blocks then moved out of it, wherever
     # they were, to its end
-    function ordered(sub)
-        tail = rest[sub]
+    function ordered(nodes)
         order === :linearfirst &&
-            (tail = vcat(filter(i -> linear[i], tail), filter(i -> !linear[i], tail)))
-        return delay(vcat(lead, tail), delayed)
+            (nodes = vcat(filter(i -> linear[i], nodes), filter(i -> !linear[i], nodes)))
+        return delay(nodes, delayed)
     end
-    base = order isa Vector ? delay(copy(order), delayed) : order === :dissection && length(rest) > 1 ?
-        ordered(something(JC.nodedissection(reduced), JC.klunodeorder(reduced))) :
-        ordered(JC.klunodeorder(reduced))
+    base = order isa Vector ? delay(copy(order), delayed) : order === :dissection && N > 1 ?
+        ordered(something(JC.nodedissection(graph), JC.klunodeorder(graph))) :
+        ordered(JC.klunodeorder(graph))
     isperm(base) && length(base) == N || throw(ArgumentError("invalid node permutation"))
     ndelayed = length(delayed)
     plan = eliminationplan(original, input, layout, m, f, roworder, base, workers;
         ndelayed, hint, checkmoved)
-    if order === :host && workers > 1 && length(rest) > 1
-        dissection = JC.nodedissection(reduced)
+    if order === :host && workers > 1 && N > 1
+        dissection = JC.nodedissection(graph)
         if !isnothing(dissection)
             other = eliminationplan(original, input, layout, m, f, roworder,
                 ordered(dissection), workers; ndelayed, hint, checkmoved)
@@ -114,47 +96,6 @@ end
 # their own order
 delay(base, delayed) = isempty(delayed) ? base :
     vcat(filter(k -> !(k in delayed), base), delayed)
-
-"""
-    leadinggraph(graph, lead)
-
-The blocks of the node graph `graph` other than `lead`, and their graph
-once the blocks `lead` are eliminated: each connected group of them joins
-the blocks it touches, the fill of its elimination.
-"""
-function leadinggraph(graph, lead)
-    N = length(graph)
-    isempty(lead) && return collect(1:N), graph
-    isleading = falses(N)
-    isleading[lead] .= true
-    adj = [Set{Int}(b for b in graph[a] if !isleading[b]) for a in 1:N]
-    seen = falses(N)
-    for s in lead
-        seen[s] && continue
-        seen[s] = true
-        stack = [s]
-        touched = Int[]
-        while !isempty(stack)
-            a = pop!(stack)
-            for b in graph[a]
-                if !isleading[b]
-                    push!(touched, b)
-                elseif !seen[b]
-                    seen[b] = true
-                    push!(stack, b)
-                end
-            end
-        end
-        unique!(touched)
-        for a in touched, b in touched
-            a != b && push!(adj[a], b)
-        end
-    end
-    rest = findall(!, isleading)
-    index = zeros(Int, N)
-    index[rest] = 1:length(rest)
-    return rest, [sort!([index[b] for b in adj[a]]) for a in rest]
-end
 
 # the schedule of the elimination in the node order `base`
 function eliminationplan(original::Dict{Tuple{Int,Int},Bool}, input::BlockPartition,
@@ -503,6 +444,14 @@ end
 function matrixplan(A::SparseMatrixCSC, f::StructuredFactorization; workers::Integer = 1,
         delay::Bool = false)
     input, layout = matrixpartition(A, f)
+    # the types of the partition and of the mode layout are known only here
+    # at run time: the analysis is made behind a barrier, compiled for
+    # those alone
+    return Base.inferencebarrier(partitionedplan)(A, input, layout, f, workers,
+        delay)::MatrixPlan
+end
+function partitionedplan(A::SparseMatrixCSC, input::BlockPartition, layout::ModeBlocks,
+        f::StructuredFactorization, workers, delay)
     delay || return matrixplan(A, input, layout, blockplan(A, input, layout, f; workers), f)
     p, F = searchedplan(A, input, layout, f; workers)
     @atomic p.searched.factors = F
@@ -520,11 +469,27 @@ end
 
 # The plan of the matrix `A` on the schedule `plan`, whose matching, where
 # `f` matches, read the values of `A`, equilibrated with `equilibrated`
-# (`MatchedPivots`): it judged every pivot block but those of the leading
-# blocks and of the blocks they touch, which keep their own rows.
+# (`MatchedPivots`): it judged every pivot block but those of the
+# paired blocks, whose rows it exchanges whatever their values.
 function matrixplan(A::SparseMatrixCSC, input::BlockPartition, layout::ModeBlocks,
         plan::Symbolic, f::StructuredFactorization; equilibrated::Bool = false)
     Index = max(length(plan.shapes), f.m*f.m) <= typemax(Int32) ? Int32 : Int
+    # behind a barrier, compiled for the one index type
+    mapping = Base.inferencebarrier(sparserefill)(Index, A, input, layout,
+        plan)::SparseRefill
+    fixed = falses(blockcount(input))
+    for (a, b) in f.paired
+        fixed[a] = fixed[b] = true
+    end
+    judged = BitVector(f.matching && !fixed[k] for k in plan.nodeorder)
+    MatrixPlan(plan, mapping, checksdirectsolves(f), MatchedPivots(judged, equilibrated), f,
+        SearchedFactors(nothing))
+end
+# the pattern of `A` with the slot of each stored entry in the schedule
+# `plan` and its place there, as `Index` integers, and the slots which the
+# entries do not fill
+function sparserefill(::Type{Index}, A::SparseMatrixCSC, input::BlockPartition,
+        layout::ModeBlocks, plan::Symbolic) where Index
     bs = Vector{Index}(undef, nnz(A))
     dst = Vector{Index}(undef, nnz(A))
     assigned = zeros(Int, length(plan.shapes))
@@ -534,17 +499,7 @@ function matrixplan(A::SparseMatrixCSC, input::BlockPartition, layout::ModeBlock
         assigned[slot] += 1
     end
     clear = findall(k -> assigned[k] < prod(plan.shapes[k]), eachindex(plan.shapes))
-    fixed = falses(blockcount(input))
-    if f.matching && !isempty(f.leading)
-        fixed[f.leading] .= true
-        for (a, b) in keys(blockpattern(A, input, layout))
-            a in f.leading && (fixed[b] = true)
-            b in f.leading && (fixed[a] = true)
-        end
-    end
-    judged = BitVector(f.matching && !fixed[k] for k in plan.nodeorder)
-    MatrixPlan(plan, SparseRefill(copy(A.colptr), copy(A.rowval), bs, dst, clear),
-        checksdirectsolves(f), MatchedPivots(judged, equilibrated), f, SearchedFactors(nothing))
+    return SparseRefill(copy(A.colptr), copy(A.rowval), bs, dst, clear)
 end
 
 """
@@ -644,30 +599,29 @@ end
 # where `f` asks, the blocks `delayed` eliminated last ([`symbolic`](@ref)).
 function blockplan(A::SparseMatrixCSC, input::BlockPartition, layout::ModeBlocks,
         f::StructuredFactorization; workers::Integer = 1, delayed = Int[], values = A)
-    original, roworder, leading, checkmoved = blockinputs(A, input, layout, f; values)
-    return symbolic(original, input, layout, f.m, f; roworder, workers, leading, delayed,
-        checkmoved)
+    original, roworder, checkmoved = blockinputs(A, input, layout, f; values)
+    return symbolic(original, input, layout, f.m, f; roworder, workers, delayed, checkmoved)
 end
 # The inputs of the schedule `blockplan` makes: the node blocks `A` stores,
 # each diagonal in its modes or not, their row matching by the values
-# `values`, of `A`'s pattern, and the leading blocks, which a plan with
-# blocks delayed takes again with no matrix values read.
+# `values`, of `A`'s pattern, which a plan with blocks delayed takes again
+# with no matrix values read.
 function blockinputs(A::SparseMatrixCSC, input::BlockPartition, layout::ModeBlocks,
         f::StructuredFactorization; values::Union{SparseMatrixCSC,EquilibratedMatrix} = A)
     original = blockpattern(A, input, layout)
-    leading, coupled = leadingblocks(A, input, original, f)
+    coupled = coupledblocks(A, input, original, f)
     # the matching by the blocks' own pivots, made once if asked for
     own = Ref{Vector{Int}}()
     rematch() = isassigned(own) ? own[] :
-        (own[] = matchblocks(values, original, input, layout; leading); own[])
-    roworder = f.matching ? matchblocks(values, original, input, layout; leading, coupled) :
+        (own[] = matchblocks(values, original, input, layout; f.paired); own[])
+    roworder = f.matching ? matchblocks(values, original, input, layout; f.paired, coupled) :
         collect(1:blockcount(input))
     entry(a, b) = SparseBlockEntries(values, blockstart(input, a) - 1,
         blockstart(input, b) - 1)(1, 1)
-    order(ro) = symbolic(original, input, layout, f.m, f; roworder = ro, leading).nodeorder
+    order(ro) = symbolic(original, input, layout, f.m, f; roworder = ro).nodeorder
     roworder = coupledmoves(entry, roworder, rematch, order, original, coupled, eltype(values))
     checkmoved = ownmoves(rematch, roworder, coupled)
-    return original, roworder, leading, checkmoved
+    return original, roworder, checkmoved
 end
 # The node blocks the pattern of `A` stores, `true` for one diagonal in its
 # modes. A column's entries of one block are consecutive, so each is looked
@@ -706,15 +660,14 @@ function blockpattern(A::SparseMatrixCSC, input::BlockPartition, layout::ModeBlo
     storeblocks!(original, appeared, seen, diagonalrun, b)
     return original
 end
-# the leading blocks of `f` the first entries of `A` admit, in its
-# precision, and the pivots of those they do not (`coupledblocks`)
-function leadingblocks(A::SparseMatrixCSC, input::BlockPartition, original,
+# the pivots of the current blocks of `f` in their groups by the first
+# entries of `A`; none under a given order
+function coupledblocks(A::SparseMatrixCSC, input::BlockPartition, original,
         f::StructuredFactorization)
     entry(a, b) = SparseBlockEntries(A, blockstart(input, a) - 1,
         blockstart(input, b) - 1)(1, 1)
-    f.order isa Vector && return Int[], Dict{Int,Float64}()
-    return admitleading(entry, f.leading, original, eltype(A)),
-        coupledblocks(entry, f.leading, original, eltype(A); f.currents)
+    f.order isa Vector && return Dict{Int,Float64}()
+    return coupledblocks(entry, f.currents, original)
 end
 
 # `f(p, slot, d)` for each stored entry `p` of `A`: the slot of its block in
@@ -802,13 +755,15 @@ end
 
 # The widest blocks the fixed order kernels take, of the width in the
 # factors' type where a block is factorized, updated or solved
-# (`withkernels`); wider blocks, and the blocks of a partition of several
-# widths, take the small dense kernels' work or BLAS and LAPACK.
-const FIXEDWIDTH = 8
-# the order the small dense kernels' work is sized for: the widest block,
-# zero where the fixed order kernels take every block
-smallwidth(plan::Symbolic) = plan.partition isa UniformPartition &&
-    plan.m <= FIXEDWIDTH ? 0 :
+# (`withkernels`). The small dense kernels are the faster for wider blocks,
+# and they, or BLAS and LAPACK, take those and the blocks of a partition of
+# several widths.
+fixedwidth(::Type{<:Real}) = 6
+fixedwidth(::Type{<:Complex}) = 7
+# the order the small dense kernels' work of element type `T` is sized for:
+# the widest block, zero where the fixed order kernels take every block
+smallwidth(plan::Symbolic, ::Type{T}) where T = plan.partition isa UniformPartition &&
+    plan.m <= fixedwidth(T) ? 0 :
     maximum(k -> blockwidth(plan.partition, k), 1:length(plan.steps); init = 0)
 
 function workspace(plan::Symbolic, source, ::Type{T};
@@ -818,10 +773,10 @@ function workspace(plan::Symbolic, source, ::Type{T};
     N = length(plan.steps)
     # scalar factors are held apart from blocks; the order of the dense
     # kernels is in the factors' type (see `Factors`)
-    S = plan.partition isa UniformPartition && m <= FIXEDWIDTH ? m : 0
+    S = plan.partition isa UniformPartition && m <= fixedwidth(T) ? m : 0
     scalars = m == 1 ? zeros(T, length(plan.shapes)) : T[]
     # each worker's work of the small dense kernels
-    small = [SmallKernelWork(T, smallwidth(plan)) for _ in 1:max(plan.workers, 1)]
+    small = [SmallKernelWork(T, smallwidth(plan, T)) for _ in 1:max(plan.workers, 1)]
     Factors{T,S,typeof(plan),typeof(small)}(plan, source, blocks, scalars,
         [zeros(LinearAlgebra.BlasInt, blockwidth(plan.partition, k)) for k in 1:N],
         zeros(T, inverseshape(plan.partition)), zeros(plan.n), zeros(plan.n),

@@ -3,6 +3,7 @@ using LinearAlgebra
 using Random
 using SparseArrays
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # Direct current through resistors. The harmonic balance state is periodic
 # node flux, so a voltage is its time derivative and vanishes at zero
@@ -468,6 +469,9 @@ seriesblock(Z) = ScatteringParameters(
         @test_throws "inductor l1 has the complex inductance" dcsolve(tank(lossy,
             (:l2, 2, 0, Inductor(L0)), (:c2, 2, 0, Capacitor(1e-12)),
             (:k, :l1, :l2, MutualInductor(0.3))), probe)
+        @test_throws "mutual inductor k has the complex coupling" dcsolve(tank(L0,
+            (:l2, 2, 0, Inductor(L0)), (:c2, 2, 0, Capacitor(1e-12)),
+            (:k, :l1, :l2, MutualInductor(0.3 + 0.1im))), probe)
         sol = dcsolve(tank(FrequencyDependent(w -> iszero(w) ? L0 : lossy)), probe)
         @test sol.solverinfo.converged
         @test JosephsonCircuits.phi0*sol.nodeflux[1] ≈ L0*Idc rtol=1e-9
@@ -1082,15 +1086,15 @@ seriesblock(Z) = ScatteringParameters(
             sensitivityoperatingpoint = true, sensitivitymode = :reverse)
         dSf = Array(fw.linearized.Ssensitivity)
         dSr = Array(rv.linearized.Ssensitivity)
-        @test maximum(abs, dSf .- dSr) < 1e-12*maximum(abs, dSr)
+        @test maximum(abs, flat(dSf) .- flat(dSr)) < 1e-12*maximum(abs, dSr)
 
         # and both are the derivative of the whole analysis, against a
         # central difference of a re-solve in the same relative parameter
         h = 1e-5
         Sp = Array(go(R2*(1+h)).linearized.S)
         Sm = Array(go(R2*(1-h)).linearized.S)
-        fd = (Sp .- Sm)./(2h)
-        @test isapprox(dSr[:,:,1,:], fd; rtol = 1e-6,
+        fd = centraldifference(Sp, Sm, h)
+        @test flatapprox(dSr[:,:,1,:], fd; rtol = 1e-6,
             atol = 1e-8*maximum(abs, fd))
     end
 

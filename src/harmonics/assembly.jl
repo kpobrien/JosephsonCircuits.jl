@@ -653,14 +653,9 @@ function lineargather(::Type{Ti}, colptr, rowval, invLnm::SparseMatrixCSC,
     d = x -> tobackend(backend, x)
     drow, dcol, dpart = d(row), d(col), d(part)
     pos = KernelAbstractions.allocate(backend, Ti, n)
-    if backend isa CPU
-        hostitems!(storedpositionitem!, n, pos, colptr, rowval, drow, dcol,
-            dpart, lptr, transposed)
-    elseif n > 0
-        storedpositionkernel!(backend, 64)(pos, colptr, rowval, drow, dcol,
-            dpart, lptr, transposed; ndrange = n)
-        KernelAbstractions.synchronize(backend)
-    end
+    foreachitem!(storedpositionitem!, storedpositionkernel!, backend, n, pos,
+        colptr, rowval, drow, dcol, dpart, lptr, transposed)
+    backend isa CPU || KernelAbstractions.synchronize(backend)
     # the values are the gather's own copies, which a refresh overwrites,
     # held as complex and the frequencies as real doubles whatever the
     # matrices hold, so that a gather has one type whichever of its
@@ -746,13 +741,8 @@ function gatherlinear!(lin, g::LinearTermGather, backend)
     args = (g.pos, g.row, g.col, g.part, x.lcolptr, x.lrowval, x.lnzval,
         x.gcolptr, x.growval, x.gnzval, x.wm, x.ccolptr, x.crowval, x.cnzval,
         x.wm2)
-    n = length(g.pos)
-    if backend isa CPU
-        hostitems!(linearitem!, n, lin, args...)
-    elseif n > 0
-        linearkernel!(backend, 64)(lin, args...; ndrange = n)
-        KernelAbstractions.synchronize(backend)
-    end
+    foreachitem!(linearitem!, linearkernel!, backend, length(g.pos), lin, args...)
+    backend isa CPU || KernelAbstractions.synchronize(backend)
     return lin
 end
 

@@ -153,7 +153,7 @@ function modenorms!(w, zz, slot, backend)
             w[slot[i]] += abs2(zz[i])
         end
     else
-        modenormkernel!(backend, 256)(w, zz, slot; ndrange = length(zz))
+        launch(modenormkernel!(backend, 256), w, zz, slot; ndrange = length(zz))
         KernelAbstractions.synchronize(backend)
     end
     return w
@@ -257,7 +257,8 @@ function spectralclusters(W::AbstractMatrix)
         k = hi
     end
     roots = clustersafter(k)
-    ids = Dict(x => m for (m, x) in enumerate(unique(roots)))
+    names = unique(roots)::Vector{Int}
+    ids = Dict{Int,Int}(zip(names, eachindex(names)))
     return [ids[x] for x in roots], r0, r, [(p[2], p[3]) for p in pairs[1:k]]
 end
 
@@ -302,7 +303,9 @@ function perronbound(W::AbstractMatrix, nzs, roots; rtol = 1e-6,
         upper = min(upper, hi)
         (upper < 1 || upper - lo <= rtol*upper || fell <= rtol*upper) && break
         v .+= u
-        v ./= maximum(v)
+        # held above zero, where an uncoupled mode's entry would go by
+        # underflow and its ratio be no number
+        v .= max.(v ./ maximum(v), floatmin(Float64))
     end
     return upper
 end
@@ -315,10 +318,9 @@ rebuilds its pattern, its assembly plan and its values for a new coupling
 set ([`buildcoupling`](@ref)) and sizes the factors a coupling set would
 take ([`couplingsize`](@ref)): the Jacobian index matrices, the incidence
 matrix, the counts, the mode layout, the mode offsets, the requested
-precision and the node blocks of the promoted currents of coupled
-inductors which a structured factorization eliminates first
-([`leadingcurrents`](@ref)). Everything with a value in it is read from the system at the
-time of the rebuild, so a system rebound to new values is what a rebuild
+precision and the nodes and promoted currents whose rows a structured
+factorization exchanges ([`pairedcurrents`](@ref)). Everything with a value
+in it is read from the system at the time of the rebuild, so a system rebound to new values is what a rebuild
 sees. The preconditioner holds it in a field of abstract type; the two
 parameters, the mode offsets (whose tuple length is the tone count) and
 the precision, are what a rebuild dispatches on. The index matrices, held
@@ -340,9 +342,9 @@ struct PreconditionerPlan{A,P<:Union{Nothing,Type{<:AbstractFloat}}}
     # the floating point type of the factorization, `nothing` for the
     # system's own
     precision::P
-    # the node blocks of the promoted currents of coupled inductors which
-    # a structured factorization eliminates first
-    leading::Vector{Int}
+    # the nodes and promoted currents whose rows a structured factorization
+    # exchanges
+    paired::Vector{Tuple{Int,Int}}
 end
 
 # the plan's precision parameter: the type of a requested precision (so a
@@ -367,7 +369,7 @@ withprecision(plan::PreconditionerPlan, ::Type{T}) where {T<:AbstractFloat} =
     PreconditionerPlan{typeof(plan.Amatrixmodes), Type{T}}(
         plan.Amatrixindices, plan.Amatrixconjindices, plan.Rbnm, plan.Nmodes,
         plan.Nbranches, plan.Nfreq, plan.layout, plan.Amatrixmodes, T,
-        plan.leading)
+        plan.paired)
 
 """
     buildcoupling(plan::PreconditionerPlan, S::AbstractModeCoupling, sys,
@@ -406,7 +408,9 @@ Base.@nospecializeinfer function restrictedcoupling(::Type{Tv},
     Amc = restrictmodecoupling(Amatrixconjindices, keep)
     transposed = !(backend isa CPU)
 
-    P = realjacobianstructure(Ami, Amc, sys.Ljb, Rbnm, Nmodes,
+    # the precision and the index maps are not inferred here: the plans are
+    # built behind barriers, on their own types
+    P = Base.invokelatest(realjacobianstructure, Ami, Amc, sys.Ljb, Rbnm, Nmodes,
         Nbranches, sys.invLnm, sys.Gnm, sys.Cnm, layout, Tv;
         transposed = transposed, backend = backend)
 
@@ -416,7 +420,7 @@ Base.@nospecializeinfer function restrictedcoupling(::Type{Tv},
     # one the assembly would have scattered
     junctions = junctionstructure(Tv, Ami, Amc, sys.Ljb, sys.Lscale, Rbnm,
         Nmodes, Nbranches, Nfreq, backend)
-    dp = planstructurerealjacobian(P, Tv, junctions, sys.invLnm, sys.Gnm,
+    dp = Base.invokelatest(planstructurerealjacobian, P, Tv, junctions, sys.invLnm, sys.Gnm,
         sys.Cnm, sys.wmodesm, sys.wmodes2m, layout, backend;
         transposed = transposed)
     # on a host the assembly writes into the matrix which is factorized; on
@@ -468,7 +472,7 @@ function couplingsize(plan::PreconditionerPlan, S::AbstractModeCoupling,
         bound > room && return bound, nothing, false
         Ami = restrictmodecoupling(Amatrixindices, mask)
         Amc = restrictmodecoupling(Amatrixconjindices, mask)
-        P = realjacobianstructure(Ami, Amc, sys.Ljb, Rbnm, Nmodes,
+        P = Base.invokelatest(realjacobianstructure, Ami, Amc, sys.Ljb, Rbnm, Nmodes,
             Nbranches, sys.invLnm, sys.Gnm, sys.Cnm, layout, Tv)
         ordering = fillordering(KLUFactorization(), P;
             blocksize = noderows(layout))
@@ -678,6 +682,9 @@ mutable struct ModeCouplingPreconditioner <: AbstractPreconditioner
     recovered::Bool
     growthstopped::Bool
     shift::Float64
+    # the fields in their order and of their types, unspecialized: the
+    # constructor is compiled once, not once per system
+    ModeCouplingPreconditioner(@nospecialize(fields...)) = new(fields...)
 end
 
 """
@@ -686,7 +693,7 @@ end
         Nbranches::Integer, Nfreq::Integer, layout::ModeLayout;
         spec::AbstractModeCoupling = BlockDiagonal(), precision = nothing,
         Amatrixmodes = nothing, reserve = 0, fallback = nothing,
-        leading = Int[])
+        paired = Tuple{Int,Int}[])
 
 Build a [`ModeCouplingPreconditioner`](@ref) of the system `sys`, whose
 junctions and linear terms its assembly reads, from the structure of its
@@ -711,9 +718,9 @@ here or first factorized ([`updatepreconditioner!`](@ref)). On a device
 the clusters factorize with cuDSS, and without CUDSS.jl loaded they, and
 any coupling set which would factorize with cuDSS, throw an
 `ArgumentError` naming the choices left; `fallback` is why an automatic
-choice fell back to them, which the error states. `leading` are the node
-blocks of the promoted currents of coupled inductors which a structured
-factorization eliminates first ([`leadingcurrents`](@ref)).
+choice fell back to them, which the error states. `paired` names the
+nodes and promoted currents whose rows a structured factorization
+exchanges ([`pairedcurrents`](@ref)).
 """
 function ModeCouplingPreconditioner(@nospecialize(sys), Amatrixindices::AbstractMatrix,
     Amatrixconjindices::AbstractMatrix, Rbnm::SparseMatrixCSC, Nmodes::Integer,
@@ -722,7 +729,7 @@ function ModeCouplingPreconditioner(@nospecialize(sys), Amatrixindices::Abstract
     precision::Union{Nothing,Type{<:AbstractFloat}} = nothing,
     Amatrixmodes = nothing, reserve::Integer = 0,
     fallback::Union{Nothing,AbstractString} = nothing,
-    leading::Vector{Int} = Int[])
+    paired::Vector{Tuple{Int,Int}} = Tuple{Int,Int}[])
 
     # built once per solve, so the system, which only the calls below and
     # the rebuilds read, is not specialized on
@@ -738,7 +745,7 @@ function ModeCouplingPreconditioner(@nospecialize(sys), Amatrixindices::Abstract
         # the structure, which the clusters a fallback takes are built from
         structure = PreconditionerPlan{typeof(Amatrixmodes),Nothing}(Amatrixindices,
             Amatrixconjindices, Rbnm, Int(Nmodes), Int(Nbranches),
-            Int(Nfreq), layout, Amatrixmodes, nothing, leading)
+            Int(Nfreq), layout, Amatrixmodes, nothing, paired)
         try
             spec, prepared = resolveautomatic(sys, structure, backend;
                 budget = automaticbudget(backend, reserve))
@@ -755,7 +762,7 @@ function ModeCouplingPreconditioner(@nospecialize(sys), Amatrixindices::Abstract
     checkdevicecudss(backend, spec, factorization; fallback)
     isnothing(prepared) &&
         (factorization = factorizationlayout(factorization, layout; backend,
-            preconditioner = true, leading))
+            preconditioner = true, paired))
     # `Clusters` starts from the block diagonal (an empty mask) and grows
     # it by probing; the probe solves with its own block diagonal, sparse
     # whatever the base factorization is
@@ -799,7 +806,7 @@ function ModeCouplingPreconditioner(@nospecialize(sys), Amatrixindices::Abstract
     # the system at the time
     plan = PreconditionerPlan{typeof(Amatrixmodes), planprecision(precision)}(
         Amatrixindices, Amatrixconjindices, Rbnm, Int(Nmodes), Int(Nbranches),
-        Int(Nfreq), layout, Amatrixmodes, precision, leading)
+        Int(Nfreq), layout, Amatrixmodes, precision, paired)
     P, dp, nzval = if attempt
         try
             injectallocationfailure(:build)
@@ -885,7 +892,7 @@ function clustersfallback(sys, plan::PreconditionerPlan, requested)
         plan.Amatrixconjindices, plan.Rbnm, plan.Nmodes, plan.Nbranches,
         plan.Nfreq, plan.layout; spec = Clusters(), precision = requested,
         Amatrixmodes = plan.Amatrixmodes, fallback = OUTOFMEMORYFULLJACOBIAN,
-        leading = plan.leading)
+        paired = plan.paired)
     pc.memoryfallback = true
     return pc
 end
@@ -1064,7 +1071,7 @@ function resolveautomatic(sys, plan::PreconditionerPlan, backend;
     (; Rbnm, Nmodes, Nbranches, layout, Amatrixmodes) = plan
     ntones = isnothing(Amatrixmodes) ? 1 : length(first(Amatrixmodes))
     f = factorizationlayout(StructuredFactorization(precision = Float32),
-        layout; backend, preconditioner = true, leading = plan.leading)
+        layout; backend, preconditioner = true, paired = plan.paired)
     backend isa CPU && ntones == 1 && return FullJacobian(f), nothing
     bytes, prepared = sizedcoupling(plan, FullJacobian(f), sys, f; budget)
     bytes <= budget && return FullJacobian(f), prepared
@@ -1354,7 +1361,7 @@ function growcoupling!(pc::ModeCouplingPreconditioner, S::AbstractModeCoupling,
     chosen = something(S.factorization, factorization)
     factorization = chosen === pc.factorization && plan.layout === pc.plan.layout ?
         chosen : factorizationlayout(chosen, plan.layout; backend,
-            preconditioner = true, leading = plan.leading)
+            preconditioner = true, paired = plan.paired)
     # cuDSS allocates outside CUDA.jl's memory pool, whose cache the free
     # memory counts (`freememory`) because the pool's own allocations take
     # it first: on a device the cache is given back before a cuDSS
@@ -1454,7 +1461,7 @@ function updatepreconditioner!(pc::ModeCouplingPreconditioner,
         if pr.probes == 0 || pr.reprobe
             pr.reprobe = false
             probecouplings!(pr, pc.sys, pc.plan.Nmodes)
-            taken = last(spectralclusters(pr.W))
+            taken = last(Base.invokelatest(spectralclusters, pr.W))
             # the couplings taken accumulate across probes and the clusters
             # are their components: monotone, and two probes which agree on
             # the families keep them apart
@@ -1531,9 +1538,9 @@ growthrecoverable(f) = false
 shiftfactors!(F, shift, sys) = false
 factorshift(F) = 0.0
 # the growth screen's peak of the factors `F`, the largest entry of their
-# last factorization, `nothing` for factors which keep none; the host's
-# structured factors have their own method, which infers
-growthpeak(F) = hasproperty(F, :peak) ? Float64(F.peak) : nothing
+# last factorization, `nothing` for factors which keep none: the structured
+# factors have their own methods
+growthpeak(F) = nothing
 
 """
     growthrecovery!(pc; growth, shift)

@@ -595,7 +595,7 @@ function adddirectterm!(outs, dt::DirectTerm, sol, problems, k::Int)
     if !(dt.backend isa CPU)
         copyto!(dt.dev, dt.I)
         cvi, cdi, cvo, cdo = dt.coefficients
-        directtermkernel!(dt.backend, 64)(outs[2], outs[3], dt.devports, cvi, cdi, cvo, cdo,
+        launch(directtermkernel!(dt.backend, 64), outs[2], outs[3], dt.devports, cvi, cdi, cvo, cdo,
             view(sol.voltage, :, k, :), dt.dev, ndir; ndrange = (ndir, N))
         return nothing
     end
@@ -643,7 +643,7 @@ function adddirectsensitivity!(S, cp::ComponentPerturbation, sys::TransientSyste
     dcv, dcd = Array.(directcoefficients(sys, quantity))
     np, nt = size(weights, 1), size(weights, 2)
     N, nobj = length(problems), (ndims(weights) == 3 ? size(weights, 3) : 1)
-    w = reshape(Float64.(collect(weights)), np, nt, nobj)
+    w = reshape(hostvalues(weights), np, nt, nobj)
     if !(sys.backend isa CPU)
         I = zeros(np, nt, N)
         for k in 1:nt
@@ -651,11 +651,11 @@ function adddirectsensitivity!(S, cp::ComponentPerturbation, sys::TransientSyste
         end
         b = sys.backend
         Sd = tobackend(b, S)
-        directsensitivitykernel!(b, 64)(Sd, tobackend(b, Int32.(cp.ports)), tobackend(b, dcv), tobackend(b, dcd),
+        launch(directsensitivitykernel!(b, 64), Sd, tobackend(b, Int32.(cp.ports)), tobackend(b, dcv), tobackend(b, dcd),
             tobackend(b, w), reshape(sol.voltage, np, nt, N), tobackend(b, I); ndrange = size(S))
         return copyto!(S, Sd)
     end
-    V = reshape(Array(sol.voltage), np, nt, N)
+    V = reshape(hostvalues(sol.voltage), np, nt, N)
     I = zeros(np, N)
     for k in 1:nt
         portdrivecurrents!(I, problems, sol.times[k])

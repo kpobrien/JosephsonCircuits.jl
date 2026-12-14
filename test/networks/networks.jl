@@ -2,6 +2,7 @@ using JosephsonCircuits
 using LinearAlgebra
 using Test
 import StaticArrays
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 @testset verbose=true "networks" begin
 
@@ -365,8 +366,8 @@ import StaticArrays
         Cm = 9.320861870486729e-12
         Ls = 4.167618545349866e-7
         Lm = 2.330215467621682e-8
-        C = JosephsonCircuits.LinearAlgebra.Symmetric([Cg -Cm;-Cm Cg])
-        L = JosephsonCircuits.LinearAlgebra.Symmetric([Ls Lm;Lm Ls])
+        C = [Cg -Cm;-Cm Cg]
+        L = [Ls Lm;Lm Ls]
         b = JosephsonCircuits.ZC_basis_coupled_tlines(L,C)
         ZC = b.ZC
         TI = b.TI
@@ -394,7 +395,7 @@ import StaticArrays
         L, C = JosephsonCircuits.even_odd_to_maxwell(Zeven, Zodd, neven, nodd)
         A1 = JosephsonCircuits.A_coupled_tlines(L,C,l,omega)
         A2 = stack(JosephsonCircuits.ABCD_coupled_tline.(Zeven,Zodd,neven*omega/c*l,nodd*omega/c*l))
-        @test isapprox(A1,A2)
+        @test flatapprox(A1,A2)
 
         # lines in a homogeneous dielectric, L*C = I/v^2, whose modes share
         # one velocity: three striplines, each coupled to its neighbors,
@@ -404,7 +405,7 @@ import StaticArrays
         C3 = [2.0 -0.5 0.0; -0.5 2.0 -0.5; 0.0 -0.5 2.0]*1e-10
         L3 = inv(C3)/v^2
         Z = v*L3
-        @test isapprox(JosephsonCircuits.A_coupled_tlines(L3, C3, l, omega),
+        @test flatapprox(JosephsonCircuits.A_coupled_tlines(L3, C3, l, omega),
             stack([cos(b)*I im*sin(b)*Z; im*sin(b)*inv(Z) cos(b)*I]
                 for b in omega*l/v))
 
@@ -412,7 +413,7 @@ import StaticArrays
         # C3*(1 - 0.01im), which slows and attenuates every mode alike,
         # b = omega*sqrt(1 - 0.01im)/v and Z = v*L3/sqrt(1 - 0.01im)
         loss = sqrt(1 - 0.01im)
-        @test isapprox(JosephsonCircuits.A_coupled_tlines(L3, C3*loss^2, l, omega),
+        @test flatapprox(JosephsonCircuits.A_coupled_tlines(L3, C3*loss^2, l, omega),
             stack([cos(b)*I im*sin(b)*Z/loss; im*sin(b)*inv(Z/loss) cos(b)*I]
                 for b in omega*l*loss/v))
 

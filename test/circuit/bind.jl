@@ -2,6 +2,7 @@ using JosephsonCircuits
 using LinearAlgebra
 using SparseArrays
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 # a function barrier for allocation measurement: a closure defined inside a
 # testset captures test locals, and boxing those is counted as the kernel's
@@ -127,15 +128,18 @@ end
         vvn = JC.componentvaluestonumber(cc.componentvalues, Dict{Any,Any}())
         pC = JC.nodalstampplan(cc, cc.capacitors, cc.Nnodes)
         pG = JC.nodalstampplan(cc, cc.resistors, cc.Nnodes; invert = true)
+        function assembled(T, plan, values, Nmodes = 1)
+            A = JC.SparseMatrixCSC(plan.n, plan.n, plan.colptr, plan.rowval, Vector{T}(undef, length(plan.rowval)))
+            JC.assemblenodal!(A.nzval, Vector{Bool}(undef, length(plan.rowval)), plan, values)
+            return JC.diagrepeat(A, Nmodes)
+        end
         same(A, B) = A.colptr == B.colptr && A.rowval == B.rowval &&
             A.nzval == B.nzval
         for Nmodes in (1, 4, 8)
             Cref = coordinatenodal(cc, vvn, cc.capacitors, identity, Nmodes)
             Gref = coordinatenodal(cc, vvn, cc.resistors, inv, Nmodes)
-            @test same(JC.assemblenodal(eltype(Cref), pC, b.capacitors,
-                Nmodes), Cref)
-            @test same(JC.assemblenodal(eltype(Gref), pG, b.resistors,
-                Nmodes), Gref)
+            @test same(assembled(eltype(Cref), pC, b.capacitors, Nmodes), Cref)
+            @test same(assembled(eltype(Gref), pG, b.resistors, Nmodes), Gref)
         end
 
         # values written as integers assemble in the floating point storage
@@ -167,7 +171,7 @@ end
         nz = Vector{ComplexF64}(undef, length(pC.rowval))
         sn = Vector{Bool}(undef, length(pC.rowval))
         JC.assemblenodal!(nz, sn, pC, b2.capacitors)
-        @test nz == JC.assemblenodal(ComplexF64, pC, b2.capacitors, 1).nzval
+        @test nz == assembled(ComplexF64, pC, b2.capacitors).nzval
         # a refill allocates nothing, and still nothing on a circuit an
         # order of magnitude larger: the count is asserted to be zero at
         # each size rather than compared against a figure, which would move
@@ -386,7 +390,7 @@ end
             (:k, :l1, :l2, MutualInductor(K)); extra])
         tee = Circuit([ports; (:la, 1, 3, Inductor(L1 - M)); (:lb, 2, 3, Inductor(L2 - M));
             (:lm, 3, 0, Inductor(M)); extra])
-        @test hblinsolve(w, coupled).S ≈ hblinsolve(w, tee).S rtol = 1e-12
+        @test flatapprox(hblinsolve(w, coupled).S, hblinsolve(w, tee).S; rtol = 1e-12)
     end
     # E3: a loss of 1e-15 on the positive inductor makes the product
     # complex; the mutual inductance stays on the branch of the lossless
@@ -399,7 +403,8 @@ end
         (:k, :l1, :l2, MutualInductor(K))])
     tee = Circuit([ports; (:la, 1, 3, Inductor(L1 - Mc)); (:lb, 2, 3, Inductor(L2c - Mc));
         (:lm, 3, 0, Inductor(Mc))])
-    @test hblinsolve(w, coupled; onlyS...).S ≈ hblinsolve(w, tee; onlyS...).S rtol = 1e-9
+    @test flatapprox(hblinsolve(w, coupled; onlyS...).S,
+        hblinsolve(w, tee; onlyS...).S; rtol = 1e-9)
     # an inductance with no real part has no branch to take the root on
     @test_throws ArgumentError JosephsonCircuits.mutualinductance(K, L1, 1e-9im)
 end

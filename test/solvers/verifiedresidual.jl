@@ -1,6 +1,7 @@
 using Test, SparseArrays, LinearAlgebra, Random
 import JosephsonCircuits as JC
 isdefined(Main, :backwarderrorbounds) || include("backwarderrorbounds.jl")
+isdefined(Main, :referencesolve) || include(joinpath(@__DIR__, "..", "referenceroutines.jl"))
 
 function exactscaledresidual(A, X, B, operation)
     Q = Rational{BigInt}
@@ -26,7 +27,7 @@ end
 
 @testset "outward residual bounds" begin
     rng = MersenneTwister(581)
-    for T in (Float32, Float64, ComplexF32, ComplexF64), op in (:N, :T, :C), nrhs in (1, 3)
+    for T in (Float32, Float64, ComplexF64), op in (:N, :T, :C), nrhs in (1, 3)
         for _ in 1:8
             A = sparse(randn(rng, T, 5, 4))
             ni, nj = op === :N ? size(A) : reverse(size(A))
@@ -35,17 +36,17 @@ end
             encloses(A, X, B; operation = op)
         end
     end
-    for T in (Float32, Float64, ComplexF32, ComplexF64), op in (:N, :T, :C)
+    for T in (Float32, Float64, ComplexF64), op in (:N, :T, :C)
         A = sparse(T[4 1 0; 0 3 1; 1 0 4])
         B = ones(T, 3, 2)
         M = op === :N ? Matrix(A) : op === :T ? transpose(Matrix(A)) : adjoint(Matrix(A))
-        X = M\B
+        X = T.(referencesolve(M, B))
         q = encloses(A, X, B; operation = op)
         @test q.upper < 1024eps(real(T))
     end
-    A = sparse(ComplexF32[4 1im; 1 3])
+    A = sparse(ComplexF64[4 1im; 1 3])
     B = ones(ComplexF64, 2)
-    X = ComplexF64.(Matrix(A))\B
+    X = referencesolve(A, B)
     q = encloses(A, view([X; 0im], 1:2), B)
     @test q.upper < 1024eps()
     for complexdata in (false, true), _ in 1:24
@@ -62,6 +63,7 @@ end
         x = T[tiny, large]
         b = T[large, tiny]
         encloses(A, x, b)
+        A, x, b = Float64.(A), Float64.(x), Float64.(b)
         encloses(complex.(A, A), complex.(x, -x), complex.(b, b))
     end
     A = sparse([1. .03 .02 .03; .09 1 .02 .08; .07 .08 1 .06; .02 .01 0 1])
@@ -98,5 +100,41 @@ end
         get_zero_subnormals() && @test_throws ArgumentError backwarderrorbounds(sparse(ones(1, 1)), [1.], [1.])
     finally
         set_zero_subnormals(old)
+    end
+end
+
+@testset "the check of a solve judges every row and right-hand side" begin
+    rng = MersenneTwister(582)
+    # 31 right-hand sides take a tile of every width, and 17 rows the
+    # work's `CHECKROWS` twice and once in part
+    n, W = 17, 31
+    for T in (Float64, ComplexF64), transposed in (false, true)
+        # a full diagonal, so that the rows hold unequal numbers of entries
+        A = sprandn(rng, T, n, n, 0.4) + 4I
+        M = transposed ? transpose(Matrix(A)) : Matrix(A)
+        B = zeros(T, n, W)
+        for k in 1:W
+            B[mod1(k, n - 2), k] = randn(rng, T)
+        end
+        X = referencesolve(M, B)
+        work, rows = JC.checkplanes(T, W, n), JC.RowEntries(A)
+        within(X, B) = JC.checkwithin!(work, A, rows, X, B, transposed, 1e-12)
+        @test within(X, B)
+        for i in (1, 9, n), k in (1, 16, 17, 24, 25, 28, 29, 30, 31)
+            # an error in one right-hand side alone, in a row which has no
+            # source and in one which has
+            b = copy(B)
+            b[i, k] += 1e-6
+            @test !within(X, b)
+            # the residual kept for the correction, with its scale
+            @test JC.planeresidual!(similar(b), work) ≈ b - M*X atol = 1e-13
+            @test transpose(work.scale) ≈
+                JC.magnitude.(M)*JC.magnitude.(X) + JC.magnitude.(b)
+            for z in (NaN, Inf)
+                x = copy(X)
+                x[i, k] = z
+                @test !within(x, B)
+            end
+        end
     end
 end

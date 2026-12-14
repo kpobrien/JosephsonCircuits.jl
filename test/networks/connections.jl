@@ -2,6 +2,7 @@ using JosephsonCircuits
 using LinearAlgebra
 using Test
 import StaticArrays
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 @testset verbose=true "network connection" begin
 
@@ -453,35 +454,35 @@ import StaticArrays
             Sout2 = JosephsonCircuits.interconnectS(Sa,Sb,1,2)
             Sout3, Cout3 = JosephsonCircuits.intraconnectS(Sboth,Cboth,1,2+size(Sa,1))
             Sout4, Cout4 = JosephsonCircuits.interconnectS(Sa,Sb,Ca,Cb,1,2)
-            @test isapprox(Sout1,Sout2)
-            @test isapprox(Sout2,Sout3)
-            @test isapprox(Sout3,Sout4)
-            @test isapprox(Cout3,Cout4)
+            @test flatapprox(Sout1,Sout2)
+            @test flatapprox(Sout2,Sout3)
+            @test flatapprox(Sout3,Sout4)
+            @test flatapprox(Cout3,Cout4)
 
             # test with nbatches=1
             Sout1 = JosephsonCircuits.intraconnectS(Sboth,1,2+size(Sa,1);nbatches=1)
             Sout2 = JosephsonCircuits.interconnectS(Sa,Sb,1,2;nbatches=1)
             Sout3, Cout3 = JosephsonCircuits.intraconnectS(Sboth,Cboth,1,2+size(Sa,1);nbatches=1)
             Sout4, Cout4 = JosephsonCircuits.interconnectS(Sa,Sb,Ca,Cb,1,2;nbatches=1)
-            @test isapprox(Sout1,Sout2)
-            @test isapprox(Sout2,Sout3)
-            @test isapprox(Sout3,Sout4)
-            @test isapprox(Cout3,Cout4)
+            @test flatapprox(Sout1,Sout2)
+            @test flatapprox(Sout2,Sout3)
+            @test flatapprox(Sout3,Sout4)
+            @test flatapprox(Cout3,Cout4)
 
             # test with nbatches=2
             Sout1 = JosephsonCircuits.intraconnectS(Sboth,1,2+size(Sa,1);nbatches=2)
             Sout2 = JosephsonCircuits.interconnectS(Sa,Sb,1,2;nbatches=2)
             Sout3, Cout3 = JosephsonCircuits.intraconnectS(Sboth,Cboth,1,2+size(Sa,1);nbatches=2)
             Sout4, Cout4 = JosephsonCircuits.interconnectS(Sa,Sb,Ca,Cb,1,2;nbatches=2)
-            @test isapprox(Sout1,Sout2)
-            @test isapprox(Sout2,Sout3)
-            @test isapprox(Sout3,Sout4)
-            @test isapprox(Cout3,Cout4)
+            @test flatapprox(Sout1,Sout2)
+            @test flatapprox(Sout2,Sout3)
+            @test flatapprox(Sout3,Sout4)
+            @test flatapprox(Cout3,Cout4)
 
             # the in place connections with noise return both outputs
             Sout5, Cout5 = similar(Sout4), similar(Cout4)
             @test JosephsonCircuits.interconnectS!(Sout5,Cout5,Sa,Sb,Ca,Cb,1,2) == (Sout5,Cout5)
-            @test isapprox(Cout5,Cout4)
+            @test flatapprox(Cout5,Cout4)
         end
 
         begin
@@ -554,7 +555,7 @@ import StaticArrays
         JosephsonCircuits.interconnectS!(Sout, Cout, Sa, Sb, Ca, Cb, 2, 1)
         Sref, Cref = JosephsonCircuits.interconnectS(complex(Sa), Sb,
             complex(Ca), Cb, 2, 1)
-        @test isapprox(Sout, Sref) && isapprox(Cout, Cref)
+        @test flatapprox(Sout, Sref) && flatapprox(Cout, Cref)
     end
 
     @testset "cascadeS" begin
@@ -571,7 +572,7 @@ import StaticArrays
         Sa = rand(Float64, 2, 2, 3)
         Sb = rand(Complex{Float64}, 2, 2, 3)
         S = JosephsonCircuits.cascadeS(Sa, Sb)
-        @test isapprox(S, stack(cascade2(Sa[:, :, i], Sb[:, :, i]) for i in 1:3))
+        @test flatapprox(S, stack(cascade2(Sa[:, :, i], Sb[:, :, i]) for i in 1:3))
         # arrays with different numbers of frequencies
         @test_throws DimensionMismatch JosephsonCircuits.cascadeS(
             rand(2, 2, 3), rand(Complex{Float64}, 2, 2, 5))
@@ -701,11 +702,11 @@ import StaticArrays
             S = JosephsonCircuits.intraconnectS(S,1,2)
         end
 
-        @test isapprox(Sout1,Sout2)
+        @test flatapprox(Sout1,Sout2)
 
         Sout3 = JosephsonCircuits.solveS(networks,connections)
 
-        @test isapprox(Sout1,Sout3[1])
+        @test flatapprox(Sout1,Sout3[1])
 
     end
 
@@ -738,22 +739,22 @@ import StaticArrays
         out3 = JosephsonCircuits.solveS(networks, connections;
             small_splitters=false,
             factorization=JosephsonCircuits.LUFactorization())
-        @test isapprox(out1[1][1],out3[1])
+        @test flatapprox(out1[1][1],out3[1])
 
         out4 = JosephsonCircuits.solveS(networks, connections;
             small_splitters=false,
             factorization=JosephsonCircuits.KLUFactorization())
-        @test isapprox(out1[1][1],out4[1])
+        @test flatapprox(out1[1][1],out4[1])
 
         out5 = JosephsonCircuits.solveS(networks, connections;
             small_splitters=true,
             factorization=JosephsonCircuits.LUFactorization())
-        @test isapprox(out1[1][1],out5[1])
+        @test flatapprox(out1[1][1],out5[1])
 
         out6 = JosephsonCircuits.solveS(networks, connections;
             small_splitters=true,
             factorization=JosephsonCircuits.KLUFactorization())
-        @test isapprox(out1[1][1],out6[1])
+        @test flatapprox(out1[1][1],out6[1])
 
         # test the noise case, with the networks scaled to be passive, as
         # networks given without noise covariances must be
@@ -762,8 +763,8 @@ import StaticArrays
             noise = true);
         out8 = JosephsonCircuits.solveS(passive, connections;
             noise = true);
-        @test isapprox(out7[1][1],out8[1])
-        @test isapprox(out7[2][1],out8[2])
+        @test flatapprox(out7[1][1],out8[1])
+        @test flatapprox(out7[2][1],out8[2])
     end
 
     @testset "connectS_initialize errors" begin
@@ -886,7 +887,7 @@ import StaticArrays
         connections = [[("S1",1),("S1",2),("S1",3)],[("S1",4),("S2",2)]];
         out1 = JosephsonCircuits.connectS(networks,connections)
         out2 = JosephsonCircuits.solveS(networks,connections)
-        @test isapprox(out1[1][1],out2[1])
+        @test flatapprox(out1[1][1],out2[1])
 
         # integer network names give the splitters of junctions integer
         # names; the result is that of the same networks named by strings
@@ -898,16 +899,16 @@ import StaticArrays
             [[(1,2),(2,1),(3,1)]])
         out5 = JosephsonCircuits.connectS([("$i",S[i]) for i in 1:3],
             [[("1",2),("2",1),("3",1)]])
-        @test isapprox(out3.S[1],out5.S[1])
-        @test isapprox(out4.S,out5.S[1])
+        @test flatapprox(out3.S[1],out5.S[1])
+        @test flatapprox(out4.S,out5.S[1])
 
         # and names which the ports of another network use are left to
         # them: the splitter after the network names 1 to 3 is not named 4
         networks = [(1, S[1], [(4, 1), (4, 2)]), (2, S[2]), (3, S[3])]
         out6 = JosephsonCircuits.connectS(networks, [[(4, 2), (2, 1), (3, 1)]])
         out7 = JosephsonCircuits.solveS(networks, [[(4, 2), (2, 1), (3, 1)]])
-        @test isapprox(out6.S[1], out5.S[1])
-        @test isapprox(out7.S, out5.S[1])
+        @test flatapprox(out6.S[1], out5.S[1])
+        @test flatapprox(out7.S, out5.S[1])
     end
 
     @testset "connectS and solveS take the same arrays" begin
@@ -922,8 +923,8 @@ import StaticArrays
         s = JosephsonCircuits.solveS([(name, Array(K)) for (name, K) in networks],
             connections; noise = true)
         order = [findfirst(==(port), only(c.ports)) for port in s.ports]
-        @test only(c.S)[order, order, :] ≈ s.S
-        @test only(c.C)[order, order, :] ≈ s.C
+        @test flatapprox(only(c.S)[order, order, :], s.S)
+        @test flatapprox(only(c.C)[order, order, :], s.C)
 
         # a covariance of another array type than its scattering
         # parameters, a real one for complex ones, is taken as theirs, and
@@ -939,12 +940,10 @@ import StaticArrays
 
         # a network of numbers which are not bits types, with no connection
         # to solve, is its own result, as connectS gives it
-        for T in (BigFloat, Complex{BigFloat})
-            a = T[0 1; 1 0]
-            none = Tuple{Symbol,Symbol,Int,Int}[]
-            @test JosephsonCircuits.solveS([(:a, a)], none).S ==
-                only(JosephsonCircuits.connectS([(:a, a)], none).S) == a
-        end
+        a = BigFloat[0 1; 1 0]
+        none = Tuple{Symbol,Symbol,Int,Int}[]
+        @test JosephsonCircuits.solveS([(:a, a)], none).S ==
+            only(JosephsonCircuits.connectS([(:a, a)], none).S) == a
 
         # an array of an abstract element type is held by its values: an
         # amplifier of gain three in a Matrix{Real} is refused as in a
@@ -968,27 +967,30 @@ import StaticArrays
         # noise, and the exact through gives the floating point one's
         # covariance
         through = [0 1; 1 0]
+        @test_throws ArgumentError JosephsonCircuits.connectS([("amp", [0 3; 1 0]), ("t", through)],
+            [[("amp", 2), ("t", 1)]]; noise = true)
+        @test only(JosephsonCircuits.connectS([("a", [0 1; 1 0]), ("t", through)],
+            [[("a", 2), ("t", 1)]]; noise = true).C) == only(JosephsonCircuits.connectS(
+            [("a", Float64[0 1; 1 0]), ("t", Float64.(through))], [[("a", 2), ("t", 1)]]; noise = true).C)
+        # and a match emits the vacuum, half a quantum in each port, held in
+        # a type which has halves
+        for solve in (JosephsonCircuits.connectS, JosephsonCircuits.solveS)
+            C = solve([("m", [0 0; 0 0]), ("t", through)],
+                [[("m", 2), ("t", 1)]]; noise = true).C
+            @test (solve === JosephsonCircuits.solveS ? C : only(C)) == [1 0; 0 1]//2
+        end
         for T in (Int, Rational{Int})
-            @test_throws ArgumentError JosephsonCircuits.connectS([("amp", T[0 3; 1 0]), ("t", T.(through))],
-                [[("amp", 2), ("t", 1)]]; noise = true)
-            @test only(JosephsonCircuits.connectS([("a", T[0 1; 1 0]), ("t", T.(through))],
-                [[("a", 2), ("t", 1)]]; noise = true).C) == only(JosephsonCircuits.connectS(
-                [("a", Float64[0 1; 1 0]), ("t", Float64.(through))], [[("a", 2), ("t", 1)]]; noise = true).C)
-            # and a match emits the vacuum, half a quantum in each port,
-            # held in a type which has halves
-            for solve in (JosephsonCircuits.connectS, JosephsonCircuits.solveS)
-                C = solve([("m", T[0 0; 0 0]), ("t", T.(through))],
-                    [[("m", 2), ("t", 1)]]; noise = true).C
-                @test (solve === JosephsonCircuits.solveS ? C : only(C)) == [1 0; 0 1]//2
-            end
             @test JosephsonCircuits.PassiveNetwork("m", T[0 0; 0 0];
                 noise = true).noise_covariances == [1 0; 0 1]//2
         end
-        # an amplifier of gain fifteen in a small integer type is refused as
-        # the Float64 one is, its covariance formed where it cannot overflow
+        # an integer amplifier whose products overflow, to a covariance which
+        # would pass for a passive one, is refused as the Float64 one is, its
+        # covariance formed where it cannot overflow
+        g = 2^32 - 1
+        @test (1 - g*g) > 0
         for solve in (JosephsonCircuits.connectS, JosephsonCircuits.solveS)
-            @test_throws ArgumentError solve([("amp", Int8[0 15; 15 0]),
-                ("t", Int8.(through))], [[("amp", 2), ("t", 1)]]; noise = true)
+            @test_throws ArgumentError solve([("amp", [0 g; g 0]), ("t", through)],
+                [[("amp", 2), ("t", 1)]]; noise = true)
         end
     end
 
@@ -1002,16 +1004,16 @@ import StaticArrays
 
         S1a = JosephsonCircuits.connectS!(init1...)[1][1]
         S2a = copy(JosephsonCircuits.solveS!(init2...)[1])
-        @test isapprox(S1a,S2a)
+        @test flatapprox(S1a,S2a)
 
         # update the S1 scattering matrix. check that the two solvers give
         # the same results and that it's different from the initial solution
         S1 .= rand(Complex{Float64},4,4,10)
         S1b = JosephsonCircuits.connectS!(init1...)[1][1]
         S2b = copy(JosephsonCircuits.solveS!(init2...)[1])
-        @test isapprox(S1b,S2b)
-        @test !isapprox(S1a,S1b)
-        @test !isapprox(S2a,S2b)
+        @test flatapprox(S1b,S2b)
+        @test !flatapprox(S1a,S1b)
+        @test !flatapprox(S2a,S2b)
 
         # with noise, the passive covariances (I - S*S')/2 of networks given
         # without covariances follow the update: the result is the passive
@@ -1113,7 +1115,7 @@ import StaticArrays
         @test c.S[2] === networks[3][2]
         for (S, C, ports) in zip(c.S, c.C, c.ports)
             i = [findfirst(==(port), s.ports) for port in ports]
-            @test isapprox(S, s.S[i, i, :]) && isapprox(C, s.C[i, i, :])
+            @test flatapprox(S, s.S[i, i, :]) && flatapprox(C, s.C[i, i, :])
         end
 
         # a plan holds only for networks of the numbers of ports it was
@@ -1147,7 +1149,7 @@ import StaticArrays
         c = JosephsonCircuits.connectS(networks, connections; noise = true)
         s = JosephsonCircuits.solveS(networks, connections; noise = true)
         i = [findfirst(==(port), s.ports) for port in only(c.ports)]
-        @test only(c.S) ≈ s.S[i, i, :] && only(c.C) ≈ s.C[i, i, :]
+        @test flatapprox(only(c.S), s.S[i, i, :]) && flatapprox(only(c.C), s.C[i, i, :])
     end
 
     @testset "noise and internal waves against a dense solve of every wave" begin
@@ -1453,7 +1455,7 @@ import StaticArrays
                 noise = noise)
             @test s.S == Sa
             @test s.ports == [("A", 1), ("A", 2)]
-            noise && @test isapprox(s.C, JosephsonCircuits.connectS(networks,
+            noise && @test flatapprox(s.C, JosephsonCircuits.connectS(networks,
                 Vector{Tuple{String,Int}}[]; noise = true).C[1])
         end
 

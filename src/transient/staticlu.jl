@@ -1675,9 +1675,8 @@ function batchjacobian!(bf::StaticBatchFactor, sys::TransientSystem, phi, cosphi
     return factorvalues!(bf, sys, asked)
 end
 
-# a batch's values, which `stagevalues!` writes, and the factorization of
-# the columns `asked` from them (see `batchjacobian!`)
-batchvalues(bf::StaticBatchFactor) = bf.values
+# the factorization of a batch's values, which `stagevalues!` writes, in
+# the columns `asked` (see `batchjacobian!`)
 function factorvalues!(bf::StaticBatchFactor, sys::TransientSystem, asked; fresh::Bool = false)
     conds = findall(asked)
     isempty(bf.moved) || filter!(j -> !insorted(j, bf.moved), conds)

@@ -29,8 +29,8 @@ end
 # Enclose the componentwise scaled residual of the stored solution `X` of
 # `A * X = B`. `A` is a sparse CSC matrix, and `X` and `B` are vectors or
 # matrices with matching right-hand sides. `operation = :T` or `:C` checks
-# `transpose(A)` or `adjoint(A)`. Input elements must be `Float32`, `Float64`,
-# `ComplexF32` or `ComplexF64`.
+# `transpose(A)` or `adjoint(A)`. Input elements must be `Float32`, `Float64`
+# or `ComplexF64`.
 #
 # Return `(lower, upper)` enclosing the exact value
 # `maximum(abs1(B - A*X) ./ (abs1(A)*abs1(X) + abs1(B)))`, where
@@ -57,8 +57,8 @@ function backwarderrorbounds(A::SparseMatrixCSC, X::AbstractVecOrMat, B::Abstrac
         operation = :N)
     operation in (:N, :T, :C) || throw(ArgumentError("operation must be :N, :T or :C"))
     types = (eltype(A), eltype(X), eltype(B))
-    all(T -> T<:Union{Float32,Float64,ComplexF32,ComplexF64}, types) ||
-        throw(ArgumentError("residual bounds require Float32 or Float64 real or complex inputs"))
+    all(T -> T<:Union{Float32,Float64,ComplexF64}, types) ||
+        throw(ArgumentError("residual bounds require Float32, Float64 or ComplexF64 inputs"))
     Base.require_one_based_indexing(A, X, B)
     transposed = operation !== :N
     ni, nj = transposed ? reverse(size(A)) : size(A)

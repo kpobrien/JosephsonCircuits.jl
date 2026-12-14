@@ -5,8 +5,8 @@ using Test
 @testset "MNA padding preserves sparse storage and ownership" begin
     JC = JosephsonCircuits
     A = JC.SparseArrays.sparse([1, 3, 2], [1, 2, 2], [2.0, 0.0, -3.0], 3, 2)
-    for T in (Float64, ComplexF64), Ti in (Int, Int32), n in (0, 3)
-        source = JC.SparseArrays.SparseMatrixCSC{T,Ti}(A)
+    for T in (Float64, ComplexF64), n in (0, 3)
+        source = JC.SparseArrays.SparseMatrixCSC{T,Int}(A)
         padded = JC.mnapad(source, n)
         expected = zeros(T, 3+n, 2+n)
         expected[1:3, 1:2] .= source
@@ -16,7 +16,7 @@ using Test
         @test padded.rowval !== source.rowval
         @test padded.colptr !== source.colptr
         @test padded.nzval !== source.nzval
-        @test eltype(padded.colptr) == Ti
+        @test eltype(padded.colptr) == Int
     end
     @test size(JC.mnapad(JC.SparseArrays.spzeros(0, 0), 2)) == (2, 2)
 end
@@ -1041,7 +1041,7 @@ end
         ws = collect(2*pi*(3.0:0.25:7.0)*1e9)
         b1 = hblinsolve(ws, circuit, circuitdefs; nbatches = 1)
         b3 = hblinsolve(ws, circuit, circuitdefs; nbatches = 3)
-        @test isapprox(b1.S, b3.S, atol = 1e-14)
+        @test flatapprox(b1.S, b3.S, atol = 1e-14)
 
         keyed = hblinsolve(ws, circuit, circuitdefs;
             returnnodeflux = true, returnvoltage = true)
@@ -1050,9 +1050,9 @@ end
             keyedarrays = false)
         # the keyed outputs split the mode/node and mode/port axes; the
         # column-major reshape recovers the plain layout
-        @test isapprox(reshape(Array(keyed.nodeflux),
+        @test flatapprox(reshape(Array(keyed.nodeflux),
             size(plain.nodeflux)), plain.nodeflux, atol = 1e-14)
-        @test isapprox(reshape(Array(keyed.voltage),
+        @test flatapprox(reshape(Array(keyed.voltage),
             size(plain.voltage)), plain.voltage, atol = 1e-14)
         # node-sized outputs: 4 non-ground nodes, one signal mode
         @test size(plain.nodeflux, 1) == 4

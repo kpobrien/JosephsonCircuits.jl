@@ -2,6 +2,30 @@ using JosephsonCircuits
 using LinearAlgebra
 using SparseArrays
 using Test
+isdefined(Main, :flatapprox) || include("testcircuits.jl")
+
+# the bytes of the arrays `x` holds, through its fields and its arrays'
+# entries, beside those `seen` holds already: one method instance for
+# values of every type
+function arraybytes(@nospecialize(x), seen::IdDict{Any,Nothing})
+    x isa Union{Task,Module} && return 0
+    if !isbits(x)
+        haskey(seen, x) && return 0
+        seen[x] = nothing
+    end
+    bytes = 0
+    if x isa Array
+        isbitstype(eltype(x)) && return sizeof(x)
+        for i in eachindex(x)
+            isassigned(x, i) && (bytes += arraybytes(x[i], seen))
+        end
+    else
+        for f in 1:nfields(x)
+            isdefined(x, f) && (bytes += arraybytes(getfield(x, f), seen))
+        end
+    end
+    return bytes::Int
+end
 
 @testset verbose=true "hbsolve" begin
 
@@ -77,7 +101,8 @@ using Test
                 keyedarrays = false, method = Newton())
             @test d.nonlinear.solverinfo.converged && e.nonlinear.solverinfo.converged
             S, Se = d.linearized.S, e.linearized.S
-            @test maximum(abs.(S .- Se)) <= 1e-5*maximum(abs.(Se))
+            @test size(S) == size(Se)
+            @test maximum(abs, flat(S) .- flat(Se)) <= 1e-5*maximum(abs, Se)
         end
     end
 
@@ -105,11 +130,11 @@ using Test
         @test isempty(other.linearized.S)
         @test isempty(other.linearized.CM)
         @test isempty(other.linearized.Snoise)      # a lossless circuit
-        @test isapprox(other.nonlinear.nodeflux, base.nonlinear.nodeflux;
+        @test flatapprox(other.nonlinear.nodeflux, base.nonlinear.nodeflux;
             rtol = 1e-10)
-        @test isapprox(other.linearized.nodeflux, base.linearized.nodeflux;
+        @test flatapprox(other.linearized.nodeflux, base.linearized.nodeflux;
             rtol = 1e-10)
-        @test isapprox(other.linearized.voltage, base.linearized.voltage;
+        @test flatapprox(other.linearized.voltage, base.linearized.voltage;
             rtol = 1e-10)
         @test size(other.linearized.Ssensitivity, 3) == 1
         @test all(isfinite, other.linearized.nodefluxadjoint)
@@ -214,7 +239,7 @@ using Test
                 # compare whether the all flags true return value is the same as when only
                 # one flag is true
                 if k == j
-                    result = @test(isapprox(
+                    result = @test(flatapprox(
                         getfield(solalltrue.linearized, Symbol(flags[k])),
                         getfield(sol.linearized, Symbol(flags[k])),
                         )
@@ -383,7 +408,7 @@ using Test
         for o in outs
             @test [o.linearized.componentnames[i]
                 for i in o.linearized.noiseportimpedanceindices] == ["C1"]
-            @test isapprox(o.linearized.QE, first(outs).linearized.QE,
+            @test flatapprox(o.linearized.QE, first(outs).linearized.QE,
                 rtol = 1e-12)
             @test o.linearized.QE[1,1,1] < o.linearized.QEideal[1,1,1]
         end
@@ -669,7 +694,7 @@ using Test
                 dm = copy(defs); dm[syms[name]] *= (1-h)
                 Sp = hblinsolve(ws, circuit, dp; keyedarrays=false).S
                 Sm = hblinsolve(ws, circuit, dm; keyedarrays=false).S
-                fd = (Sp .- Sm)./(2*h)
+                fd = centraldifference(Sp, Sm, h)
                 for wi in eachindex(ws)
                     @test isapprox(sol.Ssensitivity[:,:,k,wi], fd[:,:,wi],
                         rtol = 1e-6, norm = v->maximum(abs,v))
@@ -703,7 +728,7 @@ using Test
             for (k, name) in enumerate(names)
                 dp = copy(defs); dp[syms[name]] *= (1+h)
                 dm = copy(defs); dm[syms[name]] *= (1-h)
-                fd = (frozen(dp) .- frozen(dm))./(2*h)
+                fd = centraldifference(frozen(dp), frozen(dm), h)
                 for wi in eachindex(ws)
                     @test isapprox(sol.linearized.Ssensitivity[:,:,k,wi],
                         fd[:,:,wi], rtol = 1e-5, norm = v->maximum(abs,v))
@@ -747,7 +772,7 @@ using Test
             for (k, name) in enumerate(names)
                 dp = copy(defs); dp[syms[name]] *= (1+h)
                 dm = copy(defs); dm[syms[name]] *= (1-h)
-                fd = (solve(dp).linearized.S .- solve(dm).linearized.S)./(2*h)
+                fd = centraldifference(solve(dp).linearized.S, solve(dm).linearized.S, h)
                 for wi in eachindex(ws)
                     @test isapprox(total.linearized.Ssensitivity[:,:,k,wi],
                         fd[:,:,wi], rtol = 1e-4, norm = v->maximum(abs,v))
@@ -826,7 +851,7 @@ using Test
 
                     fwd = solve(defs, :forward)
                     rev = solve(defs, :reverse)
-                    @test isapprox(fwd.linearized.Ssensitivity,
+                    @test flatapprox(fwd.linearized.Ssensitivity,
                         rev.linearized.Ssensitivity, rtol = 1e-10,
                         norm = v->maximum(abs,v))
 
@@ -839,7 +864,7 @@ using Test
                         keyedarrays=false, rtol=1e-13).linearized.S
                     Sm = hbsolve(ws, wp, sources, Nsig, Npump, circuit, dm;
                         keyedarrays=false, rtol=1e-13).linearized.S
-                    fd = (Sp .- Sm)./(2*h)
+                    fd = centraldifference(Sp, Sm, h)
                     for wi in eachindex(ws)
                         for sol in (fwd, rev)
                             @test isapprox(
@@ -850,7 +875,7 @@ using Test
                     end
 
                     # :auto agrees with whichever order it selects
-                    @test isapprox(solve(defs, :auto).linearized.Ssensitivity,
+                    @test flatapprox(solve(defs, :auto).linearized.Ssensitivity,
                         fwd.linearized.Ssensitivity, rtol = 1e-10,
                         norm = v->maximum(abs,v))
 
@@ -877,9 +902,9 @@ using Test
             single(m) = whole(m; method = NewtonKrylov(precision = Float32))
             pumped = single(:forward)
             forward = pumped.linearized.Ssensitivity
-            @test isapprox(single(:reverse).linearized.Ssensitivity, forward;
+            @test flatapprox(single(:reverse).linearized.Ssensitivity, forward;
                 rtol = 1e-10)
-            @test isapprox(forward, solve(:forward); rtol = 1e-2)
+            @test flatapprox(forward, solve(:forward); rtol = 1e-2)
             # the single precision pump is a root to the rounding of its
             # arithmetic, which its record says
             info = pumped.nonlinear.solverinfo
@@ -964,7 +989,7 @@ using Test
                 forward[:, :, k] = -(gamma .* (transpose(lam)*dA*phin)) .*
                     transpose(beta)
             end
-            @test isapprox(reverse, forward; rtol = 1e-10)
+            @test flatapprox(reverse, forward; rtol = 1e-10)
         end
 
         @testset "a sweep's batch bytes bound a reverse order worker" begin
@@ -975,18 +1000,6 @@ using Test
             # Jacobian beside its factors. The bytes its batch is sized by
             # bound the arrays it holds once it has solved, beside those it
             # shares, with KLU's own count of its memory.
-            function arraybytes(x, seen)
-                x isa Union{Task,Module} && return 0
-                if !isbits(x)
-                    haskey(seen, x) && return 0
-                    seen[x] = nothing
-                end
-                x isa Array && isbitstype(eltype(x)) && return sizeof(x)
-                x isa Array && return sum(i -> isassigned(x, i) ?
-                    arraybytes(x[i], seen) : 0, eachindex(x); init = 0)
-                return sum(f -> isdefined(x, f) ? arraybytes(getfield(x, f), seen) : 0,
-                    fieldnames(typeof(x)); init = 0)
-            end
             circuit, defs = testchaincircuit(24)
             nl = hbnlsolve((2*pi*7e9,), (8,), [(mode=(1,),port=1,current=1e-7)],
                 circuit, defs; returnoperatingpoint = true)
@@ -1037,18 +1050,6 @@ using Test
             # its factors, its check work and its copy of the matrix; the
             # bytes they are sized by bound what it holds, with KLU's own
             # count of its memory, on a mesh of two modes a node
-            function arraybytes(x, seen)
-                x isa Union{Task,Module} && return 0
-                if !isbits(x)
-                    haskey(seen, x) && return 0
-                    seen[x] = nothing
-                end
-                x isa Array && isbitstype(eltype(x)) && return sizeof(x)
-                x isa Array && return sum(i -> isassigned(x, i) ?
-                    arraybytes(x[i], seen) : 0, eachindex(x); init = 0)
-                return sum(f -> isdefined(x, f) ? arraybytes(getfield(x, f), seen) : 0,
-                    fieldnames(typeof(x)); init = 0)
-            end
             side, Nm = 12, 2
             grid = spdiagm(0 => fill(5.0, side^2))
             for i in 1:side^2
@@ -1156,7 +1157,7 @@ using Test
                 dm = copy(defs); dm[syms[name]] *= (1-h)
                 Sp = solve(dp; sensitivityoperatingpoint=true).linearized.S
                 Sm = solve(dm; sensitivityoperatingpoint=true).linearized.S
-                fd = (Sp .- Sm)./(2*h)
+                fd = centraldifference(Sp, Sm, h)
                 @test isapprox(frozen.linearized.Ssensitivity[:,:,k,1],
                     fd[:,:,1], rtol = 1e-6, norm = v->maximum(abs,v))
             end
@@ -1190,7 +1191,7 @@ using Test
             # the pump grid really does contain the self-conjugate dc mode
             @test (0,) in fwd.nonlinear.modes
             rev = solve(defs, :reverse)
-            @test isapprox(fwd.linearized.Ssensitivity,
+            @test flatapprox(fwd.linearized.Ssensitivity,
                 rev.linearized.Ssensitivity, rtol = 1e-10,
                 norm = v->maximum(abs,v))
             h = 1e-6
@@ -1201,7 +1202,7 @@ using Test
                     dc=true, keyedarrays=false, rtol=1e-13).linearized.S
                 Sm = hbsolve(ws, wp, sources, (4,), (8,), circuit, dm;
                     dc=true, keyedarrays=false, rtol=1e-13).linearized.S
-                fd = (Sp .- Sm)./(2*h)
+                fd = centraldifference(Sp, Sm, h)
                 for sol in (fwd, rev)
                     @test isapprox(sol.linearized.Ssensitivity[:,:,k,1],
                         fd[:,:,1], rtol = 1e-6, norm = v->maximum(abs,v))
@@ -1286,7 +1287,7 @@ using Test
                 factorization = StructuredFactorization(), nbatches = nb, kw...)
             for name in (:S, :Snoise, :QE, :CM, :nodeflux)
                 a = getfield(ra.linearized, name); b = getfield(rb.linearized, name)
-                @test isapprox(a, b; rtol = 1e-10)
+                @test flatapprox(a, b; rtol = 1e-10)
             end
             # the double precision factors solve every frequency, each solve
             # checked, without a recovery
@@ -1314,7 +1315,7 @@ using Test
             latticesweep(f) = hbsolve(2*pi*[11.55984e9, 11.55986e9, 11.55988e9],
                 (2*pi*7.0e9, 2*pi*7.3e9), latticesrc, (2,2), (4,4), lattice,
                 defs; factorization = f, keyedarrays = false).linearized
-            @test isapprox(latticesweep(StructuredFactorization()).S,
+            @test flatapprox(latticesweep(StructuredFactorization()).S,
                 latticesweep(JosephsonCircuits.KLUFactorization()).S; rtol = 1e-10)
         end
         # A node block can be singular in a nonsingular matrix: in the
@@ -1326,7 +1327,7 @@ using Test
                 resonator, rdefs; factorization = f,
                 keyedarrays = false).linearized
             reference = resonatorsweep(JosephsonCircuits.KLUFactorization()).S
-            @test isapprox(resonatorsweep(nothing).S, reference; rtol = 1e-12)
+            @test flatapprox(resonatorsweep(nothing).S, reference; rtol = 1e-12)
         end
         # A small pivot which needs a row interchange across nodes, in an
         # active network whose nodal admittance with the terminations is
@@ -1370,7 +1371,7 @@ using Test
                     swapped in (false, true)
                 sweep = pairsweep(network(swapped))
                 @test isapprox(sweep.S[:, :, 1], reference; rtol = 1e-12)
-                @test isapprox(sweep.nodefluxadjoint, sweep.nodeflux;
+                @test flatapprox(sweep.nodefluxadjoint, sweep.nodeflux;
                     rtol = 1e-12)
             end
         end
@@ -1401,7 +1402,7 @@ using Test
                     returnVout = true, nbatches = 1)
                 for name in (:S, :Vout, :QE, :CM)
                     a = getfield(reference, name); b = getfield(sweep, name)
-                    @test isapprox(selectdim(b, ndims(b), invperm(order)), a; rtol = 1e-12)
+                    @test flatapprox(selectdim(b, ndims(b), invperm(order)), a; rtol = 1e-12)
                 end
             end
         end
@@ -1424,7 +1425,7 @@ using Test
                     recovered = 1, checked = length(wa), unresolved = 0)
                 for name in (:S, :Vout, :QE, :CM)
                     a = getfield(reference, name); b = getfield(sweep, name)
-                    @test isapprox(selectdim(b, ndims(b), invperm(order)), a; rtol = 1e-12)
+                    @test flatapprox(selectdim(b, ndims(b), invperm(order)), a; rtol = 1e-12)
                 end
             end
         end
@@ -1470,7 +1471,7 @@ using Test
             returnSsensitivity = true, returnSnoise = true,
             factorization = JosephsonCircuits.KLUFactorization())
         for name in (:S, :Snoise, :QE, :CM, :Ssensitivity)
-            @test isapprox(getfield(sa.linearized, name),
+            @test flatapprox(getfield(sa.linearized, name),
                 getfield(sb.linearized, name); rtol = 1e-9)
         end
         # the sweep takes no precision of its own
@@ -1530,18 +1531,6 @@ using Test
         # from the analysis, against those of the arrays its factors hold
         # once solved and checked, beside those `shared` with the other
         # workers
-        function arraybytes(x, seen = IdDict{Any,Nothing}())
-            x isa Union{Task,Module} && return 0
-            if !isbits(x)
-                haskey(seen, x) && return 0
-                seen[x] = nothing
-            end
-            x isa Array && isbitstype(eltype(x)) && return sizeof(x)
-            x isa Array && return sum(i -> isassigned(x, i) ?
-                arraybytes(x[i], seen) : 0, eachindex(x); init = 0)
-            return sum(f -> isdefined(x, f) ? arraybytes(getfield(x, f), seen) : 0,
-                fieldnames(typeof(x)); init = 0)
-        end
         fs = JosephsonCircuits.factorizationlayout(
             StructuredFactorization(check = true), Nm)
         ps = JosephsonCircuits.factorizationplan(fs, As)

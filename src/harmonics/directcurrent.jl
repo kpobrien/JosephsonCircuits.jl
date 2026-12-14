@@ -24,28 +24,32 @@
 # subnetwork is fixed to a reference, one node per subnetwork.
 
 """
-    leadingcurrents(psc::CompiledCircuit, vvn, coupledbranches, Lc)
+    pairedcurrents(psc::CompiledCircuit, vvn, coupledbranches)
 
-The node blocks of the promoted currents of the coupled inductors which a
-structured factorization eliminates first ([`factorizationlayout`](@ref)),
-in a solve with a zero frequency mode: those of each group of mutually
-coupled inductors, joined by their couplings, which touches a group of
-several nodes the other inductors and the junctions join without a tie to
-ground at zero frequency (the `inductive` groups of [`Subnetworks`](@ref)
-without the coupled inductors). Such a group is tied
-to the rest of the circuit at zero frequency by the coupled inductors
-alone, so its node blocks are singular there until their currents are
-eliminated, a pivot which no order of the nodes avoids; once they are, its
-nodes have the inverse inductances of the nodal formulation. A group
-of one node has a zero diagonal there instead, which the matching of the
-factorization pairs with a current's row, and the currents keep the order
-of the nodes, where the conditioning of the inductance matrix of a nearly
-perfect coupling does not reach the node blocks. `coupledbranches` are the
-branch of each coupled inductor, in the order of the rows of their
-inductance matrix `Lc`.
+The pairs of blocks `(node, current)` of a solve with a zero frequency mode
+whose row blocks a structured factorization exchanges
+([`factorizationlayout`](@ref)): a node of each group which coupled
+inductors tie to the rest of the circuit, and the promoted current of the
+inductor which ties it. The groups are those the other inductors and the
+junctions join, without a tie to ground at zero frequency (the `inductive`
+groups of [`Subnetworks`](@ref) without the coupled inductors), single nodes
+included. The sum of a group's rows holds no node flux at zero frequency,
+only the currents which enter it, so its node blocks are singular however
+its nodes are ordered: the last one's pivot has to be an entry of such a
+current. The coupled inductors between different groups join them in trees,
+grown breadth first from ground and, for groups no such inductor joins to
+ground, from a group which keeps its own rows, held by the gauge. Each group
+is paired with the inductor which joins it to its tree, at the node that
+inductor ends on: the node's flux is eliminated by the inductor's row and
+the current by the node's, both by an entry of the incidence matrix, one in
+magnitude whatever the inductances and their coupling. There are no pairs
+where every group so tied is one node, whose zero diagonal the matching
+pairs with a current by its values. `coupledbranches` are the branch of each
+coupled inductor, in the order of their currents.
 """
-function leadingcurrents(psc::CompiledCircuit, vvn, coupledbranches, Lc)
-    isempty(coupledbranches) && return Int[]
+function pairedcurrents(psc::CompiledCircuit, vvn, coupledbranches)
+    paired = Tuple{Int,Int}[]
+    isempty(coupledbranches) && return paired
     types, nodes, Nnodes = psc.componenttypes, psc.nodeindices, psc.Nnodes
     coupled = falses(length(types))
     for (_, i, j) in psc.couplings
@@ -53,25 +57,39 @@ function leadingcurrents(psc::CompiledCircuit, vvn, coupledbranches, Lc)
     end
     stiff = [(t === :L || t === :Lj) && !coupled[k] && joins(t, vvn[k], true)
         for (k, t) in enumerate(types)]
-    apart = nodegroups(Nnodes, nodes[1, :], nodes[2, :], stiff).groups
-    # the nodes, one indexed with ground first, of the components of several
-    # nodes
-    tied = falses(Nnodes)
-    for component in apart
-        length(component) > 1 && (tied[component] .= true)
-    end
-    n = length(coupledbranches)
-    touches = falses(n)
+    apart = nodegroups(Nnodes, nodes[1, :], nodes[2, :], stiff)
+    # the inductors between different groups, at each group the group of the
+    # other end, the node block there and the inductor; ground, the group
+    # zero, has no row, and the nodes of `apart` have it first
+    joined = [NTuple{3,Int}[] for _ in 0:length(apart.groups)]
     Rnb = sparse(transpose(psc.topology.Rbn))
+    several = false
     for (r, b) in enumerate(coupledbranches)
-        touches[r] = any(p -> tied[p + 1], rowvals(Rnb)[nzrange(Rnb, b)])
+        # ground is left out of `Rnb`, and so is a node at both ends
+        ends = rowvals(Rnb)[nzrange(Rnb, b)]
+        p, q = get(ends, 1, 0), get(ends, 2, 0)
+        g, h = apart.groupof[p + 1], apart.groupof[q + 1]
+        g == h && continue
+        push!(joined[g + 1], (h, q, r))
+        push!(joined[h + 1], (g, p, r))
+        several |= any(k -> k > 0 && length(apart.groups[k]) > 1, (g, h))
     end
-    # each group of mutually coupled inductors whole, the rows of `Lc`
-    # after a vertex standing for none
-    rows, cols, _ = findnz(Lc)
-    group = nodegroups(n + 1, rows .+ 1, cols .+ 1, trues(length(rows))).groupof
-    chosen = Set(group[r + 1] for r in 1:n if touches[r])
-    return [Nnodes - 1 + r for r in 1:n if group[r + 1] in chosen]
+    several || return paired
+    seen = falses(length(joined))
+    for root in eachindex(joined)
+        seen[root] && continue
+        seen[root] = true
+        queue = [root]
+        while !isempty(queue)
+            for (h, q, r) in joined[popfirst!(queue)]
+                (iszero(h) || seen[h + 1]) && continue
+                seen[h + 1] = true
+                push!(queue, h + 1)
+                push!(paired, (q, Nnodes - 1 + r))
+            end
+        end
+    end
+    return paired
 end
 
 """
@@ -94,7 +112,7 @@ function isnumericallyzero(value, terms)
         "must be finite."))
     all(isfinite, terms) || throw(ArgumentError("Every contributing "*
         "frequency term must be finite."))
-    return isnumericallyzero(value, sum(abs, terms), length(terms))
+    return isnumericallyzero(value, sum(abs, terms; init = 0.0), length(terms))
 end
 
 # the core of the criterion from a precomputed magnitude sum and term
@@ -372,17 +390,19 @@ end
     checkdcinductances(componenttypes, componentnames, vvn)
 
 Throw an `ArgumentError`, naming the component, for an inductor whose
-inverse inductance at zero frequency has an imaginary part above
-`DCIMAGTOL` times its magnitude. The flux of a direct current is real, so a
-complex inductance, which stands for a loss at a nonzero frequency, has no
-direct current behavior. An inductor open at zero frequency, of infinite
+inverse inductance at zero frequency, or a mutual inductor whose coupling
+coefficient, has an imaginary part above `DCIMAGTOL` times its magnitude.
+The flux of a direct current is real, so a complex inductance, which stands
+for a loss at a nonzero frequency, has no direct current behavior. An inductor open at zero frequency, of infinite
 inductance there, passes.
 """
 function checkdcinductances(componenttypes::Vector{Symbol},
         @nospecialize(componentnames), @nospecialize(vvn))
     for (i, type) in enumerate(componenttypes)
-        type === :L || continue
         v = vvn[i]
+        type === :K && abs(imag(v)) > DCIMAGTOL*abs(v) && throw(ArgumentError(
+            lazy"The mutual inductor $(componentnames[i]) has the complex coupling coefficient $(v) at zero frequency, where a mutual inductance is real. Use a real coupling, with the loss in a resistor."))
+        type === :L || continue
         L = ComplexF64(v isa FrequencyDependent ? v.f(0.0) : v)
         y = inv(L)
         abs(imag(y)) > DCIMAGTOL*abs(y) && throw(ArgumentError(
@@ -1915,8 +1935,7 @@ Apply the direct current block in its matrix form.
 function applydcupdate!(Fw::AbstractVector, uw::AbstractVector,
         up::DCUpdate; residual::Bool = true)
     backend = KernelAbstractions.get_backend(Fw)
-    kernel! = dcupdatekernel!(backend)
-    kernel!(Fw, up.keep, up.rowptr, up.colval, up.nzval, uw, up.cresidual,
+    launch(dcupdatekernel!(backend), Fw, up.keep, up.rowptr, up.colval, up.nzval, uw, up.cresidual,
         residual ? one(eltype(Fw)) : zero(eltype(Fw));
         ndrange = length(Fw))
     KernelAbstractions.synchronize(backend)

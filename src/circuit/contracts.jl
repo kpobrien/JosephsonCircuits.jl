@@ -208,6 +208,25 @@ function commutationmet!(W::AbstractVector, V::AbstractMatrix, K::AbstractMatrix
 end
 
 """
+    statednoisemet!(W, K, r, V, S, atol, completed) -> Bool
+
+Whether the covariance `V` a block states beside its scattering matrix `S`
+is finite, Hermitian to `atol` (see [`hermitianskew`](@ref)) and, unless
+it is `completed` to them, meets the commutation relations to `atol` (see
+[`commutationmet!`](@ref)). `W`, of `n*n` entries, the `n` by `n` matrix
+`K` and `r`, of `n`, are scratch.
+"""
+function statednoisemet!(W::AbstractVector, K::AbstractMatrix, r::AbstractVector,
+        V::AbstractMatrix, S::AbstractMatrix, atol::Real, completed::Bool)
+    (all(isfinite, V) && all(isfinite, S)) || return false
+    commutationscales!(r, V, S)
+    hermitianskew(V, r) <= atol || return false
+    completed && return true
+    noisecovariance!(K, 0, length(r), S)
+    return commutationmet!(W, V, K, r, atol)
+end
+
+"""
     passivitymet!(W, S, atol) -> Bool
 
 Whether the scattering matrix `S` is passive, `I - S S'` positive

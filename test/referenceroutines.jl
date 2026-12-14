@@ -2,7 +2,7 @@
 # the structured factors they read, which nothing in the package calls.
 # Files include this defensively (`isdefined(Main, ...) || include(...)`)
 # so each test file still runs standalone.
-using JosephsonCircuits, SparseArrays
+using JosephsonCircuits, LinearAlgebra, SparseArrays
 
 # The signed Fourier indices of the sums of the retained modes
 # `truncfrequencies.modes[i] + truncfrequencies.modes[j]`, aliased back onto
@@ -60,4 +60,12 @@ function structurestatistics(F)
     return (; dd, mixed, denseupdates = dense, promoted = p.promoted,
         inputdense = p.inputdense,
         factorbytes = sum(sizeof, F.blocks; init = 0) + sizeof(F.scalars))
+end
+
+# The solution of `A x = B` by the dense LU factorization in double
+# precision: a solver's reference. The `\` of a sparse matrix compiles
+# every structure it may find in it, for every element type anew.
+function referencesolve(A::AbstractMatrix, B::AbstractVecOrMat)
+    T = eltype(A) <: Real && eltype(B) <: Real ? Float64 : ComplexF64
+    return lu(Matrix{T}(A)) \ Array{T}(B)
 end

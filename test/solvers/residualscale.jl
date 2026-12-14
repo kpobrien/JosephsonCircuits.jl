@@ -132,6 +132,51 @@ using Test
         end
     end
 
+    @testset "a junction past its critical current beside a biased part" begin
+        # a junction between two capacitors, whose source exceeds its
+        # critical current, has no periodic state, whatever voltage stands
+        # at a port nothing joins to it; below it the phase is the arcsine
+        Ic = 1e-6
+        biased(x, I) = Circuit([(:p, 3, 0, Port(1)), (:is, 0, 3, CurrentSource(I)),
+            (:c1, 1, 0, Capacitor(1e-12)), (:c2, 2, 0, Capacitor(1e-12)),
+            (:j, 1, 2, JosephsonJunction(IctoLj(Ic))), (:ib, 1, 2, CurrentSource(x*Ic))])
+        for method in (Newton(), NewtonKrylov())
+            solve(x, I) = hbnlsolve((2pi*5e9,), (1,), NamedTuple[], biased(x, I); kw..., dc = true, odd = true, method)
+            for (x, I) in ((1.001, 0.0), (1.001, 1e-4), (1.01, 1e-3))
+                @test !solve(x, I).solverinfo.converged
+            end
+            sol = solve(0.9, 1e-3)
+            @test sol.solverinfo.converged
+            @test isapprox(abs(sol.nodeflux[1] - sol.nodeflux[3]), asin(0.9); rtol = 1e-7)
+        end
+    end
+
+    @testset "the ratio of a vector to an idle equation's tolerance" begin
+        # a floating resistor carries no direct current, so its equation
+        # has no tolerance: no residual there is within it
+        c = Circuit([(:p, 1, 0, Port(1)), (:i, 0, 1, CurrentSource(1e-6)), (:r, 2, 0, Resistor(50.0))])
+        h = hbnlsolve((2pi*5e9,), (1,), NamedTuple[], c; kw..., dc = true, odd = true,
+            method = NewtonKrylov(), returnsystem = true)
+        u = zeros(JosephsonCircuits.canonicaldim(h.canonicalwork.layout))
+        JosephsonCircuits.rowverdict(h.scale, u, u)
+        @test iszero(JosephsonCircuits.rowratio(h.scale, u))
+    end
+
+    @testset "a start of no residual is held to its resolution" begin
+        # an inductor too small to resolve dangles from a grounded one: the
+        # rounded equations hold exactly at a flux of one, where the
+        # circuit's is the source's times the grounded inductance, 0.8
+        L, link = 2.0^-30, 2.0^-82
+        wl, I = 50/L, JosephsonCircuits.phi0/(exp(log(50.0))/exp(log(50/L)))
+        c = Circuit([(:p, 1, 0, Port(1; Z0 = 50.0, termination = nothing)),
+            (:l, 1, 0, Inductor(L/1.25)), (:link, 1, 2, Inductor(link))])
+        for method in (Newton(), NewtonKrylov()), x0 in (nothing, ComplexF64[1, 1])
+            sol = hbnlsolve((wl,), (1,), [(mode = (1,), port = 1, current = I)], c; kw..., method, x0)
+            @test !sol.solverinfo.converged
+            @test sol.solverinfo.stages[end].reason === :precision
+        end
+    end
+
     @testset "a part the pump cancels in ends at its rounding" begin
         # a SQUID of two arms biased through couplings of opposite sign
         # leaves its signal node, and the matching network behind it,

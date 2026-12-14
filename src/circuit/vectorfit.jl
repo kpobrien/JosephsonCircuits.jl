@@ -407,14 +407,14 @@ accurate to well under that before its noise means anything; compare the
 fitted dissipation against the data's before trusting the noise of a
 fit.
 """
-function RationalScattering(block::ScatteringParameters, npoles::Integer; frequencies = nothing,
-        tol::Real = 1e-2, atol::Real = 1e-8, noisetol::Real = 5e-3, fitting::VectorFitting = VectorFitting(),
-        passivity::Union{Nothing,PassivityEnforcement} = PassivityEnforcement(), delays = nothing,
-        maxstates::Integer = defaultmaxstates(), weights = nothing)
+Base.@nospecializeinfer function RationalScattering(@nospecialize(block::ScatteringParameters), npoles::Integer;
+        @nospecialize(frequencies = nothing), tol::Real = 1e-2, atol::Real = 1e-8, noisetol::Real = 5e-3, fitting::VectorFitting = VectorFitting(),
+        passivity::Union{Nothing,PassivityEnforcement} = PassivityEnforcement(),
+        @nospecialize(delays = nothing), maxstates::Integer = defaultmaxstates(), @nospecialize(weights = nothing))
     npoles >= 1 || throw(ArgumentError("fit at least one pole."))
     (isfinite(tol) && tol >= 0) || throw(ArgumentError("tol must be finite and nonnegative."))
     ws, S, options, own = fitsetup(block, frequencies, delays; atol, fitting, passivity, maxstates, weights, noisetol)
-    (; fit, err, contraction, states) = fitsampled(block, S, ws, Int(npoles); tol, options...)
+    (; fit, err, contraction, states) = fitsampled(block, S, ws, Int(npoles), Float64(tol), options)
     states > maxstates && throw(ArgumentError(lazy"the fit at $(npoles) poles has $(states) states, more than maxstates = $(maxstates): its realization and passivity enforcement would hold dense matrices of that many states. Fit with fewer poles, or raise maxstates where the memory allows."))
     isnothing(fit) && throw(ArgumentError(lazy"no fit at $(npoles) poles comes within the tol of $(tol): every fit with the poles the relocation settled on misses the data by at least $(err) of the largest response over the samples. Fit with more poles or over a narrower band, take a delay out with delays, or raise tol."))
     err <= tol || throw(ArgumentError(lazy"the fit at $(npoles) poles misses the data by $(err) of the largest response over the samples, against the tol of $(tol): fit with more poles or over a narrower band, take a delay out with delays, or raise tol to accept a fit that far from the data."))
@@ -422,6 +422,19 @@ function RationalScattering(block::ScatteringParameters, npoles::Integer; freque
     added <= noisetol || throw(ArgumentError(lazy"the fit at $(npoles) poles, which misses the data by $(err) of the largest response, adds noise of $(added) of the square of its largest entry to obey the commutation relations its stated covariance is completed to, against the noisetol of $(noisetol) accepted: fit with more poles or over a narrower band, or raise noisetol to accept a block which adds that much."))
     warncontraction(contraction)
     return fit
+end
+
+# The options of one fit of the samples (see fitsetup and fitsampled). The
+# noise the fitted block carries is held untyped, as it is only passed on.
+struct FitOptions
+    atol::Float64
+    fitting::VectorFitting
+    passivity::Union{Nothing,PassivityEnforcement}
+    noise::Any
+    weights::Array{Float64,3}
+    components::Matrix{ComplexF64}
+    scale::Float64
+    maxstates::Int
 end
 
 # The options both fitting methods take, checked, and the block sampled
@@ -433,9 +446,11 @@ end
 # block states is held against the samples, and the fitted block states
 # it completed (see completednoise); the last return is the noise the
 # block's own completion adds, which the fit is not charged for (see
-# owncompletion).
-function fitsetup(block::ScatteringParameters, frequencies, delays; atol, fitting, passivity,
-        maxstates, weights, noisetol)
+# owncompletion). The block is read for its samples alone, so nothing here
+# or after is compiled for its type or its noise's: a fit compiles once for
+# every block, and what samples it once for each.
+Base.@nospecializeinfer function fitsetup(@nospecialize(block::ScatteringParameters), @nospecialize(frequencies),
+        @nospecialize(delays); atol, fitting, passivity, maxstates, @nospecialize(weights), noisetol)
     checkatol(atol)
     maxstates >= 1 || throw(ArgumentError("maxstates must be at least one."))
     (isfinite(noisetol) && noisetol >= 0) || throw(ArgumentError("noisetol must be finite and nonnegative."))
@@ -444,9 +459,8 @@ function fitsetup(block::ScatteringParameters, frequencies, delays; atol, fittin
     W = fitweights(weights, size(S))
     noise = undelaynoise(block.noise, taus)
     checkstatednoise(block, noise, S, ws)
-    options = (; atol, fitting, passivity, noise = completednoise(noise), weights = W,
-        components = relocationcolumns(S, W), scale = max(largestopnorm(weightedsamples(S, W)), floatmin(Float64)),
-        maxstates = Int(maxstates))
+    options = FitOptions(atol, fitting, passivity, completednoise(noise), W, relocationcolumns(S, W),
+        max(largestopnorm(weightedsamples(S, W)), floatmin(Float64)), maxstates)
     return ws, S, options, owncompletion(block, noise, ws, taus)
 end
 
@@ -457,7 +471,8 @@ end
 # fitted block's covariance adds is the fit's own error and never a
 # declaration the data violated. `noise` is the covariance at the
 # reference planes of the samples `S`, any delay taken out of both.
-function checkstatednoise(block::ScatteringParameters, noise, S::AbstractArray{<:Complex,3}, ws::AbstractVector)
+Base.@nospecializeinfer function checkstatednoise(@nospecialize(block::ScatteringParameters), @nospecialize(noise),
+        S::AbstractArray{<:Complex,3}, ws::AbstractVector)
     noise isa NoiseCovariance || return nothing
     V = similar(S)
     evaluatesignedprovider!(V, noise.provider, block.negative_frequency, ws, nothing)
@@ -491,7 +506,8 @@ end
 # fitted block, completing the same covariance against the fit, carries
 # it too, so what the fit adds is measured beyond it (see
 # completionnoise). `nothing` for a covariance stated as it is, or none.
-function owncompletion(block::ScatteringParameters, noise, ws::AbstractVector, taus)
+Base.@nospecializeinfer function owncompletion(@nospecialize(block::ScatteringParameters), @nospecialize(noise),
+        ws::AbstractVector, taus)
     (noise isa NoiseCovariance && noise.completed) || return nothing
     probes = noiseprobes(ws)
     n = block.nports
@@ -517,7 +533,7 @@ end
 # largest entry of the fitted scattering matrix there, or of one where the
 # entries are smaller, as the fit of a pumped block measures it; zero for
 # a block which does not state its noise.
-function completionnoise(fit::ScatteringParameters, ws::AbstractVector, own = nothing)
+Base.@nospecializeinfer function completionnoise(@nospecialize(fit::ScatteringParameters), ws::AbstractVector, own = nothing)
     fit.noise isa NoiseCovariance || return 0.0
     probes = noiseprobes(ws)
     n = fit.nports
@@ -586,14 +602,15 @@ end
 # block's own by default, and the block sampled there, split out because
 # the order search fits the same samples many times and a computed
 # provider is not cheap to evaluate.
-function samplescattering(block::ScatteringParameters, frequencies; delays = nothing)
+Base.@nospecializeinfer function samplescattering(@nospecialize(block::ScatteringParameters),
+        @nospecialize(frequencies); delays = nothing)
     ws = if isnothing(frequencies)
         block.provider isa TabulatedMatrixProvider || throw(ArgumentError(
             "give the angular frequencies in rad/s to sample the block at; only a tabulated block has its own."))
         copy(block.provider.frequencies)
     else
-        Float64.(collect(frequencies))
-    end
+        Vector{Float64}(collect(frequencies))
+    end::Vector{Float64}
     checkfrequencies(ws)
     S = zeros(ComplexF64, block.nports, block.nports, length(ws))
     evaluatescattering!(S, block, ws)
@@ -642,7 +659,7 @@ end
 # samples as well as on them. Nothing to rotate where that difference is
 # zero for every pair the covariance is nonzero on: delays which are all
 # equal, and a covariance of uncorrelated ports.
-function undelaynoise(noise, taus)
+Base.@nospecializeinfer function undelaynoise(@nospecialize(noise), taus)
     (isnothing(taus) || !(noise isa NoiseCovariance)) && return noise
     all(==(first(taus)), taus) && return noise
     v = noise.provider
@@ -665,10 +682,9 @@ end
 # no fit is returned, and an error of `Inf`. Nor is one returned where
 # the poles admit no fit within a finite `tol`, which is then not
 # enforced: the error is a lower bound on that of any fit with them.
-function fitsampled(block::ScatteringParameters, S, ws, npoles::Int; tol::Real, atol::Real,
-        fitting::VectorFitting, passivity::Union{Nothing,PassivityEnforcement},
-        components::Matrix{ComplexF64}, scale::Real, maxstates::Int, noise = block.noise,
-        weights::Array{Float64,3} = noweights)
+Base.@nospecializeinfer function fitsampled(@nospecialize(block::ScatteringParameters), S, ws, npoles::Int,
+        tol::Float64, options::FitOptions)
+    (; atol, fitting, passivity, noise, weights, components, scale, maxstates) = options
     # a block which states what it does at zero frequency has the fit meet
     # it exactly; one which states nothing leaves it to the extrapolation
     dc = block.dcmodel isa ScatteringLimit ? nodc : dcscatteringmatrix(block.dcmodel, block.nports)
@@ -1070,11 +1086,11 @@ for the warning about fitting a block with little loss: a tolerance
 which looks tight against `S` may still be far too loose against the
 dissipation `I - S S'`, where the error appears roughly doubled.
 """
-function RationalScattering(block::ScatteringParameters; tol::Real,
+Base.@nospecializeinfer function RationalScattering(@nospecialize(block::ScatteringParameters); tol::Real,
         minpoles::Integer = 4, maxpoles = nothing, noisefloor::Real = 1e-12,
-        frequencies = nothing, atol::Real = 1e-8, noisetol::Real = 5e-3, fitting::VectorFitting = VectorFitting(),
-        passivity::Union{Nothing,PassivityEnforcement} = PassivityEnforcement(), delays = nothing,
-        maxstates::Integer = defaultmaxstates(), weights = nothing)
+        @nospecialize(frequencies = nothing), atol::Real = 1e-8, noisetol::Real = 5e-3, fitting::VectorFitting = VectorFitting(),
+        passivity::Union{Nothing,PassivityEnforcement} = PassivityEnforcement(), @nospecialize(delays = nothing),
+        maxstates::Integer = defaultmaxstates(), @nospecialize(weights = nothing))
     (isfinite(tol) && tol > 0) || throw(ArgumentError("tol must be finite and positive."))
     minpoles >= 1 || throw(ArgumentError("give minpoles >= 1."))
     (isfinite(noisefloor) && noisefloor > 0) || throw(ArgumentError("noisefloor must be finite and positive."))
@@ -1130,8 +1146,8 @@ function RationalScattering(block::ScatteringParameters; tol::Real,
     while np <= stop
         # past the ceiling every order is enforced: the end of the scan
         # there is decided by which orders produce a fit at all
-        (; fit, err, contraction, raw, rawrms, states) = searchorder!(failures, block, S, ws, np;
-            tol = np <= ceiling ? tol : Inf, options...)
+        (; fit, err, contraction, raw, rawrms, states) = searchorder!(failures, block, S, ws, np,
+            np <= ceiling ? Float64(tol) : Inf, options)
         # a fit whose largest deviation is the largest response or more
         # has caught nothing of the data, which zero does as well; past
         # it, progress is a fall in the largest deviation or in the rms,
@@ -1218,9 +1234,10 @@ end
 # failure recorded in `failures` under its message with the orders and
 # numbers in it stripped, so that the same failure at twenty orders is
 # one line and not twenty.
-function searchorder!(failures::Dict{String,Vector{Int}}, block::ScatteringParameters, S, ws, np::Int; options...)
+function searchorder!(failures::Dict{String,Vector{Int}}, @nospecialize(block::ScatteringParameters), S, ws, np::Int,
+        tol::Float64, options::FitOptions)
     try
-        return fitsampled(block, S, ws, np; options...)
+        return fitsampled(block, S, ws, np, tol, options)
     catch e
         e isa ArgumentError || rethrow()
         key = replace(sprint(showerror, e), r"[-+]?[0-9][0-9.e+-]*" => "N")
@@ -4347,21 +4364,24 @@ unconverted response a sample. A `dcmodel` the block states is met by
 the fit of `H_0` exactly. The harmonic balance solvers evaluate the
 fitted block too, so the two describe the same block.
 """
-function RationalScattering(block::LinearizedScattering, npoles::Integer; frequencies = nothing,
+Base.@nospecializeinfer function RationalScattering(block::LinearizedScattering, npoles::Integer; frequencies = nothing,
         band = nothing, delays = nothing, tol::Real = 1e-2, noisetol::Real = 5e-3, padding::Integer = 4,
         fitting::VectorFitting = VectorFitting())
+    # compiled once for every noise model and behavior at zero frequency:
+    # the work is in the calls below
+    @nospecialize block frequencies band delays
     npoles >= 1 || throw(ArgumentError("fit at least one pole."))
     padding >= 0 || throw(ArgumentError("padding must be nonnegative."))
     (isfinite(tol) && tol >= 0) || throw(ArgumentError("tol must be finite and nonnegative."))
     (isfinite(noisetol) && noisetol >= 0) || throw(ArgumentError("noisetol must be finite and nonnegative."))
     isnothing(band) || (length(band) == 2 && 0 <= band[1] < band[2]) || throw(ArgumentError("band is (wlo, whi) in rad/s with 0 <= wlo < whi."))
     taus = something(fitdelays(delays, block.nports), zeros(block.nports))
-    n = block.nports
+    n, wp = block.nports, block.wp
     providers = AbstractMatrixProvider[]
     # the delays taken out: of the output port at the output frequency
     # and of the input port at the input frequency
     undelay!(H, nus, k) = for (i, nu) in enumerate(nus), q in 1:n, pp in 1:n
-        H[pp, q, i] *= cis((nu + k*block.wp)*taus[pp] + nu*taus[q])
+        H[pp, q, i] *= cis((nu + k*wp)*taus[pp] + nu*taus[q])
     end
     # a harmonic at the frequencies its data covers, and zero beyond
     sample(p, nus) = evaluatecovered!(Array{Complex{Float64},3}(undef, n, n, length(nus)), p, nus)

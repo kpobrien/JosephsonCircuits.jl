@@ -284,7 +284,7 @@ function sweeprefactor!(F::SweepFactors, nzval::AbstractMatrix)
     backend = KernelAbstractions.get_backend(F.buf)
     fill!(F.buf, zero(eltype(F)))
     fill!(F.status, 0)
-    sweepscatterkernel!(backend, 256)(F.buf, nzval, F.dest, length(s.dest), s.length;
+    JC.launch(sweepscatterkernel!(backend, 256), F.buf, nzval, F.dest, length(s.dest), s.length;
         ndrange = length(s.dest)*F.nb)
     for l in eachindex(s.levels)
         sweepeliminate!(F, l)

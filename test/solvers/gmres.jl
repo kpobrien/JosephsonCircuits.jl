@@ -1,4 +1,5 @@
 using JosephsonCircuits, LinearAlgebra, SparseArrays, Random, Test, Logging
+isdefined(Main, :referencesolve) || include(joinpath(@__DIR__, "..", "referenceroutines.jl"))
 
 # The product with a matrix and the solve with a factorization, in the
 # form the solver takes them. The tests make their operators here, so the
@@ -121,7 +122,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         for n in (10, 40)
             A = randn(n, n) + 5n*I     # diagonally dominant, well conditioned
             b = randn(n)
-            xref = A \ b
+            xref = referencesolve(A, b)
             ws = JosephsonCircuits.GMRESWorkspace(zeros(n), n)
             x = zeros(n)
             out = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
@@ -146,14 +147,14 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
             rtol = 1e-13, maxrestarts = 1)
         @test out.converged
         @test out.iterations <= n
-        @test isapprox(x, A \ b; rtol = 1e-7)
+        @test isapprox(x, referencesolve(A, b); rtol = 1e-7)
     end
 
     @testset "restarting reaches the same solution" begin
         n = 60
         A = randn(n, n) + 6n*I
         b = randn(n)
-        xref = A \ b
+        xref = referencesolve(A, b)
         for m in (5, 15, n)
             ws = JosephsonCircuits.GMRESWorkspace(zeros(n), m)
             x = zeros(n)
@@ -188,7 +189,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
         @test out2.iterations < out1.iterations
         @test out2.iterations <= 2
         @test isapprox(x1, x2; rtol = 1e-6)
-        @test isapprox(x2, A \ b; rtol = 1e-8)
+        @test isapprox(x2, referencesolve(A, b); rtol = 1e-8)
     end
 
     @testset "the correction combines the preconditioned basis" begin
@@ -222,7 +223,7 @@ JosephsonCircuits.applypreconditioner!(z::AbstractVector, p::JacobiP,
             out = JosephsonCircuits.gmres!(x, matrixproduct(A), b, ws;
                 Mop! = Mop!, rtol = 1e-10, maxrestarts = 20)
             @test out.converged
-            @test isapprox(x, A \ b; rtol = 1e-6)
+            @test isapprox(x, referencesolve(A, b); rtol = 1e-6)
         end
     end
 

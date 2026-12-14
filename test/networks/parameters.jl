@@ -2,6 +2,7 @@ using JosephsonCircuits
 using LinearAlgebra
 using Test
 import StaticArrays
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 @testset verbose=true "network parameter conversion" begin
 
@@ -31,9 +32,9 @@ import StaticArrays
                 for arg1 in [rand(Complex{Float64},2,2,10)]
                     arg2 = f[1](arg1,portimpedances=portimpedances)
                     arg3 = f[2](arg2,portimpedances=portimpedances)
-                    @test isapprox(arg1,arg3)
+                    @test flatapprox(arg1,arg3)
                     arg4 = copy(arg1)
-                    @test isapprox(arg1,f[4](f[3](arg4,portimpedances=portimpedances),portimpedances=portimpedances))
+                    @test flatapprox(arg1,f[4](f[3](arg4,portimpedances=portimpedances),portimpedances=portimpedances))
                 end
             end
         end
@@ -62,9 +63,9 @@ import StaticArrays
             for arg1 in [rand(Complex{Float64},2,2,10)]
                 arg2 = f[1](arg1)
                 arg3 = f[2](arg2)
-                @test isapprox(arg1,arg3)
+                @test flatapprox(arg1,arg3)
                 arg4 = copy(arg1)
-                @test isapprox(arg1,f[4](f[3](arg4)))
+                @test flatapprox(arg1,f[4](f[3](arg4)))
             end
         end
     end
@@ -188,7 +189,7 @@ import StaticArrays
         # on each 50 Ohm port reflects 1/3, and a 50 Ohm series impedance
         # between two reflects 1/3 and transmits 2/3
         @test isapprox(JosephsonCircuits.ZtoS([100 0; 0 100]), [1/3 0; 0 1/3])
-        @test isapprox(JosephsonCircuits.ZtoS(reshape([100, 200], 1, 1, 2)),
+        @test flatapprox(JosephsonCircuits.ZtoS(reshape([100, 200], 1, 1, 2)),
             reshape([1/3, 3/5], 1, 1, 2))
         @test isapprox(JosephsonCircuits.ABCDtoS([1 50; 0 1]), [1/3 2/3; 2/3 1/3])
         @test isapprox(JosephsonCircuits.AtoS([1 50; 0 1]), [1/3 2/3; 2/3 1/3])
@@ -203,7 +204,7 @@ import StaticArrays
                 JosephsonCircuits.ABCDtoS(complex(A); portimpedances = z))
             @test isapprox(JosephsonCircuits.AtoS(A; portimpedances = z),
                 JosephsonCircuits.AtoS(complex(A); portimpedances = z))
-            @test isapprox(JosephsonCircuits.StoZ(cat(Z/100, Z/200; dims = 3); portimpedances = z),
+            @test flatapprox(JosephsonCircuits.StoZ(cat(Z/100, Z/200; dims = 3); portimpedances = z),
                 JosephsonCircuits.StoZ(complex(cat(Z/100, Z/200; dims = 3)); portimpedances = z))
         end
     end

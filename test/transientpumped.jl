@@ -2,6 +2,7 @@ using JosephsonCircuits
 using JosephsonCircuits: TransientBatchSolution
 using LinearAlgebra
 using Test
+isdefined(Main, :flatapprox) || include("testcircuits.jl")
 
 # The quantum noise of a pumped transient against harmonic balance: a
 # Josephson amplifier's gain and quantum efficiency, alone and on a
@@ -13,7 +14,7 @@ using Test
     JC = JosephsonCircuits
 
     @testset "a pumped amplifier against harmonic balance" begin
-        circuit = Circuit([("P1", "1", "0", Port(1; Z0 = 50.0)), ("C1", "1", "2", Capacitor(100e-15)),
+        circuit = Circuit(Any[("P1", "1", "0", Port(1; Z0 = 50.0)), ("C1", "1", "2", Capacitor(100e-15)),
             ("Lj1", "2", "0", JosephsonJunction(1e-9)), ("C2", "2", "0", Capacitor(1e-12))])
         fp, fs, ip = 4.75e9, 4.74e9, 0.00565e-6
         ramp(t) = t <= 0 ? 0.0 : t >= 2e-9 ? 1.0 : (1 - cospi(t/2e-9))/2
@@ -81,26 +82,27 @@ using Test
             c -> 1, false).least
         tnoise = transientnoise(batch, gmeasurement; frequencies, weights = fill(2pi/record, 5),
             inputs = gmeasurement, commutationrtol = 5e-2, memorybudget = least)
-        @test tnoise.covariance ≈ bnoise.covariance rtol=1e-9
-        @test tnoise.commutator ≈ bnoise.commutator rtol=1e-9
-        @test tnoise.gain ≈ bnoise.gain rtol=1e-9
+        @test flatapprox(tnoise.covariance, bnoise.covariance; rtol = 1e-9)
+        @test flatapprox(tnoise.commutator, bnoise.commutator; rtol = 1e-9)
+        @test flatapprox(tnoise.gain, bnoise.gain; rtol = 1e-9)
         # a range of conditions is a batch of views
         pair = batch[2:3]
         @test pair isa TransientBatchSolution && length(pair) == 2
-        @test transientnoise(pair, gmeasurement; frequencies, weights = fill(2pi/record, 5),
-            inputs = gmeasurement, commutationrtol = 5e-2).covariance ≈ bnoise.covariance[:, :, 2:3] rtol=1e-9
+        @test flatapprox(transientnoise(pair, gmeasurement; frequencies, weights = fill(2pi/record, 5),
+            inputs = gmeasurement, commutationrtol = 5e-2).covariance,
+            bnoise.covariance[:, :, 2:3]; rtol = 1e-9)
         # the forward method on the batch is one tangent over every
         # condition, from each condition's stationary response
         fnoise = transientnoise(batch, gmeasurement; frequencies, weights = fill(2pi/record, 5),
             inputs = gmeasurement, commutationrtol = 5e-2, method = :forward)
-        @test fnoise.covariance ≈ bnoise.covariance rtol=1e-9
-        @test fnoise.gain ≈ bnoise.gain rtol=1e-9
+        @test flatapprox(fnoise.covariance, bnoise.covariance; rtol = 1e-9)
+        @test flatapprox(fnoise.gain, bnoise.gain; rtol = 1e-9)
         # the noise of a checkpointed record equals the phase record's
         ckpt = transientsolve(make.([0.004e-6, 0.005e-6, ip]), (0.0, settle + record - dt); dt, record = :checkpoints)
         cnoise = transientnoise(ckpt, gmeasurement; frequencies, weights = fill(2pi/record, 5),
             inputs = gmeasurement, commutationrtol = 5e-2)
-        @test cnoise.covariance ≈ bnoise.covariance rtol=1e-6
-        @test cnoise.gain ≈ bnoise.gain rtol=1e-6
+        @test flatapprox(cnoise.covariance, bnoise.covariance; rtol = 1e-6)
+        @test flatapprox(cnoise.gain, bnoise.gain; rtol = 1e-6)
         # the pulsed gain of the batch equals the members', and is the
         # periodic gain up to the amplifier's ring down inside the window
         bgain = transientgain(batch, gmeasurement, gmeasurement)

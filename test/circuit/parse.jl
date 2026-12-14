@@ -2,6 +2,7 @@ using JosephsonCircuits
 using JosephsonCircuits: elaborate
 using LinearAlgebra
 using Test
+isdefined(Main, :flatapprox) || include(joinpath(@__DIR__, "..", "testcircuits.jl"))
 
 @testset verbose=true "input path" begin
 
@@ -1060,13 +1061,13 @@ using Test
 
         ref = hblinsolve(ws, numeric, Dict{Symbol,Any}())
         sol = hblinsolve(ws, symbolic, defs)
-        @test isapprox(sol.S, ref.S; rtol = 1e-12)
+        @test flatapprox(sol.S, ref.S; rtol = 1e-12)
         # the matched port with the same bound value loads the circuit with
         # its own environment, 50 Ohms across the port beside the device
         # resistor
         sol = hblinsolve(ws, matched, defs)
-        @test !isapprox(sol.S, ref.S; rtol = 1e-3)
-        @test isapprox(sol.S, hblinsolve(ws, one(Port(1; Z0 = 50.0)),
+        @test !flatapprox(sol.S, ref.S; rtol = 1e-3)
+        @test flatapprox(sol.S, hblinsolve(ws, one(Port(1; Z0 = 50.0)),
             Dict{Symbol,Any}()).S; rtol = 1e-12)
 
         # a bound value which is not a finite positive real impedance is

@@ -25,7 +25,7 @@ And data, 1×2×1×2×1 Array{Int64, 5}:
    (0,)    12   22
 ```
 """
-function Stokeyed(S, outputmodes, outputportnumbers, inputmodes,
+function Stokeyed(S::AbstractArray, outputmodes, outputportnumbers, inputmodes,
     inputportnumbers, w)
     Nfrequencies = length(w)
     
@@ -64,7 +64,7 @@ And data, 1×2×1×2 Array{Int64, 4}:
    (0,)    12   22
 ```
 """
-function Stokeyed(S, outputmodes, outputportnumbers, inputmodes,
+function Stokeyed(S::AbstractArray, outputmodes, outputportnumbers, inputmodes,
     inputportnumbers)
     
     return AxisKeys.KeyedArray(
@@ -100,7 +100,7 @@ And data, 1×2×2 Array{Int64, 3}:
    (0,)     2    4
 ```
 """
-function CMtokeyed(CM, outputmodes, outputportnumbers, w)
+function CMtokeyed(CM::AbstractArray, outputmodes, outputportnumbers, w)
     Nfrequencies = length(w)
     
     return AxisKeys.KeyedArray(
@@ -141,7 +141,7 @@ And data, 1×2×1×2×1 Array{Int64, 5}:
    (0,)    12   22
 ```
 """
-function Cnoisetokeyed(Cnoise, outputmodes, outputportnumbers, w)
+function Cnoisetokeyed(Cnoise::AbstractArray, outputmodes, outputportnumbers, w)
     Nfrequencies = length(w)
     return AxisKeys.KeyedArray(
         reshape(Cnoise, length(outputmodes), length(outputportnumbers),
@@ -172,7 +172,7 @@ And data, 2×2 Matrix{Int64}:
    (1,)    3      4
 ```
 """
-function nodevariabletokeyed(nodevariable, outputmodes, nodenames)
+function nodevariabletokeyed(nodevariable::AbstractArray, outputmodes, nodenames)
     return  AxisKeys.KeyedArray(
         reshape(nodevariable, length(outputmodes), length(nodenames)-1),
         outputmode = outputmodes,
@@ -220,7 +220,7 @@ And data, 2×1×2×1×1 Array{Int64, 5}:
    (1,)    4
 ```
 """
-function nodevariabletokeyed(nodevariable, outputmodes, nodenames, inputmodes,
+function nodevariabletokeyed(nodevariable::AbstractArray, outputmodes, nodenames, inputmodes,
     inputportnumbers, w)
 
     return AxisKeys.KeyedArray(
@@ -247,7 +247,7 @@ end
 Return the scattering parameter sensitivity array as a keyed array with axes
 (outputmode, outputport, inputmode, inputport, component, freqindex).
 """
-function Ssensitivitytokeyed(Ssensitivity, outputmodes, outputportnumbers,
+function Ssensitivitytokeyed(Ssensitivity::AbstractArray, outputmodes, outputportnumbers,
     inputmodes, inputportnumbers, components, w)
 
     return AxisKeys.KeyedArray(
@@ -295,7 +295,7 @@ And data, 1×2×1×2×1 Array{Int64, 5}:
    (0,)   12      22
 ```
 """
-function Snoisetokeyed(Snoise, inputmodes, components, outputmodes,
+function Snoisetokeyed(Snoise::AbstractArray, inputmodes, components, outputmodes,
     outputportnumbers, w)
 
     return AxisKeys.KeyedArray(

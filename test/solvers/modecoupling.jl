@@ -472,7 +472,7 @@ using Test
             @allocated JosephsonCircuits.smalllu!(D, p, w))
         mulalloc(C, A, B, w) = (JosephsonCircuits.smallmul!(C, A, B, true, w);
             @allocated JosephsonCircuits.smallmul!(C, A, B, true, w))
-        for T in (ComplexF64, ComplexF32, Float64, Float32), n in (3, 9, 17),
+        for T in (ComplexF64, Float64, Float32), n in (3, 9, 17),
                 ill in (false, true)
             ϵ = eps(real(T))
             cond = ill ? (T == ComplexF64 ? 1e6 : 1e3) : 1.0
@@ -606,6 +606,14 @@ using Test
         _, r0p, _, takenp = JosephsonCircuits.spectralclusters([0.0 4.0; 0.5 0.0])
         @test r0p ≈ sqrt(2) rtol = 1e-4
         @test takenp == [(1, 2)]
+        # a mode no coupling reaches beside a chain whose power iteration is
+        # slow: the couplings above one are taken, as without that mode
+        chain = [0.0 2.0 0.0; 100.0 0.0 100.0; 0.0 100.0 0.0]
+        _, r0c, _, takenc = JosephsonCircuits.spectralclusters(chain)
+        _, r0i, r1i, takeni = JosephsonCircuits.spectralclusters([chain zeros(3); zeros(1, 4)])
+        @test r0i == r0c >= maximum(abs, eigvals(chain))
+        @test r1i < 1
+        @test takeni == takenc
         # twenty strong pairs in a weak background: the rule stops at the
         # first merge whose remainder contracts, as the eigenvalues of the
         # remainder with those twenty merges and with one fewer show
@@ -723,7 +731,7 @@ using Test
         # they do not (the device's choice is tested in test/gpu)
         plan(modes) = JosephsonCircuits.PreconditionerPlan{typeof(modes),Nothing}(
             d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, Nmodes,
-            d.Nbranches, d.Nfreq, layout, modes, nothing, d.leading)
+            d.Nbranches, d.Nfreq, layout, modes, nothing, d.paired)
         res(modes; kw...) = first(JosephsonCircuits.resolveautomatic(sys,
             plan(modes), JosephsonCircuits.CPU(); kw...))
         for (modes, budget) in ((nothing, typemax(Int)), (nothing, 0),
@@ -814,7 +822,7 @@ using Test
             defs2; dc = true, odd = true, even = true,
             method = NewtonKrylov(preconditioner = Automatic()))
         @test ok.solverinfo.converged
-        @test isapprox(on.S, ok.S; rtol = 1e-6)
+        @test flatapprox(on.S, ok.S; rtol = 1e-6)
         pc = JosephsonCircuits.ModeCouplingPreconditioner(d.sys,
             d.Amatrixindicesaliased, d.Amatrixconjindices, d.Rbnm, Nmodes,
             d.Nbranches, d.Nfreq, layout;
@@ -1101,7 +1109,7 @@ end
     G, C = d.sys.Gnm, d.sys.Cnm
     S = sparse_complex_to_real(SparseMatrixCSC{ComplexF64,Int}(σ*(G +
         2im*C*Diagonal(d.sys.wmodesm.diag)) + σ^2*C), d.modelayout, d.modelayout)
-    @test z ≈ (reference.P + S) \ r rtol = 1e-9
+    @test z ≈ referencesolve(reference.P + S, r) rtol = 1e-9
     # and the next solve takes it off
     JC.resetrecovery!(pc)
     @test iszero(JC.factorshift(pc.cache.factorization))

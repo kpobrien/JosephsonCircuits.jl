@@ -734,18 +734,33 @@ end
 # form it, and the package's solvers the Arnoldi steps the iteration's work
 # budget has left, `workcap`, as a cap of their `maxiterations`; another
 # solver is handed `maxiterations` only where the iteration sets one, as
-# its interface has it, and its steps count against the budget once taken
+# its interface has it, and its steps count against the budget once taken.
+# A solver other than `GMRES` is called through `invokelatest`: its method
+# comes with the package or the code which defines it, and the iteration
+# compiled before that stands on no lookup the method would change. Its
+# result takes the form of `GMRES`'s, whose types the iteration infers
 steplinearsolve!(ls::GMRES, args...; bnorm, workcap = typemax(Int),
         maxiterations = typemax(Int), kwargs...) =
     hblinearsolve!(ls, args...; bnorm,
         maxiterations = min(maxiterations, workcap), kwargs...)
-steplinearsolve!(ls::KrylovJL, args...; bnorm, workcap = typemax(Int),
+steplinearsolve!(ls::KrylovJL, deltax, args...; bnorm, workcap = typemax(Int),
         maxiterations = typemax(Int), kwargs...) =
-    hblinearsolve!(ls, args...; maxiterations = min(maxiterations, workcap),
-        kwargs...)
-steplinearsolve!(ls::AbstractHBLinearSolver, args...; bnorm,
+    steplinearresult(Base.invokelatest(hblinearsolve!, ls, deltax, args...;
+        maxiterations = min(maxiterations, workcap), kwargs...), deltax)
+steplinearsolve!(ls::AbstractHBLinearSolver, deltax, args...; bnorm,
         workcap = typemax(Int), kwargs...) =
-    hblinearsolve!(ls, args...; kwargs...)
+    steplinearresult(Base.invokelatest(hblinearsolve!, ls, deltax, args...;
+        kwargs...), deltax)
+function steplinearresult(out, deltax::V) where {V<:AbstractVector}
+    T = real(eltype(V))
+    w = get(out, :residualvector, nothing)
+    return (iterations = Int(out.iterations)::Int, residual = T(out.residual)::T,
+        converged = out.converged::Bool, cycles = Int(out.cycles)::Int,
+        reason = out.reason::Symbol,
+        precondtime = Float64(get(out, :precondtime, NaN))::Float64,
+        residualvector = isnothing(w) ? nothing : convert(V, w)::V,
+        products = Int(get(out, :products, 0))::Int)
+end
 
 hblinearsolve!(ls::AbstractHBLinearSolver, args...; kwargs...) =
     throw(ArgumentError(lazy"no hblinearsolve! method for $(typeof(ls)); "*

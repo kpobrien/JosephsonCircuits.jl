@@ -411,16 +411,17 @@ function linearterm(invLnm, Gnm, Cnm, wmodesm::Diagonal, wmodes2m::Diagonal,
     Tg = promote_type(eltype(Gnm), eltype(dg))
     Tc = promote_type(eltype(Cnm), eltype(dc))
     T1 = promote_type(eltype(invLnm), Tg)
-    T2 = promote_type(T1, Tc)
+    # the zeros the sums start from, a captured type being abstract
+    z1, z2 = zero(T1), zero(promote_type(T1, Tc))
     return mergecolumns(Complex{T}, invLnm, Gnm, Cnm) do j, l, g, c
         g = iszero(dg[j]) ? nothing : g
         c = iszero(dc[j]) ? nothing : c
         gs = isnothing(g) ? nothing : g*dg[j]
         cs = isnothing(c) ? nothing : c*dc[j]
-        v1 = isnothing(l) ? (isnothing(gs) ? nothing : zero(T1) + gs) :
-            zero(T1) + (isnothing(gs) ? l : l + gs)
-        return isnothing(v1) ? (isnothing(cs) ? nothing : zero(T2) + cs) :
-            zero(T2) + (isnothing(cs) ? v1 : v1 + cs)
+        v1 = isnothing(l) ? (isnothing(gs) ? nothing : z1 + gs) :
+            z1 + (isnothing(gs) ? l : l + gs)
+        return isnothing(v1) ? (isnothing(cs) ? nothing : z2 + cs) :
+            z2 + (isnothing(cs) ? v1 : v1 + cs)
     end
 end
 
@@ -445,8 +446,9 @@ function mergecolumns(f, ::Type{Tv}, A::SparseMatrixCSC, B::SparseMatrixCSC,
         q, qend = SparseArrays.getcolptr(B)[j], SparseArrays.getcolptr(B)[j+1]
         r, rend = SparseArrays.getcolptr(C)[j], SparseArrays.getcolptr(C)[j+1]
         while p < pend || q < qend || r < rend
-            i = min(p < pend ? ra[p] : typemax(Int), q < qend ? rb[q] : typemax(Int),
-                r < rend ? rc[r] : typemax(Int))
+            i = min(p < pend ? Int(ra[p])::Int : typemax(Int),
+                q < qend ? Int(rb[q])::Int : typemax(Int),
+                r < rend ? Int(rc[r])::Int : typemax(Int))
             a = p < pend && ra[p] == i ? nonzeros(A)[(p += 1) - 1] : nothing
             b = q < qend && rb[q] == i ? nonzeros(B)[(q += 1) - 1] : nothing
             c = r < rend && rc[r] == i ? nonzeros(C)[(r += 1) - 1] : nothing
@@ -516,7 +518,10 @@ applyfft!(fd::AbstractArray{Complex{T}}, ::AbstractArray{T},
 
 # the normalization `1/N` of the forward transform of a time domain array,
 # `N` the number of time samples per junction
-fftscale(td::AbstractArray) = 1/prod(size(td)[1:end-1])
+fftscale(td::AbstractArray) = 1/transformlength(td)
+# the number of entries of one junction's transform, the product of every
+# dimension of `a` but the last
+transformlength(a::AbstractArray) = prod(i -> size(a, i), 1:ndims(a)-1; init = 1)
 
 # the forward transform without its normalization, for a caller which has
 # folded `fftscale` into the time domain signal it transforms
@@ -591,7 +596,7 @@ function _applysincos!(s, c, x)
     # a kernel launch over nothing fails, and a circuit without junctions
     # has no phases
     isempty(x) && return s
-    sincoskernel!(KernelAbstractions.get_backend(x))(s, c, x;
+    launch(sincoskernel!(KernelAbstractions.get_backend(x)), s, c, x;
         ndrange = length(x))
     return s
 end
@@ -787,16 +792,17 @@ end
 # the time domain product of a matrix-free product, with the normalization
 # `s` of the forward transform which follows it folded in (and its sign,
 # where the product is negated), so that the transform needs no pass of its
-# own. Only the backward map reads the transformed product.
-function _scaledproduct!(out::AbstractArray{T}, s, a::AbstractArray{T},
-    b::AbstractArray{T}) where T
-    out .= a .* b .* T(s)
-    return out
-end
-
-function _scaledproduct!(out::AbstractArray{T}, s, a::AbstractArray{T},
-    b::AbstractArray{T}, c::AbstractArray{T}) where T
-    out .= a .* b .* c .* T(s)
+# own. Only the backward map reads the transformed product. A device's
+# arrays take one broadcast; those of the host one loop over their linear
+# index, whatever the number of tones, where a broadcast would be compiled
+# for, and loop over, every dimension.
+_scaledproduct!(out::AbstractArray{T}, s, factors::Vararg{AbstractArray{T}}) where T =
+    broadcast!(*, out, factors..., T(s))
+function _scaledproduct!(out::Array{T}, s, factors::Vararg{Array{T},K}) where {T,K}
+    scale = T(s)
+    @inbounds @simd for i in eachindex(out, factors...)
+        out[i] = *(map(f -> @inbounds(f[i]), factors)..., scale)
+    end
     return out
 end
 
